@@ -1,0 +1,567 @@
+//! Static painting and hit geometry for the palette controls beyond the SPORTCAM screens.
+use super::*;
+
+const ACCENT: Color = Color::hex(0x0093e9);
+const TRACK: Color = Color::hex(0x555555);
+
+pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> bool {
+    let ink = color(&st["Text"]["text_color"], WHITE);
+    match string(&w["widget"]) {
+        "Arc" => {
+            let rotation = number(&w["rotation"], 0.0);
+            for (key, part, default, fallback) in [
+                ("set bg angle", 0, (135.0, 45.0), TRACK),
+                ("set angle", 1, (135.0, 135.0), ACCENT),
+            ] {
+                let (start, end) = angle_pair(w, key, default);
+                let raw = end - start;
+                let sweep = if raw.abs() >= 360.0 {
+                    360.0
+                } else {
+                    raw.rem_euclid(360.0)
+                };
+                let line = &style(w, part)["Line"];
+                let stroke = Stroke::new(
+                    number(&line["line_width"], 5.0) * scale,
+                    colored(&line["line_color"], fallback, alpha(&line["line_opa"], 255)),
+                );
+                let radius = (r.size().min_elem() - stroke.width).max(0.0) * 0.5;
+                draw_arc(p, r.center(), radius, start + rotation, sweep, stroke);
+            }
+        }
+        "Gauge" | "Line meter" => meter(p, r, w, scale),
+        "LED" => {
+            let brightness = if w["switch"] == "Off" {
+                0.15
+            } else {
+                (number(&w["brightness"], 255.0) / 255.0).clamp(0.15, 1.0)
+            };
+            let bulb = BLACK.mix(color(&st["Background"]["bg_color"], ACCENT), brightness);
+            p.circle_filled(r.center(), r.size().min_elem() * 0.5, bulb);
+        }
+        "Color picker" => color_picker(p, r, w, scale),
+        "Calendar" => calendar(p, r, w, scale),
+        "Chart" => chart(p, r, w, scale),
+        "Page" | "List" | "Table" | "Tabview" => {
+            match string(&w["widget"]) {
+                "List" => {
+                    let rh = (26.0 * scale).max(1.0);
+                    for (i, item) in items(&w["items"]).iter().enumerate() {
+                        let row =
+                            sized_rect(r.left_top() + point(0.0, i as f32 * rh), point(r.w, rh));
+                        if row.y >= r.bottom() {
+                            break;
+                        }
+                        let title = record_text(item);
+                        if w["_preview_row"].as_u64() == Some(i as u64) {
+                            p.rect_filled(row, 0.0, ACCENT);
+                        }
+                        txt(
+                            p,
+                            row.left_center() + point(5.0 * scale, 0.0),
+                            TextAnchor::LeftCenter,
+                            title,
+                            scale,
+                            ink,
+                        );
+                    }
+                }
+                "Tabview" => {
+                    let cells = tab_cells(r, w, scale);
+                    for (i, (cell, name)) in cells.iter().enumerate() {
+                        let bg = if w["current tab"].as_u64() == Some(i as u64) {
+                            ACCENT
+                        } else {
+                            TRACK
+                        };
+                        p.rect_filled(*cell, 0.0, bg);
+                        txt(
+                            &p.with_clip_rect(*cell),
+                            cell.center(),
+                            TextAnchor::Center,
+                            name,
+                            scale,
+                            ink,
+                        );
+                    }
+                }
+                // Table rows and page children that are serialized as ordinary widgets
+                // are painted later by the normal parent-relative layout pass.
+                _ => {}
+            }
+        }
+        "Button Matrix" | "Keyboard" => {
+            for (i, (key, title)) in key_cells(r, w).iter().enumerate() {
+                if key_hidden(w, i) {
+                    continue;
+                }
+                let cell = key.shrink(scale.min(2.0));
+                let active = w["_preview_key"].as_u64() == Some(i as u64)
+                    || w["focus"].as_u64() == Some(i as u64);
+                p.rect_filled(cell, 2.0 * scale, if active { ACCENT } else { TRACK });
+                let font_scale = scale.min(cell.h / 19.0);
+                txt(
+                    &p.with_clip_rect(cell),
+                    cell.center(),
+                    TextAnchor::Center,
+                    title,
+                    font_scale,
+                    ink,
+                );
+            }
+        }
+        "Spinbox" => {
+            let n = w["value"].as_i64().unwrap_or(0);
+            txt(
+                p,
+                r.center(),
+                TextAnchor::Center,
+                &format!("{n:05}"),
+                scale,
+                ink,
+            );
+        }
+        "Text area" => {
+            let content = inner_rect(r, st, scale).shrink(3.0 * scale);
+            let source = string(&w["text"]);
+            let mut ink = ink;
+            let text = if source.is_empty() {
+                ink = LIGHT_GRAY;
+                string(&w["placeholder"]).to_owned()
+            } else if flag(&w["password mode"]) {
+                "•".repeat(source.chars().count())
+            } else {
+                source.to_string()
+            };
+            if content.is_positive() {
+                let size = (font_size(string(&st["Text"]["text_font"])) * scale).clamp(0.5, 512.0);
+                let mode = if flag(&w["one line mode"]) {
+                    ""
+                } else {
+                    "Break"
+                };
+                p.paragraph(
+                    content,
+                    &text,
+                    Font::ui(size),
+                    ink,
+                    string(&w["text align"]),
+                    mode,
+                    None,
+                );
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn angle_pair(w: &Value, key: &str, default: (f32, f32)) -> (f32, f32) {
+    let mut angles = w[key]
+        .get(0)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .split('@');
+    let start = angles
+        .next()
+        .and_then(|a| a.parse().ok())
+        .unwrap_or(default.0);
+    let end = angles
+        .next()
+        .and_then(|a| a.parse().ok())
+        .unwrap_or(default.1);
+    (start, end)
+}
+
+fn txt(p: &Painter, at: Point, align: TextAnchor, text: &str, scale: f32, ink: Color) {
+    p.text(
+        at,
+        align,
+        text,
+        Font::ui((16.0 * scale).clamp(0.5, 512.0)),
+        ink,
+    );
+}
+
+fn polar(center: Point, r: f32, deg: f32) -> Point {
+    center + Point::angled(deg.to_radians()) * r
+}
+
+fn draw_arc(p: &Painter, center: Point, r: f32, start: f32, sweep: f32, stroke: Stroke) {
+    if r <= 0.0 || sweep.abs() < 0.001 {
+        return;
+    }
+    let n = (sweep.to_radians().abs() * r / 3.0)
+        .ceil()
+        .clamp(3.0, 160.0) as usize;
+    let pts = (0..=n)
+        .map(|i| polar(center, r, start + sweep * i as f32 / n as f32))
+        .collect();
+    p.polyline(pts, stroke);
+}
+
+fn meter(p: &Painter, r: Rect, w: &Value, scale: f32) {
+    let gauge = w["widget"] == "Gauge";
+    let radius = r.size().min_elem() / 2.0;
+    let c = r.center();
+    let cfg = &w["scale"];
+    let span = number(&cfg["angle"], 240.0).clamp(1.0, 360.0);
+    let start = (360.0 - span) * 0.5 + 90.0 + number(&w["angle"], 0.0);
+    let count = number(&cfg["lines"], 18.0).clamp(2.0, 360.0) as usize;
+    let min = number(&w["range"]["min"], 0.0);
+    let max = number(&w["range"]["max"], 100.0);
+    let value = number(&w["value"], min);
+    let frac = ((value - min) / (max - min).max(1.0)).clamp(0.0, 1.0);
+    let cfg_color = &style(w, 0)["Scale"];
+    let tick = color(&cfg_color["scale_grad_color"], ACCENT);
+    for i in 0..count {
+        let fraction = i as f32 / (count - 1) as f32;
+        let angle = start + span * fraction;
+        let active = if gauge {
+            min + (max - min) * fraction >= number(&w["critical value"], max)
+        } else {
+            fraction <= frac
+        };
+        p.line_segment(
+            [
+                polar(c, radius * 0.78, angle),
+                polar(c, radius * 0.98, angle),
+            ],
+            Stroke::new(
+                (radius * 0.045).max(1.0),
+                if active { tick } else { LIGHT_GRAY },
+            ),
+        );
+    }
+    if gauge {
+        let count = number(&cfg["labels"], 6.0).clamp(0.0, 35.0) as usize;
+        for i in 0..count {
+            let f = i as f32 / count.saturating_sub(1).max(1) as f32;
+            let size = scale.min(radius / 77.0);
+            txt(
+                p,
+                polar(c, radius * 0.60, start + f * span),
+                TextAnchor::Center,
+                &format!("{:.0}", min + (max - min) * f),
+                size,
+                WHITE,
+            );
+        }
+        p.line_segment(
+            [c, polar(c, radius * 0.75, start + frac * span)],
+            Stroke::new((2.0 * scale).max(0.5), ACCENT),
+        );
+        p.circle_filled(c, (3.0 * scale).min(radius), ACCENT);
+    }
+}
+
+fn hue_color(h: f32) -> Color {
+    let channel =
+        |phase: f32| (((h * 6.0 + phase).rem_euclid(6.0) - 3.0).abs() - 1.0).clamp(0.0, 1.0);
+    Color {
+        r: channel(0.0),
+        g: channel(4.0),
+        b: channel(2.0),
+        a: 1.0,
+    }
+}
+
+fn color_picker(p: &Painter, r: Rect, w: &Value, scale: f32) {
+    let hue = number(&w["hue"], 0.0) / 360.0;
+    let disc = w["type"] != "Rect";
+    let c = r.center();
+    let radius = r.size().min_elem() * 0.40;
+    let point = if disc {
+        for i in 0..72 {
+            draw_arc(
+                p,
+                c,
+                radius,
+                i as f32 * 5.0,
+                5.5,
+                Stroke::new(radius * 0.36, hue_color(i as f32 / 72.0)),
+            );
+        }
+        polar(c, radius, hue * 360.0)
+    } else {
+        for i in 0..72 {
+            let x0 = r.x + i as f32 * r.w / 72.0;
+            let x1 = x0 + r.w / 72.0;
+            p.rect_filled(
+                corners_rect(point(x0, r.y), point(x1, r.bottom())),
+                0.0,
+                hue_color(i as f32 / 72.0),
+            );
+        }
+        r.lerp_inside(point(hue, 0.5))
+    };
+    let knob = (radius * 0.17).max(1.0);
+    p.circle_filled(
+        point,
+        knob,
+        if flag(&w["knob colored"]) {
+            hue_color(hue)
+        } else {
+            WHITE
+        },
+    );
+    p.circle_stroke(point, knob, Stroke::new(scale, WHITE));
+}
+
+pub(super) fn pick_hue(r: Rect, w: &Value, p: Point) -> i64 {
+    let frac = if w["type"] == "Rect" {
+        ((p.x - r.x) / r.w).clamp(0.0, 1.0)
+    } else {
+        let d = p - r.center();
+        d.y.atan2(d.x).rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU
+    };
+    ((frac * 360.0).round() as i64) % 360
+}
+
+fn chart(p: &Painter, r: Rect, w: &Value, scale: f32) {
+    for (field, horizontal) in [("x division lines", false), ("y division lines", true)] {
+        let n = number(&w[field], 3.0).clamp(0.0, 100.0) as usize;
+        for i in 1..=n {
+            let a = i as f32 / (n + 1) as f32;
+            let (start, end) = if horizontal {
+                (r.lerp_inside(point(0.0, a)), r.lerp_inside(point(1.0, a)))
+            } else {
+                (r.lerp_inside(point(a, 0.0)), r.lerp_inside(point(a, 1.0)))
+            };
+            p.line_segment([start, end], Stroke::new(scale * 0.75, TRACK));
+        }
+    }
+    let lo = number(&w["y range"]["min"], 0.0);
+    let hi = number(&w["y range"]["max"], 100.0);
+    for series in items(&w["add series"]) {
+        let mut fields = string(series).split('@');
+        let Some(rgb) = fields.nth(1) else { continue };
+        let ink = color(&Value::from(rgb), ACCENT);
+        let data: Vec<f32> = fields
+            .next()
+            .unwrap_or("")
+            .split(',')
+            .filter_map(|s| s.trim().parse::<f32>().ok().filter(|f| f.is_finite()))
+            .collect();
+        let points: Vec<_> = data
+            .iter()
+            .enumerate()
+            .map(|(i, y)| {
+                r.lerp_inside(point(
+                    i as f32 / data.len().saturating_sub(1).max(1) as f32,
+                    1.0 - (*y - lo) / (hi - lo).max(1.0),
+                ))
+            })
+            .collect();
+        if w["type"] == "Column" {
+            for x in points {
+                p.line_segment([point(x.x, r.bottom()), x], Stroke::new(scale * 2.0, ink));
+            }
+        } else if points.len() >= 2 {
+            p.polyline(points, Stroke::new(scale * 2.0, ink));
+        }
+    }
+}
+
+fn record_text(value: &Value) -> &str {
+    let text = value
+        .as_str()
+        .or_else(|| value["name"].as_str())
+        .unwrap_or("");
+    let mut parts = text.split('@');
+    let first = parts.next().unwrap_or("");
+    if first.parse::<usize>().is_ok() {
+        parts.next().unwrap_or(first)
+    } else {
+        first
+    }
+}
+
+pub(super) fn key_hidden(w: &Value, index: usize) -> bool {
+    items(&w["button's ctrl"]).iter().any(|ctrl| {
+        let mut parts = string(ctrl).split('@');
+        parts.next().and_then(|s| s.parse::<usize>().ok()) == Some(index)
+            && parts.any(|c| c == "LV_BTNMATRIX_CTRL_HIDDEN")
+    })
+}
+
+pub(super) fn key_cells(r: Rect, w: &Value) -> Vec<(Rect, String)> {
+    let mut rows = vec![Vec::new()];
+    if w["widget"] == "Keyboard" {
+        let letters = if string(&w["mode"]).contains("Upper") {
+            ["QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"]
+        } else if string(&w["mode"]).contains("Num") {
+            ["123", "456", "789"]
+        } else {
+            ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
+        };
+        rows = letters
+            .iter()
+            .map(|s| s.chars().map(|c| c.to_string()).collect())
+            .collect();
+        rows.push(vec!["⌫".into(), "Space".into(), "↵".into()]);
+    } else {
+        for text in string(&w["button's text"]).split(',') {
+            if text == "\n" {
+                rows.push(Vec::new());
+            } else if !text.is_empty() {
+                rows.last_mut().unwrap().push(text.to_owned());
+            }
+        }
+    }
+    let mut cells = Vec::new();
+    let height = r.h / rows.len() as f32;
+    for (row, keys) in rows.into_iter().enumerate() {
+        let width = r.w / keys.len().max(1) as f32;
+        for (j, key) in keys.into_iter().enumerate() {
+            let rect = sized_rect(
+                r.left_top() + point(j as f32 * width, row as f32 * height),
+                point(width, height),
+            );
+            cells.push((rect, key));
+        }
+    }
+    cells
+}
+
+pub(super) fn tab_cells(r: Rect, w: &Value, scale: f32) -> Vec<(Rect, &str)> {
+    let tabs = items(&w["add tabs"]);
+    let count = tabs.len().max(1) as f32;
+    let h = (28.0 * scale).min(r.h);
+    tabs.iter()
+        .enumerate()
+        .map(|(i, tab)| {
+            let vertical = matches!(string(&w["tab position"]), "Left" | "Right");
+            let top = if w["tab position"] == "Bottom" {
+                r.bottom() - h
+            } else {
+                r.y
+            };
+            let rect = if vertical {
+                let width = (r.w * 0.3).max(1.0);
+                let x = if w["tab position"] == "Right" {
+                    r.right() - width
+                } else {
+                    r.x
+                };
+                sized_rect(
+                    point(x, r.y + r.h * i as f32 / count),
+                    point(width, r.h / count),
+                )
+            } else {
+                sized_rect(
+                    point(r.x + r.w * i as f32 / count, top),
+                    point(r.w / count, h),
+                )
+            };
+            (rect, record_text(tab))
+        })
+        .collect()
+}
+
+fn date(w: &Value, key: &str) -> (i32, i32, i32) {
+    let mut parts = string(&w[key])
+        .split('-')
+        .filter_map(|v| v.parse::<i32>().ok());
+    (
+        parts.next().unwrap_or(2020).clamp(1, 9999),
+        parts.next().unwrap_or(1).clamp(1, 12),
+        parts.next().unwrap_or(1).clamp(1, 31),
+    )
+}
+
+fn first_weekday(y: i32, m: i32) -> i32 {
+    let offsets = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let year = if m < 3 { y - 1 } else { y };
+    (year + year / 4 - year / 100 + year / 400 + offsets[(m - 1) as usize] + 1) % 7
+}
+
+fn month_length(y: i32, m: i32) -> i32 {
+    match m {
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+fn calendar(p: &Painter, r: Rect, w: &Value, scale: f32) {
+    let (y, m, _) = date(w, "shown date");
+    let today = date(w, "current date");
+    let rh = r.h / 8.0;
+    let cw = r.w / 7.0;
+    let s = scale.min(rh / 19.0).min(cw / 24.0);
+    let month = items(&w["month names"])
+        .get((m - 1) as usize)
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let header = point(r.center().x, r.y + rh * 0.5);
+    txt(
+        p,
+        header,
+        TextAnchor::Center,
+        &format!("{month} {y}"),
+        s,
+        WHITE,
+    );
+    txt(
+        p,
+        point(r.x + cw / 2.0, header.y),
+        TextAnchor::Center,
+        "‹",
+        s,
+        WHITE,
+    );
+    txt(
+        p,
+        point(r.right() - cw / 2.0, header.y),
+        TextAnchor::Center,
+        "›",
+        s,
+        WHITE,
+    );
+    for (i, n) in items(&w["day names"]).iter().take(7).enumerate() {
+        txt(
+            p,
+            point(r.x + (i as f32 + 0.5) * cw, r.y + rh * 1.5),
+            TextAnchor::Center,
+            string(n),
+            s,
+            LIGHT_GRAY,
+        );
+    }
+    let offset = first_weekday(y, m);
+    for day in 1..=month_length(y, m) {
+        let index = day + offset - 1;
+        let center = point(
+            r.x + ((index % 7) as f32 + 0.5) * cw,
+            r.y + ((index / 7 + 2) as f32 + 0.5) * rh,
+        );
+        if today == (y, m, day) {
+            p.rect_filled(centered_rect(center, point(cw, rh)), 2.0, ACCENT);
+        }
+        txt(p, center, TextAnchor::Center, &day.to_string(), s, WHITE);
+    }
+}
+
+pub(super) fn calendar_click(r: Rect, w: &mut Value, p: Point) {
+    let (mut y, mut m, _) = date(w, "shown date");
+    let col = (((p.x - r.x) / r.w * 7.0) as i32).clamp(0, 6);
+    let row = (((p.y - r.y) / r.h * 8.0) as i32).clamp(0, 7);
+    if row == 0 && (col == 0 || col == 6) {
+        m += if col == 0 { -1 } else { 1 };
+        if m == 0 {
+            y = (y - 1).max(1);
+            m = 12;
+        } else if m == 13 {
+            y = (y + 1).min(9999);
+            m = 1;
+        }
+        w["shown date"] = format!("{y:04}-{m:02}-01").into();
+    } else if row >= 2 {
+        let day = (row - 2) * 7 + col - first_weekday(y, m) + 1;
+        if day >= 1 && day <= month_length(y, m) {
+            w["current date"] = format!("{y:04}-{m:02}-{day:02}").into();
+        }
+    }
+}

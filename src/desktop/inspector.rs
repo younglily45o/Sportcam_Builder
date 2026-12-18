@@ -1,0 +1,738 @@
+use cpui::{Color, IconName, Sizing, Ui};
+use serde_json::{Value, json};
+
+const STYLE_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "Mix",
+        &[
+            "radius",
+            "opa_scale",
+            "clip_corner",
+            "mix_size",
+            "transform_width",
+            "transform_height",
+            "transform_angle",
+            "transform_zoom",
+        ],
+    ),
+    (
+        "Padding",
+        &[
+            "pad_top",
+            "pad_bottom",
+            "pad_left",
+            "pad_right",
+            "pad_inner",
+        ],
+    ),
+    (
+        "Margin",
+        &["margin_top", "margin_bottom", "margin_left", "margin_right"],
+    ),
+    (
+        "Background",
+        &[
+            "bg_color",
+            "bg_opa",
+            "bg_grad_color",
+            "bg_grad_dir",
+            "bg_main_stop",
+            "bg_grad_stop",
+            "bg_blend_mode",
+        ],
+    ),
+    (
+        "Border",
+        &[
+            "border_width",
+            "border_color",
+            "border_opa",
+            "border_side",
+            "border_post",
+            "border_blend_mode",
+        ],
+    ),
+    (
+        "Outline",
+        &[
+            "outline_width",
+            "outline_color",
+            "outline_opa",
+            "outline_pad",
+            "outline_blend_mode",
+        ],
+    ),
+    (
+        "Shadow",
+        &[
+            "shadow_width",
+            "shadow_color",
+            "shadow_opa",
+            "shadow_ofs_x",
+            "shadow_ofs_y",
+            "shadow_spread",
+            "shadow_blend_mode",
+        ],
+    ),
+    (
+        "Patter",
+        &[
+            "pattern_opa",
+            "pattern_recolor",
+            "pattern_recolor_opa",
+            "pattern_repeat",
+            "pattern_blend_mode",
+        ],
+    ),
+    (
+        "Value",
+        &[
+            "value_str",
+            "value_blend_mode",
+            "value_color",
+            "value_font",
+            "value_opa",
+            "value_letter_space",
+            "value_line_space",
+            "value_ofs_x",
+            "value_ofs_y",
+            "value_align",
+        ],
+    ),
+    (
+        "Text",
+        &[
+            "text_color",
+            "text_opa",
+            "text_font",
+            "text_letter_space",
+            "text_line_space",
+            "text_decor",
+            "text_sel_color",
+            "text_sel_bg_color",
+            "text_blend_mode",
+        ],
+    ),
+    (
+        "Line",
+        &[
+            "line_color",
+            "line_width",
+            "line_opa",
+            "line_dash_width",
+            "line_dash_gap",
+            "line_rounded",
+            "line_blend_mode",
+        ],
+    ),
+    (
+        "Image",
+        &[
+            "image_opa",
+            "image_recolor",
+            "image_recolor_opa",
+            "image_blend_mode",
+        ],
+    ),
+    (
+        "Transition",
+        &[
+            "transition_time",
+            "transition_delay",
+            "transition_prop_1",
+            "transition_prop_2",
+            "transition_prop_3",
+            "transition_prop_4",
+            "transition_prop_5",
+            "transition_prop_6",
+        ],
+    ),
+    (
+        "Scale",
+        &[
+            "scale_width",
+            "scale_border_width",
+            "scale_end_border_width",
+            "scale_end_line_width",
+            "scale_grad_color",
+            "scale_end_color",
+        ],
+    ),
+];
+
+pub(super) fn row<R>(ui: &mut Ui<'_>, label: &str, value: impl FnOnce(&mut Ui<'_>) -> R) -> R {
+    ui.row().w_fill().gap(4).items_center().children(|ui| {
+        ui.text(label)
+            .w(Sizing::Percent(0.43))
+            .truncate()
+            .tooltip(label);
+        value(ui)
+    })
+}
+
+pub(super) fn heading(ui: &mut Ui<'_>) {
+    row(ui, "Property", |ui| {
+        ui.text("Value").font_semibold();
+    });
+    ui.separator();
+}
+
+fn scalar(ui: &mut Ui<'_>, key: &str, v: &mut Value) -> bool {
+    match v {
+        Value::Null => {
+            ui.text("null").muted();
+            false
+        }
+        Value::Bool(b) => ui.checkbox(b, "").aria_label(key).changed(),
+        Value::Number(n) => {
+            if let Some(mut x) = n.as_i64() {
+                if ui
+                    .number_input(&mut x, i64::MIN..=i64::MAX)
+                    .small()
+                    .w_fill()
+                    .aria_label(key)
+                    .changed()
+                {
+                    *n = x.into();
+                    return true;
+                }
+            } else if let Some(mut x) = n.as_u64() {
+                if ui
+                    .number_input(&mut x, u64::MIN..=u64::MAX)
+                    .small()
+                    .w_fill()
+                    .aria_label(key)
+                    .changed()
+                {
+                    *n = x.into();
+                    return true;
+                }
+            } else if let Some(mut x) = n.as_f64()
+                && ui
+                    .number_input(&mut x, f64::MIN..=f64::MAX)
+                    .small()
+                    .w_fill()
+                    .aria_label(key)
+                    .changed()
+                && let Some(value) = serde_json::Number::from_f64(x)
+            {
+                *n = value;
+                return true;
+            }
+            false
+        }
+        Value::String(s) => {
+            if (key.contains("color") || key.ends_with("recolor"))
+                && let Some(rgb) = s
+                    .strip_prefix("0x")
+                    .filter(|hex| hex.len() == 6)
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            {
+                let mut color = Color::hex(rgb);
+                if ui.color_picker(&mut color).aria_label(key).changed() {
+                    let byte = |c: f32| (c.clamp(0., 1.) * 255.).round() as u8;
+                    *s = format!(
+                        "0x{:02x}{:02x}{:02x}",
+                        byte(color.r),
+                        byte(color.g),
+                        byte(color.b)
+                    );
+                    return true;
+                }
+                return false;
+            }
+            ui.key("text-value", |ui| {
+                if s.contains('\n') {
+                    ui.textarea(s).aria_label(key).changed()
+                } else {
+                    ui.text_input(s).small().w_fill().aria_label(key).changed()
+                }
+            })
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn editor(ui: &mut Ui<'_>, key: &str, v: &mut Value) -> bool {
+    ui.key(key, |ui| match v {
+        Value::Object(map) => {
+            let mut changed = false;
+            ui.collapsible(key).children(|ui| {
+                for (name, item) in map {
+                    changed |= editor(ui, name, item);
+                }
+            });
+            changed
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            ui.collapsible(format_args!("{key} ({})", items.len()))
+                .children(|ui| {
+                    let mut remove = None;
+                    for (i, item) in items.iter_mut().enumerate() {
+                        ui.key(i, |ui| {
+                            changed |= editor(ui, &format!("[{i}]"), item);
+                            if ui.button("Remove entry").small().clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = remove {
+                        items.remove(i);
+                        changed = true;
+                    }
+                    if ui.button("Add entry").small().clicked() {
+                        items.push(
+                            items
+                                .last()
+                                .cloned()
+                                .unwrap_or(Value::String(String::new())),
+                        );
+                        changed = true;
+                    }
+                });
+            changed
+        }
+        value => row(ui, key, |ui| scalar(ui, key, value)),
+    })
+}
+
+pub(super) fn select_string<'a>(
+    ui: &mut Ui<'_>,
+    label: &str,
+    value: &mut String,
+    choices: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    ui.key(label, |ui| {
+        row(ui, label, |ui| {
+            let mut selected = value.as_str();
+            let mut options: Vec<_> = choices.into_iter().map(|s| (s, s)).collect();
+            // Keep values from other project versions visible until the user replaces them.
+            if !options.iter().any(|&(s, _)| s == selected) {
+                options.push((selected, selected));
+            }
+            if ui
+                .select(&mut selected, &options)
+                .w_fill()
+                .aria_label(label)
+                .changed()
+            {
+                *value = selected.to_owned();
+                return true;
+            }
+            false
+        })
+    })
+}
+
+pub(super) fn properties(
+    ui: &mut Ui<'_>,
+    node: &mut Value,
+    font_type_count: u64,
+    images: &Value,
+) -> bool {
+    let mut changed = false;
+    ui.column().w_fill().gap(3).children(|ui| {
+        let class = node["class"].as_str().unwrap_or_default().to_owned();
+        let Some(fields) = node.as_object_mut() else {
+            return;
+        };
+        for (k, v) in fields {
+            if !matches!(
+                k.as_str(),
+                "class"
+                    | "widget"
+                    | "styles"
+                    | "geometry"
+                    | "children"
+                    | "name"
+                    | "event callback"
+                    | "text"
+                    | "string id"
+                    | "hidden"
+                    | "locked"
+                    | "click"
+                    | "drag"
+            ) {
+                changed |= match (class.as_str(), k.as_str(), v) {
+                    ("lv_label" | "lv_roller", "align", Value::String(s)) => {
+                        select_string(ui, "Align", s, ["Left", "Center", "Right", "Auto"])
+                    }
+                    (
+                        "lv_label" | "lv_msgbox",
+                        "font type" | "font type(bg)" | "font type(btn)" | "font type(btn_bg)",
+                        Value::String(s),
+                    ) => {
+                        let fonts: Vec<_> = (0..font_type_count)
+                            .map(|i| format!("Font_Type{i}"))
+                            .collect();
+                        select_string(
+                            ui,
+                            if k == "font type" { "Font Type" } else { k },
+                            s,
+                            fonts.iter().map(String::as_str),
+                        )
+                    }
+                    ("lv_label", "long mode", Value::String(s)) => select_string(
+                        ui,
+                        "Long mode",
+                        s,
+                        ["Expand", "Break", "Dot", "Roll", "Roll Circularly", "Crop"],
+                    ),
+                    ("lv_img" | "lv_imgbtn", key, Value::String(s))
+                        if key == "source" || key.starts_with("source ") =>
+                    {
+                        let names = images
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|i| i["name"].as_str());
+                        select_string(
+                            ui,
+                            key,
+                            s,
+                            std::iter::once("default").chain(names.filter(|n| *n != "default")),
+                        )
+                    }
+                    (class, key, Value::String(s)) if options(class, key).is_some() => {
+                        select_string(ui, key, s, options(class, key).unwrap().split('|'))
+                    }
+                    (_, _, value) => editor(ui, k, value),
+                };
+            }
+        }
+    });
+    changed
+}
+
+fn options(class: &str, key: &str) -> Option<&'static str> {
+    Some(match (class, key) {
+        (_, "text align") => "Left|Center|Right|Auto",
+        (_, "layout") => {
+            "Off|Center|Column Left|Column Mid|Column Right|Row Top|Row Mid|Row Bottom|Pretty Top|Pretty Mid|Pretty Bottom|Grid"
+        }
+        (_, "fit") => "None|Tight|Parent|Max",
+        ("lv_btn" | "lv_imgbtn", "state") => {
+            "Released|Pressed|Disabled|Checked Released|Checked Pressed|Checked Disabled"
+        }
+        (_, "animation state" | "switch") => "On|Off",
+        (_, "scrollbars") => "Off|On|Drag|Auto|Hide|Unhide",
+        ("lv_bar", "type") => "Normal|Symmetrical|Custom",
+        ("lv_slider", "type") => "Normal|Symmetrical|Range",
+        ("lv_chart", "type") => "None|Line|Column",
+        ("lv_cpicker", "type") => "Disc|Rect",
+        ("lv_cpicker", "color mode") => "Hue|Saturation|Value",
+        (_, "spin dir") => "Forward|Backward",
+        (_, "spin type") => "Spinning|Fill Spin|Constant",
+        (_, "tab position") => "Top|Bottom|Left|Right|None",
+        ("lv_dropdown", "dir") => "Up|Down|Left|Right",
+        ("lv_dropdown", "arrow") => "None|Up|Down|Left|Right",
+        ("lv_kb", "mode") => "Text Lower|Text Upper|Special|Num",
+        _ => return None,
+    })
+}
+
+pub(super) fn styles(ui: &mut Ui<'_>, node: &mut Value, index: &mut usize, fonts: &Value) -> bool {
+    let class = node["class"].as_str().unwrap_or_default().to_owned();
+    let Some(styles) = node.get_mut("styles").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    if styles.is_empty() {
+        return false;
+    }
+    *index = (*index).min(styles.len() - 1);
+    let mut part = styles[*index]["part"].clone();
+    let state = styles[*index]["state"].clone();
+    let mut parts = Vec::new();
+    for s in styles.iter() {
+        if !parts.iter().any(|(p, _)| p == &s["part"]) {
+            parts.push((s["part"].clone(), part_name(&class, &s["part"])));
+        }
+    }
+    row(ui, "Part", |ui| {
+        ui.select(&mut part, &parts)
+            .small()
+            .w_fill()
+            .aria_label("Style part")
+            .response()
+    });
+    let states: Vec<_> = styles
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s["part"] == part)
+        .map(|(i, s)| {
+            let label = match s["state"].as_u64() {
+                Some(n @ 0..=6) => [
+                    "DEFAULT", "CHECKED", "FOCUSED", "EDITED", "HOVERED", "PRESSED", "DISABLED",
+                ][n as usize]
+                    .to_owned(),
+                _ => s["state"].to_string(),
+            };
+            (i, format!("LV_STATE_{label}"))
+        })
+        .collect();
+    if styles[*index]["part"] != part {
+        *index = states
+            .iter()
+            .find(|(i, _)| styles[*i]["state"] == state)
+            .unwrap_or(&states[0])
+            .0;
+    }
+    row(ui, "State", |ui| {
+        ui.select(index, &states)
+            .small()
+            .w_fill()
+            .aria_label("Style state")
+            .response()
+    });
+    let mut add = None;
+    let Some(style) = styles[*index].as_object_mut() else {
+        return false;
+    };
+    heading(ui);
+    let mut changed = false;
+    let mut groups: Vec<_> = STYLE_GROUPS
+        .iter()
+        .map(|(name, _)| name.to_string())
+        .collect();
+    groups.extend(
+        style
+            .iter()
+            .filter(|(g, v)| v.is_object() && !STYLE_GROUPS.iter().any(|(name, _)| name == g))
+            .map(|(g, _)| g.clone()),
+    );
+    for group in groups {
+        let mut keys: Vec<_> = STYLE_GROUPS
+            .iter()
+            .find(|(g, _)| *g == group)
+            .into_iter()
+            .flat_map(|(_, keys)| keys.iter().map(|k| k.to_string()))
+            .collect();
+        if let Some(existing) = style.get(&group) {
+            let Some(fields) = existing.as_object() else {
+                continue;
+            };
+            for key in fields.keys() {
+                if !keys.contains(key) {
+                    keys.push(key.clone());
+                }
+            }
+        }
+        ui.key((*index, &group), |ui| {
+            ui.collapsible(&group)
+                .default_open(style.contains_key(&group))
+                .children(|ui| {
+                    ui.column().w_fill().gap(2).children(|ui| {
+                        for key in keys {
+                            ui.key(&key, |ui| {
+                                let value = style.get_mut(&group).and_then(|g| g.get_mut(&key));
+                                if let Some(v) = value {
+                                    let reset = row(ui, &key, |ui| {
+                                        changed |= style_editor(ui, &key, v, fonts);
+                                        ui.button(format_args!("Reset {key}"))
+                                            .icon(IconName::Undo)
+                                            .icon_only()
+                                            .small()
+                                            .tooltip(format_args!("Reset {key}"))
+                                            .clicked()
+                                    });
+                                    if reset {
+                                        let fields =
+                                            style.get_mut(&group).unwrap().as_object_mut().unwrap();
+                                        fields.remove(&key);
+                                        if fields.is_empty() {
+                                            style.remove(&group);
+                                        }
+                                        changed = true;
+                                    }
+                                } else if row(ui, &key, |ui| {
+                                    ui.button("Inherited")
+                                        .small()
+                                        .ghost()
+                                        .w_fill()
+                                        .aria_label(format_args!("Set {key}"))
+                                        .tooltip(format_args!("Set {key} for this part and state"))
+                                        .clicked()
+                                }) {
+                                    add = Some((group.clone(), key.clone()));
+                                }
+                            });
+                        }
+                    });
+                });
+        });
+    }
+    if let Some((group, key)) = add {
+        let value = styles
+            .iter()
+            .find(|s| s["part"] == part && s["state"] == 0)
+            .and_then(|s| s.get(&group)?.get(&key))
+            .cloned()
+            .unwrap_or_else(|| initial_style_value(&key));
+        styles[*index][&group][&key] = value;
+        changed = true;
+    }
+    changed
+}
+
+fn style_editor(ui: &mut Ui<'_>, key: &str, value: &mut Value, fonts: &Value) -> bool {
+    if let Value::String(font) = value
+        && key.ends_with("_font")
+    {
+        let mut names: Vec<String> = (8..=48)
+            .step_by(2)
+            .map(|size| format!("montserrat {size} 4bpp"))
+            .collect();
+        for f in fonts.as_array().into_iter().flatten() {
+            if let (Some(name), Some(size), Some(bpp)) =
+                (f["name"].as_str(), f["size"].as_u64(), f["bpp"].as_u64())
+            {
+                names.push(format!(
+                    "{name} {size} {bpp}bpp{}",
+                    if f["compressed"] == true {
+                        " compressed"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+        }
+        if !names.contains(font) {
+            names.push(font.clone());
+        }
+        let options: Vec<_> = names.iter().map(|s| (s.as_str(), s.as_str())).collect();
+        let mut picked = font.as_str();
+        if ui
+            .select(&mut picked, &options)
+            .small()
+            .w_fill()
+            .aria_label(key)
+            .changed()
+        {
+            *font = picked.to_owned();
+            return true;
+        }
+        return false;
+    }
+    if let Some(mut n) = value.as_i64() {
+        let labels: &[&str] = match key {
+            "bg_grad_dir" => &["None", "Vertical", "Horizontal"],
+            "text_decor" => &[
+                "None",
+                "Underline",
+                "Strikethrough",
+                "Underline + strikethrough",
+            ],
+            "clip_corner" | "border_post" | "line_rounded" | "pattern_repeat" => &["Off", "On"],
+            k if k.ends_with("_blend_mode") => &["Normal", "Additive", "Subtractive"],
+            _ => &[],
+        };
+        if !labels.is_empty() {
+            let mut options: Vec<_> = labels
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (i as i64, s.to_string()))
+                .collect();
+            if !options.iter().any(|(v, _)| *v == n) {
+                options.push((n, n.to_string()));
+            }
+            if ui
+                .select(&mut n, &options)
+                .small()
+                .w_fill()
+                .aria_label(key)
+                .changed()
+            {
+                *value = n.into();
+                return true;
+            }
+            return false;
+        }
+        let range = if key.ends_with("_opa")
+            || matches!(key, "opa_scale" | "bg_main_stop" | "bg_grad_stop")
+        {
+            0..=255
+        } else {
+            i16::MIN as i64..=i16::MAX as i64
+        };
+        if ui
+            .number_input(&mut n, range)
+            .small()
+            .w_fill()
+            .aria_label(key)
+            .changed()
+        {
+            *value = n.into();
+            return true;
+        }
+        return false;
+    }
+    if value.is_array() || value.is_object() {
+        editor(ui, key, value)
+    } else {
+        scalar(ui, key, value)
+    }
+}
+
+fn initial_style_value(key: &str) -> Value {
+    if key.ends_with("color") {
+        json!("0xffffff")
+    } else if key.ends_with("font") {
+        json!("montserrat 16 4bpp")
+    } else if key == "value_str" {
+        json!("")
+    } else if key.ends_with("opa") || key == "opa_scale" || key == "bg_grad_stop" {
+        json!(255)
+    } else if key == "transform_zoom" {
+        json!(256)
+    } else {
+        json!(0)
+    }
+}
+
+fn part_name(class: &str, part: &Value) -> String {
+    let id = part.as_u64().unwrap_or(u64::MAX);
+    let name = match (class, id) {
+        ("lv_page" | "lv_list" | "lv_textarea", 1) => "SCROLLBAR",
+        ("lv_page" | "lv_list" | "lv_textarea", 2) => "EDGE_FLASH",
+        ("lv_page" | "lv_list", 64) => "SCROLLABLE",
+        ("lv_dropdown", 64) => "LIST",
+        ("lv_dropdown", 65) => "SCROLLBAR",
+        ("lv_dropdown", 66) => "SELECTED",
+        ("lv_tabview", 64) => "BG_SCROLLABLE",
+        ("lv_tabview", 65) => "TAB_BG",
+        ("lv_tabview", 66) => "TAB_BTN",
+        ("lv_tabview", 67) => "INDIC",
+        ("lv_msgbox", 64) => "BTN_BG",
+        ("lv_msgbox", 65) => "BTN",
+        ("lv_textarea" | "lv_spinbox", 3) => "CURSOR",
+        ("lv_textarea", 4) => "PLACEHOLDER",
+        ("lv_roller", 3) => "SELECTED",
+        ("lv_table", n @ 1..=16) => return format!("TABLE_PART_CELL{n}"),
+        ("lv_arc" | "lv_bar" | "lv_slider" | "lv_spinner" | "lv_switch", 1) => "INDIC",
+        ("lv_slider" | "lv_switch" | "lv_arc", 2) | ("lv_cpicker", 1) => "KNOB",
+        ("lv_gauge", 1) => "MAJOR",
+        ("lv_gauge", 2) => "NEEDLE",
+        ("lv_calendar", 1) => "HEADER",
+        ("lv_calendar", 2) => "DAY_NAMES",
+        ("lv_calendar", 3) => "DATE",
+        ("lv_chart", 1) => "SERIES_BG",
+        ("lv_chart", 2) => "SERIES",
+        ("lv_chart", 3) => "CURSOR",
+        ("lv_btnmatrix" | "lv_kb", 1) => "BTN",
+        ("lv_checkbox", 64) => "BULLET",
+        (
+            "lv_label" | "lv_img" | "lv_btn" | "lv_imgbtn" | "lv_cpicker" | "lv_cont" | "lv_line"
+            | "lv_lmeter" | "lv_led" | "lv_gauge" | "lv_dropdown",
+            0,
+        ) => "MAIN",
+        (_, 0) => "BG",
+        _ => return format!("Part {part}"),
+    };
+    let class = match class {
+        "lv_kb" => "keyboard",
+        "lv_lmeter" => "linemeter",
+        other => other.trim_start_matches("lv_"),
+    };
+    format!("{}_PART_{name}", class.to_uppercase())
+}

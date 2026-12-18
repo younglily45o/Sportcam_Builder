@@ -1,0 +1,1303 @@
+mod design;
+mod inspector;
+mod library;
+mod preferences;
+use preferences::Preferences;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use cpui::{
+    App, Appearance, Color, FileDialog, FileDialogOutcome, IconName, Options, Shortcut, Theme, Ui,
+};
+use serde_json::{Value, json};
+use sportcam_builder::{
+    canvas::Canvas,
+    editing, export,
+    project::{NewProjectOptions, Project, Screen},
+};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    fs,
+    path::{Path, PathBuf},
+};
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Page {
+    Design,
+    Resources,
+    Languages,
+    Settings,
+}
+
+struct Revision {
+    id: u64,
+    manifest: Value,
+    screens: Vec<Screen>,
+    language: Option<Value>,
+}
+impl Revision {
+    fn capture(p: &Project, id: u64) -> Self {
+        Self {
+            id,
+            manifest: p.manifest.clone(),
+            screens: p.screens.clone(),
+            language: p.language.clone(),
+        }
+    }
+    fn restore(&self, p: &mut Project) {
+        p.manifest = self.manifest.clone();
+        p.screens = self.screens.clone();
+        p.language = self.language.clone();
+    }
+}
+
+enum Action {
+    Open(PathBuf),
+    New(PathBuf, String, u32, u32),
+    Close,
+    Quit,
+}
+
+#[derive(Clone, Copy)]
+enum Picker {
+    Open,
+    SaveAs,
+    Export(export::Scope),
+    NewParent,
+    Palette,
+}
+
+pub struct Studio {
+    picker: Option<Picker>,
+    project: Option<Project>,
+    screen: usize,
+    selection: Option<Vec<usize>>,
+    page: Page,
+    canvas: Canvas,
+    history: VecDeque<Revision>,
+    current: usize,
+    serial: u64,
+    saved: Option<u64>,
+    preferences: Preferences,
+    last_autosave: Instant,
+    status: String,
+    error: bool,
+    pending: Option<Action>,
+    quitting: bool,
+    save_after_edit: Option<bool>,
+    export_after_edit: Option<export::Scope>,
+    preview: bool,
+    new_dialog: bool,
+    new_name: String,
+    first_screen: String,
+    new_depth: u32,
+    new_font_slots: usize,
+    new_palette: Option<(String, Value)>,
+    new_width: u32,
+    new_height: u32,
+    clipboard: Option<Value>,
+    style_index: usize,
+    new_screen: Option<String>,
+    lang_entry: String,
+    widget_filter: String,
+    toolbox_open: [bool; 3],
+    selected_tool: Option<&'static str>,
+    open_layers: BTreeSet<Vec<usize>>,
+    show_styles: bool,
+    as_child: bool,
+    remove_screen: bool,
+    raw: Option<(usize, Option<Vec<usize>>, String)>,
+    language_index: usize,
+    search: String,
+    asset_selection: library::ResourceSelection,
+    asset_kind: usize,
+    asset_draft: Option<Value>,
+    lang_draft: Option<String>,
+    manifest_draft: Option<String>,
+}
+
+pub fn run(initial: Option<PathBuf>) -> Result<()> {
+    let theme = Theme {
+        background: Color::hex(0x171c21),
+        surface: Color::hex(0x20262c),
+        muted: Color::hex(0x2a323a),
+        border: Color::hex(0x3a454f),
+        ..Theme::dark()
+            .with_accent(Color::hex(0x7fc7bc))
+            .with_font_size(14)
+    };
+    let pixels =
+        image::load_from_memory(include_bytes!("../assets/sportcam-builder.png"))?.into_rgba8();
+    let icon = cpui::Bitmap::from_rgba(pixels.width(), pixels.height(), pixels.into_raw())
+        .context("Invalid Sportcam Builder window icon")?;
+    let options = Options::new("Sportcam Builder")
+        .icon(icon)
+        .size(1360, 850)
+        .min_size(860, 560)
+        .appearance(Appearance::Dark)
+        .theme(theme)
+        .fonts(sportcam_builder::canvas::base_fonts());
+    let mut studio = Studio::new();
+    if let Some(path) = initial {
+        studio.perform(Action::Open(path));
+    }
+    cpui::run(options, studio).map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+impl Studio {
+    fn new() -> Self {
+        Self {
+            picker: None,
+            project: None,
+            screen: 0,
+            selection: None,
+            page: Page::Design,
+            canvas: Canvas::default(),
+            history: VecDeque::new(),
+            current: 0,
+            serial: 0,
+            saved: None,
+            preferences: Preferences::load(),
+            last_autosave: Instant::now(),
+            status: String::new(),
+            error: false,
+            pending: None,
+            quitting: false,
+            save_after_edit: None,
+            export_after_edit: None,
+            preview: false,
+            new_dialog: false,
+            new_name: "CameraUI".into(),
+            first_screen: "Screen_1".into(),
+            new_depth: 8,
+            new_font_slots: 5,
+            new_palette: None,
+            new_width: 320,
+            new_height: 240,
+            clipboard: None,
+            style_index: 0,
+            new_screen: None,
+            lang_entry: String::new(),
+            widget_filter: String::new(),
+            toolbox_open: [true, false, false],
+            selected_tool: None,
+            open_layers: BTreeSet::from([vec![]]),
+            show_styles: false,
+            as_child: false,
+            remove_screen: false,
+            raw: None,
+            language_index: 0,
+            search: String::new(),
+            asset_selection: library::ResourceSelection::single(0),
+            asset_kind: 0,
+            asset_draft: None,
+            lang_draft: None,
+            manifest_draft: None,
+        }
+    }
+    fn dirty(&self) -> bool {
+        self.project.is_some() && self.history.get(self.current).map(|r| r.id) != self.saved
+    }
+    fn tell(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+        self.error = false;
+    }
+    fn fail(&mut self, e: anyhow::Error) {
+        self.status = format!("{e:#}");
+        self.error = true;
+    }
+    fn clear_selection(&mut self) {
+        self.selection = None;
+        self.open_layers = BTreeSet::from([vec![]]);
+        self.raw = None;
+        self.asset_draft = None;
+        self.lang_draft = None;
+        self.manifest_draft = None;
+    }
+    fn record(&mut self) {
+        if let Some(p) = &self.project {
+            self.history.truncate(self.current + 1);
+            self.serial += 1;
+            self.history.push_back(Revision::capture(p, self.serial));
+            while self.history.len() > self.preferences.undo_limit {
+                self.history.pop_front();
+            }
+            self.current = self.history.len() - 1;
+        }
+    }
+    fn replace(&mut self, p: Project) {
+        self.preferences.opened(&p.manifest_path);
+        let prefs_result = self.preferences.save();
+        self.project = Some(p);
+        self.screen = 0;
+        self.clear_selection();
+        self.canvas = Canvas::default();
+        self.asset_selection = library::ResourceSelection::single(0);
+        self.language_index = 0;
+        self.page = Page::Design;
+        self.history.clear();
+        self.current = 0;
+        self.record();
+        self.saved = Some(self.serial);
+        self.tell("Project opened");
+        self.last_autosave = Instant::now();
+        if let Err(e) = prefs_result {
+            self.fail(e.context("Project opened, but recent list could not be written"));
+        }
+    }
+    fn undo(&mut self, redo: bool) {
+        let next = if redo {
+            self.current.checked_add(1)
+        } else {
+            self.current.checked_sub(1)
+        };
+        if let (Some(n), Some(p)) = (next, &mut self.project)
+            && let Some(rev) = self.history.get(n)
+        {
+            rev.restore(p);
+            self.asset_selection = library::ResourceSelection::single(0);
+            self.current = n;
+            self.screen = self.screen.min(p.screens.len().saturating_sub(1));
+            self.clear_selection();
+        }
+    }
+    fn perform(&mut self, action: Action) {
+        let result = match action {
+            Action::Open(p) => Project::open(&p),
+            Action::New(path, name, w, h) => Project::create_with_options(
+                &path,
+                &name,
+                w,
+                h,
+                NewProjectOptions {
+                    screen_name: self.first_screen.trim(),
+                    color_depth: self.new_depth,
+                    max_font_types: self.new_font_slots,
+                    palette: self.new_palette.as_ref().map(|(_, v)| v),
+                },
+            ),
+            Action::Close => {
+                *self = Self::new();
+                return;
+            }
+            Action::Quit => {
+                self.quitting = true;
+                return;
+            }
+        };
+        match result {
+            Ok(p) => self.replace(p),
+            Err(e) => self.fail(e),
+        }
+    }
+    fn request(&mut self, act: Action) {
+        if self.dirty() {
+            self.pending = Some(act)
+        } else {
+            self.perform(act)
+        }
+    }
+    fn save(&mut self, destination: Option<&Path>) -> bool {
+        let Some(p) = &mut self.project else {
+            return false;
+        };
+        let copy = destination.is_some();
+        let result = if let Some(dir) = destination {
+            let name = p.manifest_path.file_name().unwrap_or_default().to_owned();
+            p.save_as(&dir.join(name))
+        } else {
+            p.save()
+        };
+        match result {
+            Ok(()) => {
+                if let Some(rev) = self.history.get_mut(self.current) {
+                    *rev = Revision::capture(p, rev.id);
+                    self.saved = Some(rev.id);
+                }
+                let msg = format!("Saved {}", p.manifest_path.display());
+                if copy {
+                    self.preferences.opened(&p.manifest_path);
+                }
+                self.tell(msg);
+                self.last_autosave = Instant::now();
+                if copy && let Err(e) = self.preferences.save() {
+                    self.fail(e.context("Project saved, but recent list could not be written"));
+                }
+                true
+            }
+            Err(e) => {
+                self.fail(e);
+                false
+            }
+        }
+    }
+    fn new_page(&mut self, name: &str) -> Result<()> {
+        ensure!(
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "Use letters, numbers and underscores"
+        );
+        let p = self.project.as_mut().context("Open a project first")?;
+        let prefix = p
+            .manifest_path
+            .file_stem()
+            .context("Missing manifest filename")?
+            .to_string_lossy();
+        let path = format!("{prefix}.{name}.lvglscr");
+        ensure!(
+            !p.screens.iter().any(|s| s.path.eq_ignore_ascii_case(&path)
+                || s.data["name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name))),
+            "A screen already uses this name"
+        );
+        ensure!(
+            !p.manifest_path.parent().unwrap().join(&path).exists(),
+            "An unregistered screen already uses that filename"
+        );
+        p.screens.push(Screen {
+            path,
+            data: json!({"name":name,"event callback":"","screen color":"0xffffff","widgets":[]}),
+        });
+        self.screen = p.screens.len() - 1;
+        self.clear_selection();
+        self.record();
+        Ok(())
+    }
+    fn pick(&mut self, ui: &mut Ui<'_>, operation: Picker) {
+        if self.picker.is_some() {
+            return;
+        }
+        let dialog = match operation {
+            Picker::Open => FileDialog::open_file().filter("LVGLBuilder project", &["lvglp"]),
+            Picker::Palette => FileDialog::open_file().filter("XMC palette", &["xmc"]),
+            Picker::NewParent => FileDialog::open_folder().title("Choose parent folder"),
+            Picker::SaveAs => FileDialog::save_file()
+                .title("Name the new project directory")
+                .file_name("CameraUI-copy"),
+            Picker::Export(_) => FileDialog::save_file()
+                .title("Name a new C output directory")
+                .file_name("sportcam-ui"),
+        };
+        self.picker = Some(operation);
+        ui.show_file_dialog("studio-file-picker", dialog);
+    }
+
+    fn finish_picker(&mut self, ui: &mut Ui<'_>) {
+        let Some(outcome) = ui.file_dialog_outcome("studio-file-picker") else {
+            return;
+        };
+        let Some(operation) = self.picker.take() else {
+            return;
+        };
+        let path = match outcome {
+            FileDialogOutcome::Chosen([path]) => path.clone(),
+            FileDialogOutcome::Unavailable => {
+                self.fail(anyhow::anyhow!(
+                    "The system file dialog could not be opened"
+                ));
+                return;
+            }
+            _ => return,
+        };
+        match operation {
+            Picker::Open => self.request(Action::Open(path)),
+            Picker::SaveAs => {
+                self.save(Some(&path));
+            }
+            Picker::Export(scope) => {
+                if let Some(project) = self.project.as_ref() {
+                    match export::export_scope(project, &path, scope) {
+                        Ok(msg) => self.tell(msg),
+                        Err(err) => self.fail(err),
+                    }
+                }
+            }
+            Picker::NewParent => {
+                let name = self.new_name.trim().to_owned();
+                ui.close_dialog("new-project");
+                self.new_dialog = false;
+                self.request(Action::New(
+                    path.join(&name).join(format!("{name}.lvglp")),
+                    name,
+                    self.new_width,
+                    self.new_height,
+                ));
+            }
+            Picker::Palette => {
+                match fs::read_to_string(&path)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|s| sportcam_builder::palette::parse_palette(&s))
+                {
+                    Ok(palette) => {
+                        self.new_palette = Some((
+                            path.file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned(),
+                            palette,
+                        ))
+                    }
+                    Err(err) => self.fail(err),
+                }
+            }
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        let has_project = self.project.is_some();
+        ui.row()
+            .w_fill()
+            .px(12)
+            .py(6)
+            .gap(5)
+            .bg(theme.surface)
+            .children(|ui| {
+                ui.icon(IconName::Layers).size(20).text_color(theme.accent);
+                ui.heading("Sportcam Builder").text_size(18);
+                ui.vertical_separator();
+                if ui.button("New").ghost().clicked() {
+                    self.new_dialog = true;
+                }
+                if ui
+                    .button("Open…")
+                    .ghost()
+                    .icon(IconName::FolderOpen)
+                    .clicked()
+                {
+                    self.pick(ui, Picker::Open);
+                }
+                let recent = ui
+                    .button("Recent")
+                    .ghost()
+                    .disabled(self.preferences.recent.is_empty())
+                    .response();
+                let choice = ui
+                    .dropdown_menu(&recent)
+                    .children(|ui| {
+                        self.preferences.recent.iter().find_map(|path| {
+                            ui.menu_item(path.display()).clicked().then(|| path.clone())
+                        })
+                    })
+                    .flatten();
+                if let Some(path) = choice {
+                    self.request(Action::Open(path));
+                }
+                if has_project {
+                    ui.vertical_separator();
+                    if ui
+                        .button("Save")
+                        .primary()
+                        .icon(IconName::Save)
+                        .tooltip("Ctrl+S")
+                        .clicked()
+                    {
+                        self.save_after_edit = Some(false);
+                    }
+                    if ui.button("Save as…").ghost().clicked() {
+                        self.save_after_edit = Some(true);
+                    }
+                    let trigger = ui.button("Export C…").outline().response();
+                    ui.dropdown_menu(&trigger).children(|ui| {
+                        for (label, scope) in [
+                            ("Full project", export::Scope::All),
+                            ("Screens", export::Scope::Screens),
+                            ("Images", export::Scope::Images),
+                            ("Fonts", export::Scope::Fonts),
+                            ("Palette", export::Scope::Palette),
+                            ("Languages", export::Scope::Languages),
+                        ] {
+                            if ui.menu_item(label).clicked() {
+                                self.export_after_edit = Some(scope);
+                            }
+                        }
+                    });
+                    ui.spacer();
+                    if ui.button("Close project").ghost().clicked() {
+                        self.request(Action::Close);
+                    }
+                }
+            });
+        let dirty = self.dirty();
+        if let Some(p) = &self.project {
+            ui.row().w_fill().px(12).py(5).gap(8).children(|ui| {
+                ui.segmented(&mut self.page)
+                    .small()
+                    .aria_label("Workspace")
+                    .children(|tabs| {
+                        tabs.item(Page::Design, "Design");
+                        tabs.item(Page::Resources, "Resources");
+                        tabs.item(Page::Languages, "Languages");
+                        tabs.item(Page::Settings, "Display & project");
+                    });
+                ui.spacer();
+                ui.text(
+                    p.manifest_path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy(),
+                )
+                .muted();
+                if dirty {
+                    ui.text("Modified").text_color(theme.warning);
+                }
+            });
+        }
+    }
+
+    fn dialogs(&mut self, ui: &mut Ui<'_>) {
+        if self.pending.is_some() {
+            let key = "confirm-unsaved";
+            ui.open_dialog(key);
+            let choice = ui
+                .dialog(key)
+                .title("Save project changes?")
+                .children(|ui| {
+                    ui.row().gap(8).children(|ui| {
+                        if ui.button("Save").primary().clicked() {
+                            return Some(true);
+                        }
+                        if ui.button("Discard changes").outline().clicked() {
+                            return Some(false);
+                        }
+                        if ui.button("Cancel").ghost().clicked() {
+                            ui.close_dialog(key);
+                            self.pending = None;
+                        }
+                        None
+                    })
+                })
+                .flatten();
+            if ui.dialog_dismissed(key) {
+                self.pending = None;
+            }
+            if let Some(save) = choice
+                && (!save || self.save(None))
+                && let Some(action) = self.pending.take()
+            {
+                ui.close_dialog(key);
+                self.perform(action);
+            }
+            return;
+        }
+        if self.new_dialog {
+            self.new_project_dialog(ui);
+        }
+        if let Some(name) = &mut self.new_screen {
+            let key = "add-screen";
+            ui.open_dialog(key);
+            let add = ui
+                .dialog(key)
+                .title("Add screen")
+                .children(|ui| {
+                    ui.text_input(name).aria_label("Screen name").autofocus();
+                    dialog_buttons(ui, "Add screen")
+                })
+                .unwrap_or_default();
+            if add.0 {
+                let name = name.trim().to_owned();
+                match self.new_page(&name) {
+                    Ok(()) => {
+                        self.new_screen = None;
+                        ui.close_dialog(key);
+                    }
+                    Err(err) => self.fail(err),
+                }
+            } else if add.1 || ui.dialog_dismissed(key) {
+                self.new_screen = None;
+                ui.close_dialog(key);
+            }
+        }
+        if self.remove_screen {
+            let key = "remove-screen";
+            ui.open_dialog(key);
+            let remove = ui
+                .dialog(key)
+                .title("Remove screen from project?")
+                .children(|ui| {
+                    ui.text("The existing screen file stays in the project directory.");
+                    dialog_buttons(ui, "Remove")
+                })
+                .unwrap_or_default();
+            if remove.0 || remove.1 || ui.dialog_dismissed(key) {
+                ui.close_dialog(key);
+                self.remove_screen = false;
+            }
+            if remove.0
+                && let Some(p) = &mut self.project
+                && self.screen < p.screens.len()
+            {
+                p.screens.remove(self.screen);
+                self.screen = self.screen.min(p.screens.len().saturating_sub(1));
+                self.clear_selection();
+                self.record();
+            }
+        }
+        if let Some((_, _, draft)) = &mut self.raw {
+            let (accept, cancel) = json_dialog(ui, "Widget or screen properties", draft);
+            if cancel {
+                self.raw = None;
+            }
+            if accept && let Some((index, path, draft)) = self.raw.as_ref() {
+                let parsed = serde_json::from_str::<Value>(draft)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|val| {
+                        ensure!(val.is_object(), "Expected a JSON object");
+                        if path.is_none() {
+                            ensure!(
+                                val["widgets"].is_array(),
+                                "Screen must contain a widgets array"
+                            );
+                        } else {
+                            ensure!(val["class"].is_string(), "Widget must contain a class");
+                        }
+                        Ok(val)
+                    });
+                match parsed {
+                    Ok(val) => {
+                        if let Some(s) = self
+                            .project
+                            .as_mut()
+                            .and_then(|p| p.screens.get_mut(*index))
+                        {
+                            if let Some(path) = path {
+                                if let Some(w) = editing::widget_mut(&mut s.data, path) {
+                                    *w = val;
+                                }
+                            } else {
+                                s.data = val;
+                            }
+                            self.raw = None;
+                            self.record();
+                        }
+                    }
+                    Err(err) => self.fail(err),
+                }
+            }
+        }
+    }
+
+    fn new_project_dialog(&mut self, ui: &mut Ui<'_>) {
+        let key = "new-project";
+        ui.open_dialog(key);
+        let (create, cancel) = ui
+            .dialog(key)
+            .title("New project")
+            .children(|ui| {
+                ui.text("Project name");
+                ui.text_input(&mut self.new_name)
+                    .aria_label("Project name")
+                    .autofocus();
+                ui.text("First screen");
+                ui.text_input(&mut self.first_screen)
+                    .aria_label("First screen");
+                ui.text("Color depth");
+                ui.segmented(&mut self.new_depth)
+                    .aria_label("Color depth")
+                    .children(|group| {
+                        for depth in [8, 24, 32] {
+                            group.item(depth, format!("{depth} bpp"));
+                        }
+                    });
+                if self.new_depth == 8 {
+                    ui.row().gap(8).children(|ui| {
+                        ui.text(
+                            self.new_palette
+                                .as_ref()
+                                .map(|(s, _)| s.as_str())
+                                .unwrap_or("DemoKit"),
+                        );
+                        if ui.button("Choose XMC…").outline().clicked() {
+                            self.pick(ui, Picker::Palette);
+                        }
+                    });
+                }
+                ui.row().gap(12).children(|ui| {
+                    ui.column().w_fill().children(|ui| {
+                        ui.text("Width");
+                        ui.number_input(&mut self.new_width, 1..=16384)
+                            .aria_label("Width");
+                    });
+                    ui.column().w_fill().children(|ui| {
+                        ui.text("Height");
+                        ui.number_input(&mut self.new_height, 1..=16384)
+                            .aria_label("Height");
+                    });
+                    ui.column().w_fill().children(|ui| {
+                        ui.text("Font types");
+                        ui.number_input(&mut self.new_font_slots, 1..=255)
+                            .aria_label("Font types");
+                    });
+                });
+                dialog_buttons(ui, "Choose parent folder…")
+            })
+            .unwrap_or_default();
+        if create {
+            let name = self.new_name.trim();
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                self.fail(anyhow::anyhow!(
+                    "Use letters, numbers, hyphens or underscores for the project name"
+                ));
+            } else {
+                self.pick(ui, Picker::NewParent);
+            }
+        }
+        if cancel || ui.dialog_dismissed(key) {
+            self.new_dialog = false;
+            ui.close_dialog(key);
+        }
+    }
+
+    fn modal_open(&self) -> bool {
+        self.pending.is_some()
+            || self.new_dialog
+            || self.remove_screen
+            || self.new_screen.is_some()
+            || self.raw.is_some()
+            || self.asset_draft.is_some()
+            || self.lang_draft.is_some()
+            || self.manifest_draft.is_some()
+            || self.picker.is_some()
+    }
+
+    fn shortcuts(&mut self, ui: &mut Ui<'_>) {
+        let pressed = |key| ui.shortcut_pressed(Shortcut::command(key));
+        if pressed('n') || pressed('f') {
+            self.new_dialog = true;
+        } else if pressed('o') || pressed('w') {
+            self.pick(ui, Picker::Open);
+        } else if self.project.is_some() {
+            if pressed('s') {
+                self.save_after_edit = Some(false);
+            } else if ui.shortcut_pressed(Shortcut::command('s').shift()) {
+                self.save_after_edit = Some(true);
+            } else if pressed('e') {
+                self.export_after_edit = Some(export::Scope::All);
+            } else if pressed('z') {
+                self.undo(false);
+            } else if pressed('y') || ui.shortcut_pressed(Shortcut::command('z').shift()) {
+                self.undo(true);
+            } else if self.page == Page::Design {
+                if pressed('c') {
+                    self.widget_action(design::WidgetAction::Copy);
+                } else if pressed('v') {
+                    self.widget_action(design::WidgetAction::Paste);
+                } else if ui.shortcut_pressed(Shortcut::new(cpui::Key::Delete)) {
+                    self.widget_action(design::WidgetAction::Remove);
+                }
+            }
+        }
+    }
+}
+
+fn dialog_buttons(ui: &mut Ui<'_>, accept: &str) -> (bool, bool) {
+    ui.row().gap(8).children(|ui| {
+        (
+            ui.button(accept).primary().clicked(),
+            ui.button("Cancel").outline().clicked(),
+        )
+    })
+}
+
+fn json_dialog(ui: &mut Ui<'_>, title: &str, text: &mut String) -> (bool, bool) {
+    ui.open_dialog(title);
+    let (accept, cancel) = ui
+        .dialog(title)
+        .title(title)
+        .children(|ui| {
+            ui.textarea(text).multiline(14).aria_label(title);
+            dialog_buttons(ui, "Apply JSON")
+        })
+        .unwrap_or_default();
+    let cancel = cancel || ui.dialog_dismissed(title);
+    if accept || cancel {
+        ui.close_dialog(title);
+    }
+    (accept, cancel)
+}
+
+// Windows uses separate icons for the title bar and the task switcher.
+#[cfg(windows)]
+fn set_window_icons(ui: &mut Ui<'_>) {
+    use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::{System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*};
+
+    let Ok(window) = ui.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(window) = window.as_raw() else {
+        return;
+    };
+    let hwnd = window.hwnd.get();
+    ui.local_mut(
+        "icon-window",
+        || None,
+        |installed| {
+            if *installed == Some(hwnd) {
+                return;
+            }
+            // The live HWND belongs to this UI thread. LR_SHARED keeps the resource icons
+            // valid for the module lifetime without transferring ownership to this window.
+            unsafe {
+                let module = GetModuleHandleW(std::ptr::null());
+                for (kind, w, h) in [
+                    (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
+                    (ICON_BIG, SM_CXICON, SM_CYICON),
+                ] {
+                    let icon = LoadImageW(
+                        module,
+                        1 as *const u16,
+                        IMAGE_ICON,
+                        GetSystemMetrics(w),
+                        GetSystemMetrics(h),
+                        LR_SHARED,
+                    );
+                    if !icon.is_null() {
+                        PostMessageW(hwnd as _, WM_SETICON, kind as usize, icon as isize);
+                    }
+                }
+            }
+            *installed = Some(hwnd);
+        },
+    );
+}
+
+impl App for Studio {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        #[cfg(windows)]
+        set_window_icons(ui);
+        self.finish_picker(ui);
+        let modal = self.modal_open();
+        if !modal
+            && let Some(path) = ui
+                .dropped_files()
+                .iter()
+                .find(|p| {
+                    p.extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("lvglp"))
+                })
+                .cloned()
+        {
+            self.request(Action::Open(path));
+        }
+        let interval = Duration::from_secs(u64::from(self.preferences.autosave_minutes) * 60);
+        if !interval.is_zero() && self.project.is_some() {
+            if self.last_autosave.elapsed() >= interval {
+                self.last_autosave = Instant::now();
+                if self.dirty() && !modal {
+                    self.save_after_edit = Some(false);
+                }
+            }
+            ui.request_repaint_after(interval.saturating_sub(self.last_autosave.elapsed()));
+        }
+        ui.column()
+            .fill()
+            .disabled(self.picker.is_some())
+            .children(|ui| {
+                self.toolbar(ui);
+                ui.column().fill().children(|ui| {
+                    if self.project.is_some() {
+                        match self.page {
+                            Page::Design => self.design(ui),
+                            Page::Resources => self.resources(ui),
+                            Page::Languages => self.languages(ui),
+                            Page::Settings => self.settings(ui),
+                        }
+                    } else {
+                        ui.column().fill().p(32).gap(12).children(|ui| {
+                            ui.heading("Open an LVGLBuilder project");
+                            ui.row().gap(8).children(|ui| {
+                                if ui
+                                    .button("Open .lvglp…")
+                                    .primary()
+                                    .icon(IconName::FolderOpen)
+                                    .clicked()
+                                {
+                                    self.pick(ui, Picker::Open);
+                                }
+                                if ui.button("Create project…").outline().clicked() {
+                                    self.new_dialog = true;
+                                }
+                            });
+                        });
+                    }
+                });
+                if !self.status.is_empty() {
+                    let theme = ui.theme();
+                    ui.row()
+                        .w_fill()
+                        .bg(theme.surface)
+                        .px(12)
+                        .py(4)
+                        .children(|ui| {
+                            ui.text(&self.status).text_sm().text_color(if self.error {
+                                theme.danger
+                            } else {
+                                theme.muted_foreground
+                            });
+                        });
+                }
+            });
+        if !modal && !self.modal_open() {
+            self.shortcuts(ui);
+        }
+        self.dialogs(ui);
+        if self.quitting {
+            ui.quit();
+            return;
+        }
+        // Wait for the focused CPUI field to apply all input in this frame.
+        if let Some(copy) = self.save_after_edit.take() {
+            if copy {
+                self.pick(ui, Picker::SaveAs);
+            } else {
+                self.save(None);
+            }
+        }
+        if let Some(scope) = self.export_after_edit.take() {
+            self.pick(ui, Picker::Export(scope));
+        }
+    }
+
+    fn paint(&mut self, tag: u32, frame: &mut cpui::Frame<'_>, rect: cpui::Rect) {
+        if tag == sportcam_builder::canvas::CANVAS_TAG
+            && let Some(project) = &self.project
+        {
+            self.canvas
+                .paint(frame, rect, project, self.screen, &self.selection);
+        }
+    }
+
+    fn close_requested(&mut self, _: cpui::Window) -> bool {
+        if self.quitting || !self.dirty() {
+            true
+        } else {
+            self.pending = Some(Action::Quit);
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpui_test::{Harness, Role, Setup};
+
+    #[test]
+    fn widget_box_retains_collapsed_groups_after_filtering() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut studio = Studio::new();
+        studio.project = Some(Project::create(
+            &dir.path().join("ui/Camera.lvglp"),
+            "Camera",
+            320,
+            240,
+        )?);
+        let mut h = Harness::with(Setup::new().size(1360, 850), studio);
+        h.click(Role::Button, "Display");
+        h.settle();
+        assert!(h.find(Role::Button, "Label").is_none());
+        h.click(Role::TextInput, "Filter widgets");
+        h.type_text("label");
+        h.settle();
+        h.get(Role::Button, "Label");
+        h.key(cpui::Key::SelectAll);
+        h.key(cpui::Key::Delete);
+        h.settle();
+        assert!(h.find(Role::Button, "Label").is_none());
+        h.click(Role::Button, "Input");
+        h.settle();
+        h.get(Role::Button, "Slider");
+        Ok(())
+    }
+
+    #[test]
+    fn widget_shortcuts_edit_the_selection_and_leave_text_fields_in_charge() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("Camera/Camera.lvglp");
+        let mut studio = Studio::new();
+        studio.project = Some(Project::create(&path, "Camera", 320, 240)?);
+        studio.record();
+        let mut h = Harness::with(Setup::new().size(1360, 850), studio);
+        let widgets = |h: &Harness<Studio>| {
+            h.app.project.as_ref().unwrap().screens[0].data["widgets"].clone()
+        };
+        let source = h.get(Role::Button, "Label").center();
+        let revision = h.app.current;
+        h.click_at(source);
+        assert_eq!(h.app.selected_tool, Some("lv_label"));
+        assert_eq!(h.app.current, revision);
+        assert!(widgets(&h).as_array().unwrap().is_empty());
+        let target = h.get(Role::Image, "Screen canvas").center();
+        h.drag_at(source, target);
+        let geometry = &widgets(&h)[0]["geometry"];
+        assert!((geometry["x"].as_i64().unwrap() - 160).abs() <= 1);
+        assert!((geometry["y"].as_i64().unwrap() - 120).abs() <= 1);
+        h.shortcut(Shortcut::command('c'));
+        h.shortcut(Shortcut::command('v'));
+        assert_eq!(widgets(&h)[1]["name"], "label_1_2");
+        assert_eq!(h.app.selection.as_deref(), Some(&[1][..]));
+        h.click(Role::TextInput, "text");
+        h.key(cpui::Key::SelectAll);
+        h.shortcut(Shortcut::command('c'));
+        assert_eq!(h.app.clipboard.as_ref().unwrap()["name"], "label_1");
+        h.key(cpui::Key::Delete);
+        h.ctx.input.text.push_str("New caption");
+        h.shortcut(Shortcut::command('v'));
+        assert_eq!(widgets(&h)[1]["text"], "New caption");
+        assert_eq!(widgets(&h).as_array().unwrap().len(), 2);
+        h.click(Role::TreeItem, "label_1_2");
+        h.key(cpui::Key::Delete);
+        assert_eq!(widgets(&h).as_array().unwrap().len(), 1);
+        h.shortcut(Shortcut::command('z'));
+        assert_eq!(widgets(&h)[1]["text"], "New caption");
+        h.click(Role::Button, "Run");
+        h.shortcut(Shortcut::command('v'));
+        assert_eq!(widgets(&h).as_array().unwrap().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn layer_tree_drag_reparents_reorders_and_saves() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("UI/Camera.lvglp");
+        let mut project = Project::create(&file, "Camera", 320, 240)?;
+        let screen = &mut project.screens[0].data;
+        let root_name = screen["name"].as_str().unwrap().to_owned();
+        editing::add(screen, &[], "lv_label", 240)?;
+        editing::add(screen, &[], "lv_cont", 240)?;
+        let container = screen["widgets"][1]["name"].as_str().unwrap().to_owned();
+        screen["widgets"][0]["geometry"]["x"] = 25.into();
+        screen["widgets"][1]["geometry"]["x"] = 10.into();
+        let mut studio = Studio::new();
+        studio.project = Some(project);
+        studio.record();
+        let mut h = Harness::with(Setup::new().size(1360, 950), studio);
+        let drag = |h: &mut Harness<Studio>, source: &str, target: &str, fraction: f32| {
+            h.settle();
+            let a = h.get(Role::TreeItem, source).center();
+            let b = h.get(Role::TreeItem, target).rect();
+            h.drag_at(a, (b.x + b.w / 2., b.y + b.h * fraction));
+            h.settle();
+        };
+        drag(&mut h, "label_1", &container, 0.5);
+        assert_eq!(h.app.selection, Some(vec![0, 0]));
+        h.shortcut(Shortcut::command('s'));
+        let stored = Project::open(&file)?;
+        let child = &stored.screens[0].data["widgets"][0]["children"][0];
+        assert_eq!(child["name"], "label_1");
+        assert_eq!(child["geometry"]["x"], 15);
+        drag(&mut h, &container, "label_1", 0.5);
+        assert_eq!(h.app.current, 1);
+        drag(&mut h, "label_1", &root_name, 0.5);
+        assert_eq!(h.app.selection, Some(vec![1]));
+        drag(&mut h, "label_1", &container, 0.1);
+        assert_eq!(h.app.selection, Some(vec![0]));
+        drag(&mut h, "label_1", &container, 0.9);
+        assert_eq!(h.app.selection, Some(vec![1]));
+        h.shortcut(Shortcut::command('z'));
+        assert_eq!(
+            h.app.project.as_ref().unwrap().screens[0].data["widgets"][0]["name"],
+            "label_1"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn style_list_edits_only_the_selected_part_and_state() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("UI/Camera.lvglp");
+        let mut p = Project::create(&path, "Camera", 320, 240)?;
+        let screen = &mut p.screens[0].data;
+        let selection = editing::add(screen, &[], "lv_bar", 240)?;
+        let data = &mut screen["widgets"][0]["styles"];
+        data[7]["Background"]["bg_grad_dir"] = 2.into();
+        data[7]["Vendor"] = json!({"keep": 42});
+        let original = data.clone();
+        p.save()?;
+        let mut studio = Studio::new();
+        studio.project = Some(p);
+        studio.selection = Some(selection);
+        studio.show_styles = true;
+        studio.record();
+        studio.saved = Some(studio.serial);
+        let mut h = Harness::with(Setup::new().size(1400, 1400), studio);
+        for (field, choice) in [
+            ("Style part", "BAR_PART_INDIC"),
+            ("Style state", "LV_STATE_CHECKED"),
+        ] {
+            h.click(Role::ComboBox, field);
+            h.settle();
+            h.click(Role::ListBoxOption, choice);
+            h.settle();
+        }
+        assert!(!h.app.dirty());
+        h.click(Role::Button, "Background");
+        h.settle();
+        h.click(Role::Button, "Set bg_grad_dir");
+        h.settle();
+        assert_eq!(
+            h.get(Role::ComboBox, "bg_grad_dir").node.value(),
+            Some("Horizontal")
+        );
+        h.click(Role::ComboBox, "bg_grad_dir");
+        h.settle();
+        h.click(Role::ListBoxOption, "Vertical");
+        h.settle();
+        h.shortcut(Shortcut::command('s'));
+        let mut expected = original.clone();
+        expected[8]["Background"]["bg_grad_dir"] = 1.into();
+        assert_eq!(
+            Project::open(&path)?.screens[0].data["widgets"][0]["styles"],
+            expected
+        );
+        h.click(Role::Button, "Reset bg_grad_dir");
+        h.settle();
+        h.shortcut(Shortcut::command('s'));
+        assert_eq!(
+            Project::open(&path)?.screens[0].data["widgets"][0]["styles"],
+            original
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn label_dropdowns_use_project_font_slots_and_save_the_selected_values() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("Camera/Camera.lvglp");
+        let mut project = Project::create(&path, "Camera", 320, 240)?;
+        project.language.as_mut().unwrap()["max font type"] = 3.into();
+        let screen = &mut project.screens[0].data;
+        let selection = sportcam_builder::editing::add(screen, &[], "lv_label", 240)?;
+        screen["widgets"][0]["font type"] = "Font_Type8".into();
+        project.save()?;
+
+        let mut studio = Studio::new();
+        studio.project = Some(project);
+        studio.selection = Some(selection);
+        studio.record();
+        studio.saved = Some(studio.serial);
+        let mut h = Harness::with(Setup::new().size(1400, 1200), studio);
+        h.settle();
+        assert_eq!(
+            h.get(Role::ComboBox, "Font Type").node.value(),
+            Some("Font_Type8")
+        );
+        assert!(!h.app.dirty());
+        for (field, choices, pick) in [
+            (
+                "Font Type",
+                &["Font_Type0", "Font_Type1", "Font_Type2", "Font_Type8"][..],
+                "Font_Type2",
+            ),
+            ("Align", &["Left", "Center", "Right", "Auto"][..], "Center"),
+            (
+                "Long mode",
+                &["Expand", "Break", "Dot", "Roll", "Roll Circularly", "Crop"][..],
+                "Roll Circularly",
+            ),
+        ] {
+            h.click(Role::ComboBox, field);
+            h.settle();
+            let options = h.all(Role::ListBoxOption);
+            assert_eq!(
+                options
+                    .iter()
+                    .map(|o| o.name().unwrap())
+                    .collect::<Vec<_>>(),
+                choices
+            );
+            h.click(Role::ListBoxOption, pick);
+            h.settle();
+            assert_eq!(h.get(Role::ComboBox, field).node.value(), Some(pick));
+        }
+        h.click(Role::Button, "Undo");
+        assert_eq!(
+            h.app.project.as_ref().unwrap().screens[0].data["widgets"][0]["long mode"],
+            "Expand"
+        );
+        h.click(Role::Button, "Redo");
+        h.shortcut(Shortcut::command('s'));
+        assert!(!h.app.dirty());
+        let reopened = Project::open(&path)?;
+        let label = &reopened.screens[0].data["widgets"][0];
+        assert_eq!(label["align"], "Center");
+        assert_eq!(label["font type"], "Font_Type2");
+        assert_eq!(label["long mode"], "Roll Circularly");
+        Ok(())
+    }
+
+    #[test]
+    fn cpui_pickers_create_save_as_and_open_native_projects() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut studio = Studio::new();
+        studio.preferences = Preferences {
+            file: Some(temp.path().join("preferences.json")),
+            ..Default::default()
+        };
+        let mut h = Harness::with(Setup::new().size(1360, 850), studio);
+        h.click(Role::Button, "Create project…");
+        let (id, _) = h
+            .click(Role::Button, "Choose parent folder…")
+            .file_dialog
+            .unwrap();
+        h.ctx.input.file_dialog = Some((id, vec![temp.path().to_owned()]));
+        h.frame();
+        let original = temp.path().join("CameraUI/CameraUI.lvglp");
+        assert!(original.exists());
+        assert!(h.find(Role::Dialog, "New project").is_none());
+        let (id, _) = h.click(Role::Button, "Save as…").file_dialog.unwrap();
+        let copy = temp.path().join("copy");
+        h.ctx.input.file_dialog = Some((id, vec![copy.clone()]));
+        h.frame();
+        assert_eq!(
+            h.app.project.as_ref().unwrap().manifest_path,
+            copy.join("CameraUI.lvglp").canonicalize().unwrap()
+        );
+        let (id, _) = h.shortcut(Shortcut::command('o')).file_dialog.unwrap();
+        h.ctx.input.file_dialog = Some((id, vec![original.clone()]));
+        h.frame();
+        assert_eq!(
+            h.app.project.as_ref().unwrap().manifest_path,
+            original.canonicalize().unwrap()
+        );
+        assert!(!h.app.dirty());
+    }
+
+    #[test]
+    fn project_dialogs_cancel_without_replacing_the_loaded_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("camera").join("Camera.lvglp");
+        let mut studio = Studio::new();
+        studio.project = Some(Project::create(&path, "Camera", 320, 240).unwrap());
+        studio.record();
+        studio.saved = Some(studio.serial);
+        let mut harness = Harness::with(Setup::new().size(1360, 850), studio);
+        harness.shortcut(Shortcut::command('n'));
+        harness.frame();
+        assert!(harness.find(Role::Dialog, "New project").is_some());
+        harness.key(cpui::Key::Escape);
+        harness.frame();
+        assert!(!harness.app.new_dialog);
+        let screen = &mut harness.app.project.as_mut().unwrap().screens[0].data;
+        screen["event callback"] = "Capture".into();
+        harness.app.record();
+        assert!(!harness.app.close_requested(cpui::Window::MAIN));
+        harness.frame();
+        harness.frame();
+        harness.click(Role::Button, "Cancel");
+        assert!(harness.app.pending.is_none());
+        assert!(harness.app.dirty());
+        harness.shortcut(Shortcut::command('s'));
+        assert!(!harness.app.dirty());
+        assert_eq!(
+            Project::open(&path).unwrap().screens[0].data["event callback"],
+            "Capture"
+        );
+        assert!(harness.app.close_requested(cpui::Window::MAIN));
+    }
+}

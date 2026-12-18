@@ -1,0 +1,703 @@
+use super::{Page, Studio, inspector};
+use cpui::{Bitmap, IconName, Response, TreeUi, Ui};
+use serde_json::Value;
+use sportcam_builder::{canvas::ToolboxWidget, editing};
+
+impl Studio {
+    pub(super) fn design(&mut self, ui: &mut Ui<'_>) {
+        if self.project.is_none() {
+            return;
+        }
+        let mut widths = ui.local("design-pane-widths", || (190., 300., 325.));
+        if self.preview {
+            self.design_canvas(ui);
+        } else {
+            ui.resizable(&mut widths.0)
+                .min(175)
+                .max(440)
+                .min_rest(520)
+                .first(|ui| self.toolbox(ui))
+                .second(|ui| {
+                    ui.resizable(&mut widths.1)
+                        .size_second()
+                        .min(220)
+                        .max(520)
+                        .min_rest(295)
+                        .first(|ui| self.design_canvas(ui))
+                        .second(|ui| {
+                            ui.resizable(&mut widths.2)
+                                .vertical()
+                                .min(110)
+                                .min_rest(210)
+                                .first(|ui| self.scene_tree(ui))
+                                .second(|ui| {
+                                    ui.scroll()
+                                        .fill()
+                                        .p(10)
+                                        .gap(6)
+                                        .children(|ui| self.inspector(ui));
+                                });
+                        });
+                });
+        }
+        ui.local_mut("design-pane-widths", || widths, |kept| *kept = widths);
+    }
+
+    fn toolbox(&mut self, ui: &mut Ui<'_>) {
+        ui.column().fill().p(8).gap(6).children(|ui| {
+            ui.heading("Widget box");
+            ui.text_input(&mut self.widget_filter)
+                .placeholder("Filter widgets")
+                .aria_label("Filter widgets");
+            let query = self.widget_filter.trim().to_lowercase();
+            let can_add = !self.canvas.is_running()
+                && self
+                    .project
+                    .as_ref()
+                    .is_some_and(|p| self.screen < p.screens.len());
+            ui.scroll().fill().gap(4).children(|ui| {
+                for (index, group) in ["Display", "Input", "Layout"].into_iter().enumerate() {
+                    let mut widgets = editing::WIDGETS
+                        .iter()
+                        .copied()
+                        .filter(|&(class, name)| {
+                            let section = match class {
+                                "lv_cont" | "lv_page" | "lv_tabview" | "lv_list" | "lv_table" => {
+                                    "Layout"
+                                }
+                                "lv_btn" | "lv_btnmatrix" | "lv_imgbtn" | "lv_textarea"
+                                | "lv_checkbox" | "lv_cpicker" | "lv_dropdown" | "lv_kb"
+                                | "lv_roller" | "lv_slider" | "lv_spinbox" | "lv_switch" => "Input",
+                                _ => "Display",
+                            };
+                            section == group
+                                && (name.to_lowercase().contains(&query) || class.contains(&query))
+                        })
+                        .peekable();
+                    if widgets.peek().is_some() {
+                        let searching = !query.is_empty();
+                        let mut expanded = self.toolbox_open[index];
+                        ui.key((group, query.as_str()), |ui| {
+                            let section = ui.collapsible(group);
+                            let section = if searching {
+                                section.default_open(true)
+                            } else {
+                                section.open(&mut expanded)
+                            };
+                            section.children(|ui| {
+                                ui.column().w_fill().items_start().gap(1).children(|ui| {
+                                    for (class, name) in widgets {
+                                        ui.key(class, |ui| {
+                                            self.tool_button(ui, class, name, can_add);
+                                        });
+                                    }
+                                })
+                            });
+                        });
+                        if !searching {
+                            self.toolbox_open[index] = expanded;
+                        }
+                    }
+                }
+            });
+            ui.checkbox(&mut self.as_child, "Add inside selection");
+            ui.separator();
+            ui.row().gap(4).children(|ui| {
+                for (kind, label) in ["Images", "Fonts"].into_iter().enumerate() {
+                    if ui.button(label).small().clicked() {
+                        self.asset_kind = kind;
+                        self.asset_selection = super::library::ResourceSelection::single(0);
+                        self.page = Page::Resources;
+                    }
+                }
+            });
+        });
+    }
+
+    fn tool_button(&mut self, ui: &mut Ui<'_>, class: &'static str, name: &str, can_add: bool) {
+        let picture = widget_icon(class);
+        let button = ui.button(name);
+        let button = if self.selected_tool == Some(class) {
+            button.primary()
+        } else {
+            button.ghost()
+        }
+        .icon(picture)
+        .disabled(!can_add)
+        .tooltip(format_args!(
+            "Select {name}. Drag it onto the canvas to add it."
+        ))
+        .response();
+        if can_add
+            && ui.drag_source(&button, || ToolboxWidget {
+                class,
+                parent: insertion_parent(
+                    self.selection.as_deref().unwrap_or_default(),
+                    self.as_child,
+                )
+                .to_vec(),
+            })
+        {
+            self.selected_tool = Some(class);
+            ui.drag_preview(|ui| {
+                ui.row().gap(6).items_center().children(|ui| {
+                    ui.image(picture).size(24, 24);
+                    ui.text(name);
+                });
+            });
+        }
+        if button.clicked() {
+            self.selected_tool = Some(class);
+        }
+    }
+
+    fn scene_tree(&mut self, ui: &mut Ui<'_>) {
+        ui.column().fill().p(8).gap(4).children(|ui| {
+            ui.row().w_fill().gap(4).children(|ui| {
+                ui.heading("Screens");
+                ui.spacer();
+                let add = ui
+                    .button("Add screen")
+                    .tooltip("Add screen")
+                    .icon(IconName::Plus)
+                    .icon_only()
+                    .small()
+                    .response();
+                if add.clicked() {
+                    self.new_screen = Some(String::new());
+                }
+                let remove = ui
+                    .button("Unregister selected screen")
+                    .tooltip("Unregister selected screen")
+                    .icon(IconName::Minus)
+                    .icon_only()
+                    .small()
+                    .disabled(self.project.as_ref().is_none_or(|p| p.screens.is_empty()))
+                    .response();
+                if remove.clicked() {
+                    self.remove_screen = true;
+                }
+            });
+            let project = self.project.as_ref().unwrap();
+            let screens: Vec<_> = project
+                .screens
+                .iter()
+                .enumerate()
+                .map(|(i, screen)| (i, screen.data["name"].as_str().unwrap_or(&screen.path)))
+                .collect();
+            if ui
+                .select(&mut self.screen, &screens)
+                .w_fill()
+                .small()
+                .aria_label("Current screen")
+                .changed()
+            {
+                self.clear_selection();
+            }
+            ui.separator();
+            ui.heading("Layers");
+            let Some(screen) = self
+                .project
+                .as_ref()
+                .and_then(|p| p.screens.get(self.screen))
+            else {
+                return;
+            };
+            let mut drag = LayerTreeDrag {
+                screen: self.screen,
+                editing: !self.canvas.is_running(),
+                movement: None,
+            };
+            ui.key(&screen.path, |ui| {
+                ui.scroll().fill().children(|ui| {
+                    let mut chosen = Some(self.selection.clone().unwrap_or_default());
+                    ui.tree(&mut chosen)
+                        .expanded(&mut self.open_layers)
+                        .children(|tree| {
+                            let name = screen.data["name"].as_str().unwrap_or("Screen");
+                            let root = tree.item(vec![], name).icon(IconName::Layers);
+                            let response = root.children(|tree| {
+                                if let Some(nodes) = screen.data["widgets"].as_array() {
+                                    draw_tree(tree, nodes, &mut Vec::new(), false, &mut drag);
+                                }
+                            });
+                            drag.row(tree.ui(), &response, &[], name, false);
+                        });
+                    let selection = chosen.filter(|p| !p.is_empty());
+                    if selection != self.selection {
+                        self.selection = selection;
+                        self.raw = None;
+                    }
+                });
+            });
+            if let Some((source, target, placement)) = drag.movement {
+                let screen = &mut self.project.as_mut().unwrap().screens[self.screen].data;
+                match editing::move_layer(screen, &source, &target, placement) {
+                    Ok(path) if path != source => {
+                        self.open_layers = std::mem::take(&mut self.open_layers)
+                            .into_iter()
+                            .map(|p| moved_tree_path(p, &source, &path))
+                            .collect();
+                        self.selection = Some(path);
+                        self.reveal_selection();
+                        self.raw = None;
+                        self.record();
+                    }
+                    Ok(_) => {}
+                    Err(e) => self.fail(e),
+                }
+            }
+        });
+    }
+
+    fn reveal_selection(&mut self) {
+        if let Some(path) = &self.selection {
+            self.open_layers
+                .extend((0..path.len()).map(|n| path[..n].to_vec()));
+        }
+    }
+
+    fn design_canvas(&mut self, ui: &mut Ui<'_>) {
+        ui.column().fill().p(6).gap(6).children(|ui| {
+            ui.flow().w_fill().gap(4).children(|ui| {
+                if ui
+                    .button(if self.preview {
+                        "Back to design"
+                    } else {
+                        "Canvas only"
+                    })
+                    .small()
+                    .clicked()
+                {
+                    self.preview = !self.preview;
+                }
+                if !self.preview && !self.canvas.is_running() {
+                    for (label, hint, action, enabled) in [
+                        (
+                            "Copy",
+                            "Ctrl+C",
+                            WidgetAction::Copy,
+                            self.selection.is_some(),
+                        ),
+                        (
+                            "Paste",
+                            "Ctrl+V",
+                            WidgetAction::Paste,
+                            self.clipboard.is_some(),
+                        ),
+                        (
+                            "Delete",
+                            "Delete",
+                            WidgetAction::Remove,
+                            self.selection.is_some(),
+                        ),
+                    ] {
+                        if ui
+                            .button(label)
+                            .small()
+                            .tooltip(hint)
+                            .disabled(!enabled)
+                            .clicked()
+                        {
+                            self.widget_action(action);
+                        }
+                    }
+                }
+                if ui
+                    .button("Undo")
+                    .small()
+                    .disabled(self.current == 0)
+                    .clicked()
+                {
+                    self.undo(false);
+                }
+                if ui
+                    .button("Redo")
+                    .small()
+                    .disabled(self.current + 1 >= self.history.len())
+                    .clicked()
+                {
+                    self.undo(true);
+                }
+            });
+            let Some(p) = &mut self.project else { return };
+            let previous = self.selection.clone();
+            if self.screen < p.screens.len()
+                && self.canvas.show(ui, p, self.screen, &mut self.selection)
+            {
+                self.raw = None;
+                self.record();
+            }
+            if self.selection != previous {
+                self.reveal_selection();
+            }
+        });
+    }
+
+    fn inspector(&mut self, ui: &mut Ui<'_>) {
+        let Some(project) = &mut self.project else {
+            return;
+        };
+        let Some(screen) = project.screens.get_mut(self.screen) else {
+            ui.text("Add a screen to start editing.");
+            return;
+        };
+        if self
+            .selection
+            .as_deref()
+            .is_some_and(|p| editing::widget(&screen.data, p).is_none())
+        {
+            self.selection = None;
+        }
+        let mut edited = false;
+
+        let node = match self.selection.as_deref() {
+            Some(path) => editing::widget_mut(&mut screen.data, path),
+            None => Some(&mut screen.data),
+        };
+        if let Some(node) = node {
+            ui.key((&screen.path, &self.selection), |ui| {
+                if self.selection.is_some() {
+                    ui.segmented(&mut self.show_styles)
+                        .small()
+                        .aria_label("Inspector view")
+                        .children(|tabs| {
+                            tabs.item(false, "Properties");
+                            tabs.item(true, "Styles");
+                        });
+                    if self.show_styles {
+                        edited |= inspector::styles(
+                            ui,
+                            node,
+                            &mut self.style_index,
+                            &project.manifest["fonts"],
+                        );
+                        return;
+                    }
+                } else {
+                    ui.heading("Screen properties");
+                }
+                inspector::heading(ui);
+                for key in [
+                    "name",
+                    "event callback",
+                    "screen color",
+                    "hidden",
+                    "click",
+                    "drag",
+                    "locked",
+                    "text",
+                    "string id",
+                ] {
+                    if let Some(value) = node.get_mut(key) {
+                        if key == "string id"
+                            && let Value::String(id) = value
+                        {
+                            let ids = project
+                                .language
+                                .as_ref()
+                                .and_then(|l| l["string id"].as_array())
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str);
+                            edited |= inspector::select_string(
+                                ui,
+                                key,
+                                id,
+                                std::iter::once("None").chain(ids.filter(|id| *id != "None")),
+                            );
+                        } else {
+                            edited |= inspector::editor(ui, key, value);
+                        }
+                    }
+                }
+                if self.selection.is_some() {
+                    let font_type_count = project
+                        .language
+                        .as_ref()
+                        .and_then(|l| l["max font type"].as_u64())
+                        .unwrap_or(0)
+                        .min(1024);
+                    edited |= inspector::properties(
+                        ui,
+                        node,
+                        font_type_count,
+                        &project.manifest["images"],
+                    );
+                }
+                if let Some(g) = node.get_mut("geometry").and_then(Value::as_object_mut) {
+                    ui.collapsible("Geometry")
+                        .default_open(true)
+                        .children(|ui| {
+                            for key in ["x", "y", "width", "height"] {
+                                if let Some(n) = g.get_mut(key)
+                                    && let Some(mut v) = n.as_i64()
+                                {
+                                    inspector::row(ui, key, |ui| {
+                                        let min = if key == "x" || key == "y" { -32768 } else { 0 };
+                                        if ui
+                                            .number_input(&mut v, min..=32767)
+                                            .small()
+                                            .w_fill()
+                                            .aria_label(key)
+                                            .changed()
+                                        {
+                                            *n = v.into();
+                                            edited = true;
+                                        }
+                                    });
+                                }
+                            }
+                        });
+                }
+                if ui.button("Edit all properties…").small().clicked() {
+                    self.raw = Some((
+                        self.screen,
+                        self.selection.clone(),
+                        serde_json::to_string_pretty(node).unwrap(),
+                    ));
+                }
+            });
+        }
+        if self.selection.is_some() && !self.canvas.is_running() {
+            ui.flow().w_fill().gap(4).children(|ui| {
+                for (label, action) in [
+                    ("Duplicate", WidgetAction::Duplicate),
+                    ("Lower", WidgetAction::Reorder(-1)),
+                    ("Raise", WidgetAction::Reorder(1)),
+                ] {
+                    if ui.button(label).small().clicked() {
+                        self.widget_action(action);
+                    }
+                }
+            });
+        }
+        if edited {
+            self.record();
+        }
+    }
+
+    pub(super) fn widget_action(&mut self, command: WidgetAction) {
+        let Some(project) = &mut self.project else {
+            return;
+        };
+        if self.canvas.is_running() {
+            return;
+        }
+        let Some(screen) = project.screens.get_mut(self.screen) else {
+            return;
+        };
+
+        let path = self.selection.as_deref().unwrap_or(&[]);
+        if path.is_empty() && !matches!(command, WidgetAction::Paste) {
+            return;
+        }
+        let parent = insertion_parent(path, self.as_child);
+        let result = match command {
+            WidgetAction::Copy => {
+                self.clipboard = editing::widget(&screen.data, path).cloned();
+                return;
+            }
+            WidgetAction::Paste => {
+                let Some(copy) = self.clipboard.as_ref() else {
+                    return;
+                };
+                editing::paste(&mut screen.data, parent, copy).map(Some)
+            }
+            WidgetAction::Duplicate => editing::duplicate(&mut screen.data, path).map(Some),
+            WidgetAction::Remove => editing::remove(&mut screen.data, path).map(|()| None),
+            WidgetAction::Reorder(delta) => {
+                editing::reorder(&mut screen.data, path, delta).map(Some)
+            }
+        };
+        match result {
+            Ok(path) => {
+                self.selection = path;
+                self.reveal_selection();
+                self.raw = None;
+                self.record();
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+}
+
+pub(super) enum WidgetAction {
+    Copy,
+    Paste,
+    Duplicate,
+    Remove,
+    Reorder(isize),
+}
+
+// Tile order in the eight-column widget-icons.png sheet.
+fn widget_icon(class: &str) -> &'static Bitmap {
+    const CLASSES: [&str; 29] = [
+        "lv_arc",
+        "lv_bar",
+        "lv_img",
+        "lv_led",
+        "lv_label",
+        "lv_msgbox",
+        "lv_calendar",
+        "lv_chart",
+        "lv_gauge",
+        "lv_line",
+        "lv_lmeter",
+        "lv_spinner",
+        "lv_btn",
+        "lv_btnmatrix",
+        "lv_imgbtn",
+        "lv_textarea",
+        "lv_checkbox",
+        "lv_cpicker",
+        "lv_dropdown",
+        "lv_kb",
+        "lv_roller",
+        "lv_slider",
+        "lv_spinbox",
+        "lv_switch",
+        "lv_page",
+        "lv_table",
+        "lv_tabview",
+        "lv_cont",
+        "lv_list",
+    ];
+    static ICONS: std::sync::OnceLock<std::collections::HashMap<&str, Bitmap>> =
+        std::sync::OnceLock::new();
+    &ICONS.get_or_init(|| {
+        let sheet = image::load_from_memory(include_bytes!("../../assets/widget-icons.png"))
+            .unwrap()
+            .into_rgba8();
+        CLASSES
+            .into_iter()
+            .enumerate()
+            .map(|(i, class)| {
+                let tile =
+                    image::imageops::crop_imm(&sheet, i as u32 % 8 * 48, i as u32 / 8 * 48, 48, 48)
+                        .to_image();
+                (class, Bitmap::from_rgba(48, 48, tile.into_raw()).unwrap())
+            })
+            .collect()
+    })[class]
+}
+
+fn insertion_parent(path: &[usize], as_child: bool) -> &[usize] {
+    if as_child {
+        path
+    } else {
+        path.split_last().map_or(&[], |(_, parent)| parent)
+    }
+}
+
+struct LayerSource {
+    screen: usize,
+    path: Vec<usize>,
+}
+
+struct LayerTreeDrag {
+    screen: usize,
+    editing: bool,
+    movement: Option<(Vec<usize>, Vec<usize>, editing::Placement)>,
+}
+
+impl LayerTreeDrag {
+    fn row(
+        &mut self,
+        ui: &mut Ui<'_>,
+        response: &Response,
+        path: &[usize],
+        name: &str,
+        locked: bool,
+    ) {
+        use editing::Placement;
+        if !self.editing {
+            return;
+        }
+        if !path.is_empty() && !locked {
+            ui.drag_source(response, || LayerSource {
+                screen: self.screen,
+                path: path.to_vec(),
+            });
+        }
+        let mut target = ui.drop_target::<LayerSource>(response);
+        let Some((_, y)) = target.pointer_relative() else {
+            return;
+        };
+        let (placement, label) = if path.is_empty() {
+            (Placement::Inside, "Move to screen")
+        } else if y < 0.25 {
+            (Placement::Before, "Move before")
+        } else if y > 0.75 {
+            (Placement::After, "Move after")
+        } else {
+            (Placement::Inside, "Move inside")
+        };
+        let Some(source) = target.payload() else {
+            return;
+        };
+        if source.screen != self.screen
+            || path.starts_with(&source.path)
+            || (locked && placement == Placement::Inside)
+        {
+            return;
+        }
+        if let Some(source) = target.drop() {
+            self.movement = Some((source.path, path.to_vec(), placement));
+        } else {
+            ui.drag_preview(|ui| {
+                ui.text(format_args!("{label} {name}"));
+            });
+        }
+    }
+}
+
+// Keep expanded branches attached to their widgets as the two sibling arrays shift.
+fn moved_tree_path(mut path: Vec<usize>, source: &[usize], dest: &[usize]) -> Vec<usize> {
+    if let Some(rest) = path.strip_prefix(source) {
+        return [dest, rest].concat();
+    }
+    let (&old, parent) = source.split_last().unwrap();
+    if path.starts_with(parent)
+        && let Some(i) = path.get_mut(parent.len())
+        && *i > old
+    {
+        *i -= 1;
+    }
+    let (&new, parent) = dest.split_last().unwrap();
+    if path.starts_with(parent)
+        && let Some(i) = path.get_mut(parent.len())
+        && *i >= new
+    {
+        *i += 1;
+    }
+    path
+}
+
+fn draw_tree(
+    tree: &mut TreeUi<'_, '_, Vec<usize>>,
+    nodes: &[Value],
+    path: &mut Vec<usize>,
+    parent_locked: bool,
+    drag: &mut LayerTreeDrag,
+) {
+    for (i, node) in nodes.iter().enumerate() {
+        path.push(i);
+        let name = node["name"].as_str().unwrap_or("widget");
+        let locked = parent_locked || node["locked"] == true;
+        let mut item = tree.item(path.clone(), name);
+        if node["hidden"] == true {
+            item = item.icon(IconName::EyeOff);
+        } else if locked {
+            item = item.icon(IconName::Lock);
+        }
+        let response =
+            if let Some(children) = node["children"].as_array().filter(|kids| !kids.is_empty()) {
+                item.children(|tree| draw_tree(tree, children, path, locked, drag))
+            } else {
+                item.show()
+            };
+        drag.row(tree.ui(), &response, path, name, locked);
+        path.pop();
+    }
+}

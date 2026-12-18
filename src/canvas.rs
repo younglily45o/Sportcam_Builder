@@ -1,0 +1,1509 @@
+use crate::project::Project;
+use cpui::{Color, CursorIcon, Font, Key, Rect, Sizing, Ui};
+use serde_json::Value;
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime},
+};
+
+#[path = "canvas_controls.rs"]
+mod controls;
+#[path = "canvas_fonts.rs"]
+mod fonts;
+#[path = "canvas_paint.rs"]
+mod paint;
+#[path = "canvas_widgets.rs"]
+mod widgets;
+
+use controls::Preview;
+use fonts::ProjectFonts;
+pub use fonts::base_fonts;
+use paint::*;
+
+pub const CANVAS_TAG: u32 = 0x4c56474c;
+
+pub struct ToolboxWidget {
+    pub class: &'static str,
+    pub parent: Vec<usize>,
+}
+
+#[derive(Default)]
+pub struct Canvas {
+    preview: Option<Preview>,
+    last_fit: Option<f32>,
+    fonts: ProjectFonts,
+    time: f64,
+    pan_start: Option<Point>,
+    zoom: Option<f32>,
+    pan: Point,
+    language: usize,
+    drag: Option<Drag>,
+    images: HashMap<PathBuf, CachedImage<image::RgbaImage>>,
+    thumbnails: HashMap<PathBuf, CachedImage<cpui::Bitmap>>,
+}
+
+struct CachedImage<T> {
+    checked: Instant,
+    modified: Option<SystemTime>,
+    pixels: Option<T>,
+}
+
+struct Drag {
+    screen: usize,
+    path: Vec<usize>,
+    press: Point,
+    initial: Rect,
+    preview: Rect,
+    handle: Option<ResizeHandle>,
+    scale: f32,
+}
+
+impl Drag {
+    fn update(&mut self, cursor: Point) {
+        let offset = ((cursor - self.press) / self.scale).round();
+        self.preview = if let Some(handle) = self.handle {
+            handle.resize(self.initial, offset)
+        } else {
+            self.initial.translate(offset)
+        };
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ResizeHandle {
+    horizontal: i8,
+    vertical: i8,
+}
+
+impl ResizeHandle {
+    const fn new(horizontal: i8, vertical: i8) -> Self {
+        Self {
+            horizontal,
+            vertical,
+        }
+    }
+
+    const ALL: [Self; 8] = [
+        Self::new(-1, -1),
+        Self::new(0, -1),
+        Self::new(1, -1),
+        Self::new(-1, 0),
+        Self::new(1, 0),
+        Self::new(-1, 1),
+        Self::new(0, 1),
+        Self::new(1, 1),
+    ];
+
+    fn center(self, rect: Rect) -> Point {
+        rect.lerp_inside(point(f32::from(self.horizontal + 1), f32::from(self.vertical + 1)) * 0.5)
+    }
+
+    fn visible(node: &Node<'_>) -> impl Iterator<Item = (Self, Point)> {
+        Self::ALL.into_iter().filter_map(|handle| {
+            let center = handle.center(node.rect);
+            let clip = node.clip;
+            (center.x >= clip.x
+                && center.x <= clip.right()
+                && center.y >= clip.y
+                && center.y <= clip.bottom())
+            .then_some((handle, center))
+        })
+    }
+
+    fn cursor(self) -> CursorIcon {
+        match (self.horizontal, self.vertical) {
+            (0, _) => CursorIcon::ResizeVertical,
+            (_, 0) => CursorIcon::ResizeHorizontal,
+            (x, y) if x == y => CursorIcon::ResizeNwse,
+            _ => CursorIcon::ResizeNesw,
+        }
+    }
+
+    fn resize(self, rect: Rect, offset: Point) -> Rect {
+        fn axis(start: f32, size: f32, delta: f32, edge: i8) -> (f32, f32) {
+            match edge {
+                -1 => {
+                    let shift = delta.min(size - 1.0);
+                    (start + shift, size - shift)
+                }
+                1 => (start, (size + delta).max(1.0)),
+                _ => (start, size),
+            }
+        }
+        let (x, w) = axis(rect.x, rect.w, offset.x, self.horizontal);
+        let (y, h) = axis(rect.y, rect.h, offset.y, self.vertical);
+        Rect::new(x, y, w, h)
+    }
+
+    fn hit(node: &Node<'_>, pointer: Point) -> Option<Self> {
+        let rect = node.rect;
+        // Reserve a movable interior even when a widget is smaller than a hit target.
+        let interior = rect.inset((rect.w / 3.0).min(5.0), (rect.h / 3.0).min(5.0));
+        if interior.contains(pointer.x, pointer.y) {
+            return None;
+        }
+        Self::visible(node)
+            .filter_map(|(handle, center)| {
+                let delta = pointer - center;
+                (delta.x.abs() <= 5.0 && delta.y.abs() <= 5.0)
+                    .then_some((handle, delta.x * delta.x + delta.y * delta.y))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(handle, _)| handle)
+    }
+}
+
+struct Node<'a> {
+    widget: &'a Value,
+    path: Vec<usize>,
+    rect: Rect,
+    clip: Rect,
+    locked: bool,
+    opacity: f32,
+}
+
+fn items(value: &Value) -> &[Value] {
+    value.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn string(value: &Value) -> &str {
+    value.as_str().unwrap_or_default()
+}
+
+fn number(value: &Value, default: f32) -> f32 {
+    value
+        .as_f64()
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite())
+        .unwrap_or(default)
+}
+
+fn flag(value: &Value) -> bool {
+    value.as_bool().unwrap_or(false)
+}
+
+fn geometry(widget: &Value) -> Rect {
+    let g = &widget["geometry"];
+    sized_rect(
+        point(number(&g["x"], 0.0), number(&g["y"], 0.0)),
+        point(number(&g["width"], 1.0), number(&g["height"], 1.0)).max(Point::splat(1.0)),
+    )
+}
+
+fn style(widget: &Value, part: u64) -> &Value {
+    items(&widget["styles"])
+        .iter()
+        .find(|s| s["part"].as_u64() == Some(part) && s["state"].as_u64() == Some(0))
+        .unwrap_or(&Value::Null)
+}
+
+fn color(value: &Value, default: Color) -> Color {
+    let Some(raw) = value.as_str() else {
+        return default;
+    };
+    let hex = raw.trim().trim_start_matches("0x").trim_start_matches('#');
+    if hex.len() != 6 {
+        return default;
+    }
+    u32::from_str_radix(hex, 16)
+        .map(Color::hex)
+        .unwrap_or(default)
+}
+
+fn alpha(value: &Value, default: u8) -> u8 {
+    number(value, default as f32).clamp(0.0, 255.0) as u8
+}
+
+fn colored(value: &Value, fallback: Color, alpha: u8) -> Color {
+    let c = color(value, fallback);
+    c.alpha(f32::from(alpha) / 255.0)
+}
+
+struct Layer {
+    origin: Point,
+    clip: Rect,
+    locked: bool,
+    opacity: f32,
+}
+
+fn collect<'a>(
+    widgets: &'a [Value],
+    path: &mut Vec<usize>,
+    layer: &Layer,
+    scale: f32,
+    drag: Option<&Drag>,
+    nodes: &mut Vec<Node<'a>>,
+) {
+    for (index, widget) in widgets.iter().enumerate() {
+        if flag(&widget["hidden"]) {
+            continue;
+        }
+        path.push(index);
+        let local = drag
+            .filter(|d| d.path == *path)
+            .map_or_else(|| geometry(widget), |d| d.preview);
+        let rect = sized_rect(
+            layer.origin + local.left_top() * scale,
+            local.size() * scale,
+        );
+        let visible = rect.intersect(layer.clip);
+        if visible.is_positive() {
+            let locked = layer.locked || flag(&widget["locked"]);
+            let opacity = layer.opacity
+                * f32::from(alpha(&style(widget, 0)["Mix"]["opa_scale"], 255))
+                / 255.0;
+            nodes.push(Node {
+                widget,
+                path: path.clone(),
+                rect,
+                clip: layer.clip,
+                locked,
+                opacity,
+            });
+            let child_layer = Layer {
+                origin: rect.left_top(),
+                clip: visible,
+                locked,
+                opacity,
+            };
+            collect(
+                items(&widget["children"]),
+                path,
+                &child_layer,
+                scale,
+                drag,
+                nodes,
+            );
+        }
+        path.pop();
+    }
+}
+
+fn apply_drag(root: &mut Value, drag: &Drag) -> bool {
+    if drag.initial == drag.preview {
+        return false;
+    }
+    let Some((&first, rest)) = drag.path.split_first() else {
+        return false;
+    };
+    let Some(mut widget) = root.get_mut("widgets").and_then(|a| a.get_mut(first)) else {
+        return false;
+    };
+    for index in rest {
+        if flag(&widget["locked"]) || flag(&widget["hidden"]) {
+            return false;
+        }
+        let Some(next) = widget.get_mut("children").and_then(|a| a.get_mut(*index)) else {
+            return false;
+        };
+        widget = next;
+    }
+    if flag(&widget["locked"]) || flag(&widget["hidden"]) || geometry(widget) != drag.initial {
+        return false;
+    }
+    let Some(g) = widget.get_mut("geometry").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    for (key, old, value) in [
+        ("x", drag.initial.x, drag.preview.x),
+        ("y", drag.initial.y, drag.preview.y),
+        ("width", drag.initial.w, drag.preview.w),
+        ("height", drag.initial.h, drag.preview.h),
+    ] {
+        if old != value {
+            g.insert(key.into(), Value::from(value.round() as i64));
+        }
+    }
+    true
+}
+
+fn screen_size(project: &Project) -> Point {
+    let resolution = &project.manifest["display"]["resolution"];
+    point(
+        number(&resolution["width"], 320.0),
+        number(&resolution["height"], 240.0),
+    )
+    .max(Point::splat(1.0))
+}
+
+fn fit_scale(viewport: Rect, size: Point) -> f32 {
+    ((viewport.w - 32.0) / size.x)
+        .min((viewport.h - 32.0) / size.y)
+        .clamp(0.005, 8.0)
+}
+
+fn visible_nodes<'a>(
+    current: &'a Value,
+    display: Rect,
+    viewport: Rect,
+    scale: f32,
+    drag: Option<&Drag>,
+) -> Vec<Node<'a>> {
+    let layer = Layer {
+        origin: display.left_top(),
+        clip: viewport.intersect(display),
+        locked: false,
+        opacity: 1.0,
+    };
+    let mut nodes = Vec::new();
+    collect(
+        items(&current["widgets"]),
+        &mut Vec::new(),
+        &layer,
+        scale,
+        drag,
+        &mut nodes,
+    );
+    nodes
+}
+
+impl Canvas {
+    pub fn is_running(&self) -> bool {
+        self.preview.is_some()
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        project: &mut Project,
+        screen: usize,
+        selected: &mut Option<Vec<usize>>,
+    ) -> bool {
+        let Some(current) = project.screens.get(screen) else {
+            return false;
+        };
+        self.fonts.prepare(ui, project);
+        let size = screen_size(project);
+        let languages = project
+            .language
+            .as_ref()
+            .map(|v| items(&v["languages"]))
+            .unwrap_or_default();
+        self.language = self.language.min(languages.len().saturating_sub(1));
+        let scale = self.zoom.or(self.last_fit).unwrap_or(1.0);
+        ui.row()
+            .w_fill()
+            .flex_wrap()
+            .gap(4)
+            .items_center()
+            .children(|ui| {
+                let running = self.preview.is_some();
+                if ui
+                    .button(if running { "Stop" } else { "Run" })
+                    .small()
+                    .tooltip("Try controls in this screen")
+                    .clicked()
+                {
+                    self.drag = None;
+                    self.preview = (!running).then(Preview::default);
+                }
+                if ui
+                    .button("Fit")
+                    .small()
+                    .tooltip("Fit and center the screen")
+                    .clicked()
+                {
+                    self.zoom = None;
+                    self.pan = Point::default();
+                }
+                if ui.button("−").small().tooltip("Zoom out").clicked() {
+                    self.zoom = Some((scale / 1.25).clamp(0.005, 8.0));
+                }
+                if ui
+                    .button(format!("{:.0}%", scale * 100.0))
+                    .small()
+                    .tooltip("Show at 100%")
+                    .clicked()
+                {
+                    self.zoom = Some(1.0);
+                }
+                if ui.button("+").small().tooltip("Zoom in").clicked() {
+                    self.zoom = Some((scale * 1.25).clamp(0.005, 8.0));
+                }
+                ui.text(format!("{} × {}", size.x, size.y)).muted();
+                let options: Vec<_> = languages
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, lang)| {
+                        let name = lang.as_object()?.keys().next()?;
+                        (!name.is_empty()).then_some((i, name))
+                    })
+                    .collect();
+                if !options.is_empty() {
+                    ui.select(&mut self.language, &options)
+                        .small()
+                        .aria_label("Preview language");
+                }
+            });
+
+        let area = ui
+            .custom_area(CANVAS_TAG, Sizing::FILL, Sizing::FILL)
+            .opaque()
+            .track_pointer()
+            .keys(&[Key::Escape])
+            .aria_label("Screen canvas");
+        let response = if self.preview.is_some() {
+            area.ime()
+        } else {
+            area
+        }
+        .response();
+        ui.grab(&response);
+        let viewport = response.rect();
+        let fit = fit_scale(viewport, size);
+        self.last_fit = Some(fit);
+        let mut scale = self.zoom.unwrap_or(fit);
+        let cursor = ui.pointer().map(|(x, y)| point(x, y));
+        if self.drag.is_none() {
+            if response.hovered() && ui.input().middle_pressed {
+                self.pan_start = cursor;
+            }
+            if let (Some(previous), Some(at)) = (self.pan_start, cursor) {
+                self.pan = self.pan + at - previous;
+                self.pan_start = Some(at);
+                ui.set_cursor(CursorIcon::Grabbing);
+            }
+            if !ui.input().middle_down {
+                self.pan_start = None;
+            }
+            let pinch = ui.pinch_on(&response);
+            if response.hovered() || pinch.is_some() {
+                let factor = pinch.map_or_else(|| (-ui.input().scroll * 0.004).exp(), |p| p.factor);
+                if factor.is_finite() && factor != 1.0 {
+                    let next = (scale * factor).clamp(0.005, 8.0);
+                    let anchor = pinch
+                        .map(|p| point(p.center.0, p.center.1))
+                        .or(cursor)
+                        .unwrap_or(viewport.center())
+                        - viewport.center();
+                    self.pan = anchor - (anchor - self.pan) * (next / scale);
+                    self.zoom = Some(next);
+                    scale = next;
+                }
+            }
+        }
+        let display = centered_rect(viewport.center() + self.pan, size * scale);
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|d| d.screen != screen || selected.as_ref() != Some(&d.path))
+            || ui.key_pressed_on(&response, Key::Escape)
+            || ui.input().cancel
+        {
+            self.drag = None;
+        }
+        if let (Some(drag), Some(pointer)) = (&mut self.drag, cursor) {
+            drag.update(pointer);
+        }
+        let nodes = visible_nodes(&current.data, display, viewport, scale, self.drag.as_ref());
+        if self.preview.is_none()
+            && let Some(pointer) = cursor.filter(|p| display.contains(p.x, p.y))
+            && let Some(tool) = ui.drop_target::<ToolboxWidget>(&response).drop()
+        {
+            let origin = if tool.parent.is_empty() {
+                display.left_top()
+            } else if let Some(parent) = nodes.iter().find(|n| {
+                n.path == tool.parent
+                    && !n.locked
+                    && n.rect.intersect(n.clip).contains(pointer.x, pointer.y)
+            }) {
+                parent.rect.left_top()
+            } else {
+                return false;
+            };
+            let screen = &mut project.screens[screen].data;
+            if let Ok(path) = crate::editing::add(screen, &tool.parent, tool.class, size.y as u32) {
+                let position = ((pointer - origin) / scale).round();
+                let geometry = &mut crate::editing::widget_mut(screen, &path).unwrap()["geometry"];
+                geometry["x"] = (position.x as i64).into();
+                geometry["y"] = (position.y as i64).into();
+                *selected = Some(path);
+                return true;
+            }
+            return false;
+        }
+        self.time = ui.elapsed().as_secs_f64();
+        if nodes.iter().any(|n| n.widget["widget"] == "Spinner") {
+            ui.request_repaint_after(Duration::from_millis(40));
+        }
+        let active = nodes.iter().find(|n| selected.as_ref() == Some(&n.path));
+        if let Some(preview) = self.preview.as_mut() {
+            preview.update(
+                ui,
+                &response,
+                &nodes,
+                screen,
+                &project.manifest_path,
+                cursor,
+                scale,
+                display.intersect(viewport),
+            );
+        } else if let Some(pointer) = cursor.filter(|_| response.hovered() || response.pressed()) {
+            let handle = active
+                .filter(|n| !n.locked)
+                .and_then(|n| ResizeHandle::hit(n, pointer));
+            let node = if handle.is_some() {
+                active
+            } else {
+                nodes
+                    .iter()
+                    .rev()
+                    .find(|n| n.rect.intersect(n.clip).contains(pointer.x, pointer.y))
+            };
+            if let Some(drag) = &self.drag {
+                ui.set_cursor(drag.handle.map_or(CursorIcon::Grab, ResizeHandle::cursor));
+            } else if let Some(n) = node.filter(|n| !n.locked) {
+                ui.set_cursor(handle.map_or(CursorIcon::Grab, ResizeHandle::cursor));
+                if ui.input().pressed {
+                    let initial = geometry(n.widget);
+                    self.drag = Some(Drag {
+                        screen,
+                        path: n.path.clone(),
+                        press: pointer,
+                        initial,
+                        preview: initial,
+                        handle,
+                        scale,
+                    });
+                }
+            }
+            if ui.input().pressed {
+                *selected = node.map(|n| n.path.clone());
+            }
+        }
+        if ui.input().released {
+            return self
+                .drag
+                .take()
+                .is_some_and(|d| apply_drag(&mut project.screens[screen].data, &d));
+        }
+        if !ui.input().down {
+            self.drag = None;
+        }
+        false
+    }
+
+    pub fn paint(
+        &mut self,
+        frame: &mut cpui::Frame<'_>,
+        viewport: Rect,
+        project: &Project,
+        screen: usize,
+        selected: &Option<Vec<usize>>,
+    ) {
+        let Some(current) = project.screens.get(screen) else {
+            return;
+        };
+        let size = screen_size(project);
+        let scale = self.zoom.unwrap_or_else(|| fit_scale(viewport, size));
+        let display = centered_rect(viewport.center() + self.pan, size * scale);
+        let nodes = visible_nodes(&current.data, display, viewport, scale, self.drag.as_ref());
+        let shared = RefCell::new(frame);
+        let painter = Painter {
+            frame: &shared,
+            clip: viewport,
+            opacity: 1.0,
+            time: self.time,
+        };
+        painter.rect_filled(viewport, 0.0, Color::hex(0x1f242c));
+        painter.rect_filled(display, 0.0, color(&current.data["screen color"], BLACK));
+        let lang = Language::new(project.language.as_ref(), self.language);
+        let sources: HashMap<_, _> = items(&project.manifest["images"])
+            .iter()
+            .filter_map(|im| Some((im["name"].as_str()?, im["filename"].as_str()?)))
+            .collect();
+        for node in &nodes {
+            let mut outer = painter.with_clip_rect(node.clip);
+            outer.opacity *= node.opacity;
+            let widget = self
+                .preview
+                .as_ref()
+                .and_then(|r| r.overrides.get(&node.path))
+                .unwrap_or(node.widget);
+            let down = self
+                .preview
+                .as_ref()
+                .is_some_and(|r| r.pressed.as_ref() == Some(&node.path));
+            let kind = string(&widget["widget"]);
+            let merged = controls::state_style(widget, down);
+            let st = merged.as_ref();
+            let outline = &st["Outline"];
+            let outline_width = number(&outline["outline_width"], 0.0) * scale;
+            if outline_width > 0.0 {
+                let outside = node
+                    .rect
+                    .expand(number(&outline["outline_pad"], 0.0) * scale);
+                let radius = number(&st["Mix"]["radius"], 0.0) * scale;
+                let ink = colored(
+                    &outline["outline_color"],
+                    WHITE,
+                    alpha(&outline["outline_opa"], 255),
+                );
+                outer.rect_stroke(
+                    outside,
+                    radius,
+                    Stroke::new(outline_width, ink),
+                    Edge::Outside,
+                );
+            }
+            let p = outer.with_clip_rect(node.rect);
+            let opaque = matches!(
+                kind,
+                "Container"
+                    | "Button"
+                    | "Message box"
+                    | "Bar"
+                    | "Slider"
+                    | "Chart"
+                    | "Calendar"
+                    | "Table"
+                    | "List"
+                    | "Page"
+                    | "Tabview"
+                    | "Button Matrix"
+                    | "Keyboard"
+                    | "Spinbox"
+                    | "Text area"
+                    | "Dropdown"
+                    | "Roller"
+            );
+            draw_box(&p, node.rect, st, scale, opaque);
+            match kind {
+                "Label" => self.fonts.draw(
+                    &p,
+                    node.rect,
+                    lang.font(widget, st, "font type"),
+                    scale,
+                    |p, rect, font| draw_label(p, rect, widget, st, &lang, scale, font),
+                ),
+                "Image" | "Image button" => {
+                    let key = if kind == "Image" {
+                        "source".to_owned()
+                    } else {
+                        format!("source {}", controls::button_state(widget, down))
+                    };
+                    let source = widget[key.as_str()]
+                        .as_str()
+                        .filter(|s| *s != "default")
+                        .or_else(|| widget["source released"].as_str())
+                        .unwrap_or("");
+                    if !source.is_empty() && source != "default" {
+                        let path = sources
+                            .get(source)
+                            .and_then(|s| project.resource_path(s).ok());
+                        let image = path
+                            .as_deref()
+                            .and_then(|path| cached_image(&mut self.images, path, load_image));
+                        if let Some(image) = image {
+                            let offset = &widget["offset"];
+                            p.tiled_image(
+                                node.rect,
+                                image,
+                                point(number(&offset["X"], 0.0), number(&offset["Y"], 0.0)),
+                                scale,
+                                f32::from(alpha(&st["Image"]["image_opa"], 255)) / 255.0,
+                            );
+                        } else {
+                            missing_image(&p, node.rect, source);
+                        }
+                    }
+                }
+                "Bar" | "Slider" => draw_range(&p, node.rect, widget, scale),
+                "Spinner" => draw_spinner(&p, node.rect, widget, scale),
+                "Line" => draw_line(&p, node.rect, widget, st, scale),
+                "Message box" => self.fonts.draw(
+                    &p,
+                    node.rect,
+                    lang.font(widget, style(widget, 0), "font type(bg)"),
+                    scale,
+                    |p, rect, font| draw_message(p, rect, widget, &lang, scale, font),
+                ),
+                "Container" | "Button" => {}
+                _ if controls::draw(&p, node.rect, widget, st, scale, &lang)
+                    || widgets::draw(&p, node.rect, widget, st, scale) => {}
+                _ => {
+                    p.rect_stroke(node.rect, 0.0, Stroke::new(1.0_f32, GRAY), Edge::Inside);
+                    p.text(
+                        node.rect.center(),
+                        TextAnchor::Center,
+                        kind,
+                        Font::ui(12.0),
+                        LIGHT_GRAY,
+                    );
+                }
+            }
+        }
+        painter.rect_stroke(
+            display,
+            0.0,
+            Stroke::new(1.0_f32, Color::hex(0x6f6f6f)),
+            Edge::Outside,
+        );
+        if let Some(preview) = self.preview.as_ref() {
+            preview.paint_popup(&painter, &nodes, scale, viewport.intersect(display));
+        } else if let Some(node) = nodes.iter().find(|n| selected.as_ref() == Some(&n.path)) {
+            let p = painter.with_clip_rect(node.clip.expand(1.0));
+            let ink = if node.locked {
+                Color::hex(0xf4bb68)
+            } else {
+                Color::hex(0x3adacc)
+            };
+            p.rect_stroke(node.rect, 0.0, Stroke::new(1.5_f32, ink), Edge::Inside);
+            if !node.locked {
+                for (_, center) in ResizeHandle::visible(node) {
+                    painter.rect_filled(centered_rect(center, Point::splat(6.0)), 0.0, ink);
+                }
+            }
+        }
+    }
+
+    pub fn thumbnail(&mut self, path: &Path) -> Option<&cpui::Bitmap> {
+        cached_image(&mut self.thumbnails, path, |path| {
+            let image = image::DynamicImage::ImageRgba8(load_image(path)?)
+                .thumbnail(112, 72)
+                .into_rgba8();
+            cpui::Bitmap::from_rgba(image.width(), image.height(), image.into_raw())
+        })
+    }
+}
+
+fn cached_image<'a, T>(
+    images: &'a mut HashMap<PathBuf, CachedImage<T>>,
+    path: &Path,
+    load: impl FnOnce(&Path) -> Option<T>,
+) -> Option<&'a T> {
+    let now = Instant::now();
+    if images
+        .get(path)
+        .is_none_or(|entry| now.duration_since(entry.checked) >= Duration::from_secs(2))
+    {
+        let modified = path.metadata().ok().and_then(|m| m.modified().ok());
+        if let Some(entry) = images.get_mut(path).filter(|e| e.modified == modified) {
+            entry.checked = now;
+        } else {
+            let pixels = load(path);
+            images.insert(
+                path.to_owned(),
+                CachedImage {
+                    checked: now,
+                    modified,
+                    pixels,
+                },
+            );
+        }
+    }
+    images.get(path)?.pixels.as_ref()
+}
+
+fn load_image(path: &Path) -> Option<image::RgbaImage> {
+    let mut reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    Some(reader.decode().ok()?.into_rgba8())
+}
+
+fn missing_image(p: &Painter, rect: Rect, name: &str) {
+    let edge = Color::hex(0xb6806a);
+    p.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, edge), Edge::Inside);
+    p.line_segment(
+        [rect.left_bottom(), rect.right_top()],
+        Stroke::new(1.0_f32, edge),
+    );
+    if rect.w > 64.0 && rect.h > 20.0 {
+        p.text(
+            rect.center(),
+            TextAnchor::Center,
+            name,
+            Font::ui(11.0),
+            LIGHT_GRAY,
+        );
+    }
+}
+
+struct Language<'a> {
+    ids: HashMap<&'a str, usize>,
+    translations: &'a [Value],
+    fonts: &'a [Value],
+}
+
+impl<'a> Language<'a> {
+    fn new(table: Option<&'a Value>, index: usize) -> Self {
+        let table = table.unwrap_or(&Value::Null);
+        let ids = items(&table["string id"])
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| Some((v.as_str()?, i)))
+            .collect();
+        let translations = table["languages"]
+            .get(index)
+            .and_then(Value::as_object)
+            .and_then(|m| m.values().next())
+            .map(items)
+            .unwrap_or_default();
+        let fonts = table["font names"]
+            .get(index)
+            .map(items)
+            .unwrap_or_default();
+        Self {
+            ids,
+            translations,
+            fonts,
+        }
+    }
+
+    fn text<'b>(&'b self, widget: &'b Value, fallback: &str) -> &'b str {
+        self.ids
+            .get(string(&widget["string id"]))
+            .and_then(|i| self.translations.get(*i))
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| {
+                let literal = string(&widget[fallback]);
+                if literal.is_empty() && matches!(string(&widget["string id"]), "" | "None") {
+                    match string(&widget["widget"]) {
+                        "Label" => "Text",
+                        "Message box" => "Message",
+                        _ => literal,
+                    }
+                } else {
+                    literal
+                }
+            })
+    }
+
+    fn font<'b>(&'b self, widget: &'b Value, fallback: &'b Value, field: &str) -> &'b str {
+        if self.ids.contains_key(string(&widget["string id"])) {
+            let index = string(&widget[field])
+                .strip_prefix("Font_Type")
+                .and_then(|s| s.parse::<usize>().ok());
+            if let Some(font) = index
+                .and_then(|i| self.fonts.get(i))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                return font;
+            }
+        }
+        string(&fallback["Text"]["text_font"])
+    }
+}
+
+fn font_size(name: &str) -> f32 {
+    name.split_ascii_whitespace()
+        .find_map(|token| token.parse::<f32>().ok())
+        .filter(|n| n.is_finite())
+        .unwrap_or(16.0)
+        .clamp(1.0, 512.0)
+}
+
+fn draw_box(p: &Painter, rect: Rect, style: &Value, scale: f32, opaque: bool) {
+    if !rect.is_positive() {
+        return;
+    }
+    let bg = &style["Background"];
+    let radius =
+        (number(&style["Mix"]["radius"], 0.0) * scale).clamp(0.0, rect.w.min(rect.h) / 2.0);
+    let fill = colored(
+        &bg["bg_color"],
+        Color::hex(0x363636),
+        alpha(&bg["bg_opa"], if opaque { 255 } else { 0 }),
+    );
+    if fill.a > 0.0 {
+        let dir = &bg["bg_grad_dir"];
+        let vertical = dir == 1 || dir == "Vertical";
+        if (vertical || dir == 2 || dir == "Horizontal") && bg["bg_grad_color"].is_string() {
+            let end = color(&bg["bg_grad_color"], fill).alpha(fill.a);
+            let start = (number(&bg["bg_main_stop"], 0.0) / 255.0).clamp(0.0, 1.0);
+            let stop = (number(&bg["bg_grad_stop"], 255.0) / 255.0).clamp(start, 1.0);
+            p.gradient(rect, radius, vertical, [(fill, start), (end, stop)]);
+        } else {
+            p.rect_filled(rect, radius, fill);
+        }
+    }
+    let border = &style["Border"];
+    let width = number(&border["border_width"], 0.0) * scale;
+    let stroke = Stroke::new(
+        width,
+        colored(
+            &border["border_color"],
+            GRAY,
+            alpha(&border["border_opa"], 255),
+        ),
+    );
+    if width > 0.0 {
+        let mask = border["border_side"].as_u64().unwrap_or(15);
+        if mask & 15 == 15 {
+            p.rect_stroke(rect, radius, stroke, Edge::Inside);
+        } else {
+            for (bit, a, b) in [
+                (1, rect.left_bottom(), rect.right_bottom()),
+                (2, rect.left_top(), rect.right_top()),
+                (4, rect.left_top(), rect.left_bottom()),
+                (8, rect.right_top(), rect.right_bottom()),
+            ] {
+                if mask & bit != 0 {
+                    p.line_segment([a, b], stroke);
+                }
+            }
+        }
+    }
+}
+
+fn inner_rect(rect: Rect, st: &Value, scale: f32) -> Rect {
+    let pad = &st["Padding"];
+    corners_rect(
+        rect.left_top()
+            + point(number(&pad["pad_left"], 0.0), number(&pad["pad_top"], 0.0)) * scale,
+        rect.right_bottom()
+            - point(
+                number(&pad["pad_right"], 0.0),
+                number(&pad["pad_bottom"], 0.0),
+            ) * scale,
+    )
+}
+
+fn draw_label(
+    p: &Painter,
+    rect: Rect,
+    w: &Value,
+    st: &Value,
+    lang: &Language<'_>,
+    scale: f32,
+    font: Font,
+) {
+    let content = inner_rect(rect, st, scale);
+    let text = lang.text(w, "text");
+    if text.is_empty() || !content.is_positive() {
+        return;
+    }
+    let size = font.size;
+    let text_style = &st["Text"];
+    let ink = colored(
+        &text_style["text_color"],
+        WHITE,
+        alpha(&text_style["text_opa"], 255),
+    );
+    let font = font.letter_spacing(number(&text_style["text_letter_space"], 0.0) * scale);
+    let line_height = text_style["text_line_space"]
+        .as_f64()
+        .map(|space| (size + space as f32 * scale).max(1.0));
+    p.paragraph(
+        content,
+        text,
+        font,
+        ink,
+        string(&w["align"]),
+        string(&w["long mode"]),
+        line_height,
+    );
+}
+
+fn draw_range(p: &Painter, rect: Rect, w: &Value, scale: f32) {
+    let min = number(&w["range"]["min"], 0.0);
+    let max = number(&w["range"]["max"], 100.0);
+    let length = max - min;
+    if length <= 0.0 {
+        return;
+    }
+    let track = inner_rect(rect, style(w, 0), scale);
+    if !track.is_positive() {
+        return;
+    }
+    let frac = ((number(&w["value"], min) - min) / length).clamp(0.0, 1.0);
+    let start = if string(&w["type"]).eq_ignore_ascii_case("symmetrical") {
+        (-min / length).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (a, b) = (frac.min(start), frac.max(start));
+    let horizontal = track.w >= track.h;
+    let (fill, center, diameter) = if horizontal {
+        (
+            Rect::new(track.x + track.w * a, track.y, track.w * (b - a), track.h),
+            point(track.x + track.w * frac, track.center().y),
+            track.h,
+        )
+    } else {
+        (
+            Rect::new(
+                track.x,
+                track.y + track.h * (1.0 - b),
+                track.w,
+                track.h * (b - a),
+            ),
+            point(track.center().x, track.y + track.h * (1.0 - frac)),
+            track.w,
+        )
+    };
+    draw_box(p, fill, style(w, 1), scale, true);
+    if w["widget"] == "Slider" {
+        let st = style(w, 2);
+        let pad = &st["Padding"];
+        let l = number(&pad["pad_left"], 0.0) * scale;
+        let t = number(&pad["pad_top"], 0.0) * scale;
+        let knob = Rect::new(
+            center.x - diameter / 2.0 - l,
+            center.y - diameter / 2.0 - t,
+            diameter + l + number(&pad["pad_right"], 0.0) * scale,
+            diameter + t + number(&pad["pad_bottom"], 0.0) * scale,
+        );
+        draw_box(p, knob, st, scale, true);
+    }
+}
+
+fn line_stroke(style: &Value, scale: f32, default_width: f32) -> Stroke {
+    let line = &style["Line"];
+    Stroke::new(
+        number(&line["line_width"], default_width).max(0.0) * scale,
+        colored(&line["line_color"], WHITE, alpha(&line["line_opa"], 255)),
+    )
+}
+
+fn draw_spinner(p: &Painter, rect: Rect, w: &Value, scale: f32) {
+    let base = line_stroke(style(w, 0), scale, 2.0);
+    let indicator = line_stroke(style(w, 1), scale, 4.0);
+    let radius = (rect.size().min_elem() * 0.5 - indicator.width.max(base.width) * 0.5).max(0.0);
+    p.circle_stroke(rect.center(), radius, base);
+    let arc = number(&w["arc length"], 60.0)
+        .clamp(0.0, 360.0)
+        .to_radians();
+    let time = p.time;
+    let period = f64::from(number(&w["spin time(ms)"], 1000.0).max(1.0)) / 1000.0;
+    let direction = if string(&w["spin dir"]).eq_ignore_ascii_case("backward") {
+        -1.0
+    } else {
+        1.0
+    };
+    let start = (time.rem_euclid(period) / period) as f32 * std::f32::consts::TAU * direction;
+    let segments = (arc * radius / 4.0).ceil().clamp(4.0, 90.0) as usize;
+    let points = (0..=segments)
+        .map(|i| rect.center() + Point::angled(start + arc * i as f32 / segments as f32) * radius)
+        .collect();
+    p.polyline(points, indicator);
+}
+
+fn draw_line(p: &Painter, rect: Rect, w: &Value, st: &Value, scale: f32) {
+    let points: Vec<_> = items(&w["points"])
+        .iter()
+        .map(|q| {
+            let x = number(&q["x"], 0.0) * scale;
+            let mut y = number(&q["y"], 0.0) * scale;
+            if flag(&w["inverty"]) {
+                y = rect.h - y;
+            }
+            rect.left_top() + point(x, y)
+        })
+        .collect();
+    if points.len() >= 2 {
+        p.polyline(points, line_stroke(st, scale, 1.0));
+    }
+}
+
+fn draw_message(p: &Painter, rect: Rect, w: &Value, lang: &Language<'_>, scale: f32, font: Font) {
+    let st = style(w, 0);
+    let inside = inner_rect(rect.shrink(6.0 * scale), st, scale);
+    if !inside.is_positive() {
+        return;
+    }
+    let text = lang.text(w, "content");
+    let ink = color(&st["Text"]["text_color"], WHITE);
+    if !text.is_empty() {
+        p.paragraph(inside, text, font, ink, "Left", "Break", None);
+    }
+    let buttons: Vec<_> = string(&w["button's text"])
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if buttons.is_empty() {
+        return;
+    }
+    let panel = corners_rect(
+        point(inside.x, inside.bottom() - inside.h.min(font.size * 2.0)),
+        inside.right_bottom(),
+    );
+    draw_box(p, panel, style(w, 64), scale, true);
+    let button_style = style(w, 65);
+    let btn_ink = color(&button_style["Text"]["text_color"], WHITE);
+    let width = panel.w / buttons.len() as f32;
+    for (index, label) in buttons.into_iter().enumerate() {
+        let part = sized_rect(
+            panel.left_top() + point(index as f32 * width, 0.0),
+            point(width, panel.h),
+        )
+        .shrink(2.0 * scale);
+        draw_box(p, part, button_style, scale, true);
+        p.with_clip_rect(part)
+            .text(part.center(), TextAnchor::Center, label, font, btn_ink);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn nested_hit_coordinates_inherit_clip_lock_and_visibility() {
+        let widgets = json!([{
+            "geometry":{"x":10,"y":8,"width":40,"height":30},"locked":true,
+            "children":[
+              {"geometry":{"x":30,"y":20,"width":20,"height":20}},
+              {"hidden":true,"geometry":{"x":0,"y":0,"width":10,"height":10}}
+            ]
+        }]);
+        let view = sized_rect(point(100.0, 50.0), point(400.0, 240.0));
+        let layer = Layer {
+            origin: view.left_top(),
+            clip: view,
+            locked: false,
+            opacity: 1.0,
+        };
+        let mut nodes = Vec::new();
+        collect(
+            items(&widgets),
+            &mut Vec::new(),
+            &layer,
+            2.0,
+            None,
+            &mut nodes,
+        );
+        assert_eq!(nodes.len(), 2);
+        let child = &nodes[1];
+        assert_eq!(child.path, vec![0, 0]);
+        assert!(child.locked);
+        assert_eq!(child.rect.left_top(), point(180.0, 106.0));
+        assert_eq!(child.rect.intersect(child.clip).size(), point(20.0, 20.0));
+    }
+
+    #[test]
+    fn drag_commits_parent_local_coordinates_once_at_display_scale() {
+        let mut screen = json!({"widgets":[{"geometry":{"x":40,"y":40,"width":100,"height":100},
+            "children":[{"geometry":{"x":3,"y":7,"width":18,"height":9,"extra":1}}]}]});
+        let initial = geometry(&screen["widgets"][0]["children"][0]);
+        let mut drag = Drag {
+            screen: 0,
+            path: vec![0, 0],
+            press: point(200.0, 200.0),
+            initial,
+            preview: initial,
+            handle: None,
+            scale: 2.0,
+        };
+        drag.update(point(212.0, 208.0));
+        assert!(apply_drag(&mut screen, &drag));
+        assert!(!apply_drag(&mut screen, &drag));
+        assert_eq!(
+            screen["widgets"][0]["children"][0]["geometry"],
+            json!({"x":9,"y":11,"width":18,"height":9,"extra":1})
+        );
+        drag.initial = drag.preview;
+        drag.handle = Some(ResizeHandle::new(1, 1));
+        drag.update(point(224.0, 194.0));
+        assert!(apply_drag(&mut screen, &drag));
+        assert_eq!(
+            screen["widgets"][0]["children"][0]["geometry"],
+            json!({"x":9,"y":11,"width":30,"height":6,"extra":1})
+        );
+        screen["widgets"][0]["locked"] = true.into();
+        drag.initial = drag.preview;
+        drag.update(point(240.0, 200.0));
+        assert!(!apply_drag(&mut screen, &drag));
+    }
+
+    use cpui_test::{Harness, Role, Setup};
+    struct Editor {
+        project: Project,
+        canvas: Canvas,
+        selected: Option<Vec<usize>>,
+        changes: usize,
+    }
+    impl cpui::App for Editor {
+        fn ui(&mut self, ui: &mut Ui) {
+            ui.column().w_fill().h_fill().children(|ui| {
+                self.changes +=
+                    usize::from(
+                        self.canvas
+                            .show(ui, &mut self.project, 0, &mut self.selected),
+                    );
+            });
+        }
+        fn paint(&mut self, tag: u32, frame: &mut cpui::Frame<'_>, rect: Rect) {
+            assert_eq!(tag, CANVAS_TAG);
+            self.canvas
+                .paint(frame, rect, &self.project, 0, &self.selected);
+        }
+    }
+
+    fn harness(project: Project) -> Harness<Editor> {
+        Harness::with(
+            Setup::new().size(500, 400),
+            Editor {
+                project,
+                canvas: Canvas {
+                    zoom: Some(1.0),
+                    ..Default::default()
+                },
+                selected: None,
+                changes: 0,
+            },
+        )
+    }
+
+    #[test]
+    fn eight_resize_handles_anchor_the_opposite_edges_at_canvas_zoom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Test.lvglp");
+        let mut project = Project::create(&path, "Test", 100, 100).unwrap();
+        let original = json!({"x":8,"y":10,"width":32,"height":24});
+        project.screens[0].data["widgets"] = json!([{
+            "geometry":{"x":10,"y":5,"width":80,"height":75},
+            "children":[{"geometry":original}]
+        }]);
+        let mut h = harness(project);
+        h.app.canvas.zoom = Some(1.5);
+        h.app.selected = Some(vec![0, 0]);
+        let origin = h.get(Role::Image, "Screen canvas").rect().center() - Point::splat(75.0);
+        // Each case drags six project pixels right and four down.
+        for ((x, y), (left, top, width, height)) in [
+            ((18, 15), (14, 14, 26, 20)),
+            ((34, 15), (8, 14, 32, 20)),
+            ((50, 15), (8, 14, 38, 20)),
+            ((18, 27), (14, 10, 26, 24)),
+            ((50, 27), (8, 10, 38, 24)),
+            ((18, 39), (14, 10, 26, 28)),
+            ((34, 39), (8, 10, 32, 28)),
+            ((50, 39), (8, 10, 38, 28)),
+        ] {
+            h.app.project.screens[0].data["widgets"][0]["children"][0]["geometry"] =
+                original.clone();
+            h.settle();
+            let start = origin + point(x as f32, y as f32) * 1.5;
+            let end = (start.x + 9., start.y + 6.);
+            let before = h.app.changes;
+            h.press_at((start.x, start.y));
+            h.move_to(end);
+            assert_eq!(h.app.changes, before);
+            h.release_at(end);
+            assert_eq!(h.app.changes, before + 1);
+            assert_eq!(
+                h.app.project.screens[0].data["widgets"][0]["children"][0]["geometry"],
+                json!({"x":left,"y":top,"width":width,"height":height}),
+                "handle at {x}, {y}"
+            );
+        }
+        // Pull the top-left past the far corner. The fixed edges stay at (46, 38) locally.
+        let start = origin + point(18., 15.) * 1.5;
+        h.drag_at((start.x, start.y), (start.x + 90., start.y + 90.));
+        h.app.project.save().unwrap();
+        assert_eq!(
+            Project::open(&path).unwrap().screens[0].data["widgets"][0]["children"][0]["geometry"],
+            json!({"x":45,"y":37,"width":1,"height":1})
+        );
+    }
+
+    #[test]
+    fn cpui_drag_commits_on_release_and_run_slider_is_transient() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut project =
+            Project::create(&dir.path().join("Test.lvglp"), "Test", 100, 100).unwrap();
+        project.screens[0].data["widgets"] = json!([{"widget":"Container","geometry":{"x":30,"y":30,"width":60,"height":50},
+            "children":[{"widget":"Slider","click":true,"value":0,"range":{"min":0,"max":100},
+            "geometry":{"x":5,"y":6,"width":48,"height":10}}]}]);
+        let mut h = harness(project);
+        let view = h.get(Role::Image, "Screen canvas").rect();
+        let origin = view.center() - Point::splat(50.0);
+        h.press_at((origin.x + 43.0, origin.y + 41.0));
+        assert_eq!(h.app.selected, Some(vec![0, 0]));
+        h.move_to((origin.x + 48.0, origin.y + 42.0));
+        assert_eq!(h.app.changes, 0);
+        h.release_at((origin.x + 48.0, origin.y + 42.0));
+        assert_eq!(h.app.changes, 1);
+        assert_eq!(
+            h.app.project.screens[0].data["widgets"][0]["children"][0]["geometry"]["x"],
+            10
+        );
+        let grip = (origin.x + 88.0, origin.y + 47.0);
+        h.drag_at(grip, (grip.0 - 4.0, grip.1 + 2.0));
+        assert_eq!(h.app.changes, 2);
+        let geometry = &h.app.project.screens[0].data["widgets"][0]["children"][0]["geometry"];
+        assert_eq!(
+            (geometry["width"].as_i64(), geometry["height"].as_i64()),
+            (Some(44), Some(12))
+        );
+        h.drag_at((grip.0 - 4.0, grip.1 + 2.0), grip);
+        assert_eq!(h.app.changes, 3);
+        let anchor = (origin.x + 65.0, origin.y + 40.0);
+        h.move_to(anchor);
+        h.ctx.input.middle_pressed = true;
+        h.ctx.input.middle_down = true;
+        h.frame();
+        h.move_to((anchor.0 + 12.0, anchor.1 - 7.0));
+        assert_eq!(h.app.canvas.pan, point(12.0, -7.0));
+        h.ctx.input.middle_down = false;
+        h.ctx.input.middle_released = true;
+        h.frame();
+        h.scroll_at(anchor, 0.0, -50.0);
+        assert!(h.app.canvas.zoom.unwrap() > 1.0);
+        h.click(Role::Button, "Fit");
+        assert!(h.app.canvas.zoom.is_none());
+        assert_eq!(h.app.canvas.pan, Point::default());
+        h.click(
+            Role::Button,
+            &format!("{:.0}%", h.app.canvas.last_fit.unwrap() * 100.0),
+        );
+        assert_eq!(h.app.canvas.zoom, Some(1.0));
+        let saved = h.app.project.screens[0].data.clone();
+        h.click(Role::Button, "Run");
+        h.click_at((origin.x + 76.0, origin.y + 42.0));
+        let runtime = h.app.canvas.preview.as_ref().unwrap();
+        assert_eq!(number(&runtime.overrides[&vec![0, 0]]["value"], 0.0), 75.0);
+        assert_eq!(h.app.project.screens[0].data, saved);
+    }
+
+    #[test]
+    fn run_text_and_dropdown_receive_input_and_reset_on_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut project = Project::create(&dir.path().join("ui.lvglp"), "ui", 120, 120).unwrap();
+        project.screens[0].data["widgets"] = json!([
+            {"widget":"Text area","click":true,"text":"A","max length":3,"geometry":{"x":4,"y":4,"width":95,"height":30}},
+            {"widget":"Dropdown","click":true,"selected":0,"options":"EN\nZH","geometry":{"x":4,"y":40,"width":95,"height":20}}
+        ]);
+        let initial = project.screens[0].data.clone();
+        let mut h = harness(project);
+        let origin = h.get(Role::Image, "Screen canvas").rect().center() - Point::splat(60.0);
+        h.click(Role::Button, "Run");
+        h.click_at((origin.x + 17.0, origin.y + 12.0));
+        h.type_text("中文D");
+        h.key(Key::Backspace);
+        assert_eq!(
+            h.app.canvas.preview.as_ref().unwrap().overrides[&vec![0]]["text"],
+            "A中"
+        );
+        h.click_at((origin.x + 18.0, origin.y + 50.0));
+        h.click_at((origin.x + 18.0, origin.y + 93.0));
+        assert_eq!(
+            h.app.canvas.preview.as_ref().unwrap().overrides[&vec![1]]["selected"],
+            1
+        );
+        h.click(Role::Button, "Stop");
+        h.click(Role::Button, "Run");
+        assert!(h.app.canvas.preview.as_ref().unwrap().overrides.is_empty());
+        assert_eq!(h.app.project.screens[0].data, initial);
+    }
+
+    #[test]
+    fn cpui_repeats_offset_image_and_clips_to_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut project =
+            Project::create(&dir.path().join("Test.lvglp"), "Test", 100, 100).unwrap();
+        let tile = image::RgbaImage::from_raw(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]).unwrap();
+        tile.save(dir.path().join("tile.png")).unwrap();
+        project.manifest["images"] = json!([{"name":"tile","filename":"tile.png"}]);
+        project.screens[0].data["screen color"] = "0x001122".into();
+        project.screens[0].data["widgets"] = json!([{"widget":"Container","geometry":{"x":10,"y":10,"width":12,"height":10},
+            "children":[{"widget":"Image","source":"tile","offset":{"X":1,"Y":0},
+            "geometry":{"x":2,"y":2,"width":16,"height":4}}]}]);
+        let h = harness(project);
+        let origin = h.get(Role::Image, "Screen canvas").rect().center() - Point::splat(50.0);
+        let snap = h.snapshot();
+        let pixel = |x: usize| {
+            snap.pixels[(origin.y.round() as usize + 13) * snap.width as usize
+                + origin.x.round() as usize
+                + x]
+                & 0xffffff
+        };
+        assert_eq!(
+            [pixel(12), pixel(13), pixel(14), pixel(21), pixel(22)],
+            [0x00ff00, 0xff0000, 0x00ff00, 0xff0000, 0x001122]
+        );
+    }
+
+    #[test]
+    fn labels_with_ninth_project_face_render_with_the_same_font_metrics() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut project =
+            Project::create(&dir.path().join("Test.lvglp"), "Test", 180, 100).unwrap();
+        let fonts = cpui_test::fonts();
+        let cpui::FontSpec::Bytes(bytes) = &fonts.ui[0] else {
+            panic!("expected bundled test font");
+        };
+        let manifest: Vec<_> = (0..9)
+            .map(|i| {
+                let path = format!("Font{i}.ttf");
+                std::fs::write(dir.path().join(&path), bytes).unwrap();
+                json!({"name":format!("Font{i}"), "file path":path})
+            })
+            .collect();
+        project.manifest["fonts"] = manifest.into();
+        project.screens[0].data["screen color"] = "000000".into();
+        project.screens[0].data["widgets"] = [0,8].into_iter().enumerate().map(|(row,i)| json!({
+            "widget":"Label","text":"Project font","geometry":{"x":4,"y":row*45,"width":160,"height":40},
+            "styles":[{"part":0,"state":0,"Text":{"text_font":format!("Font{i} 22 2bpp"),"text_color":"ffffff"}}]
+        })).collect::<Vec<_>>().into();
+        let h = harness(project);
+        let origin = h.get(Role::Image, "Screen canvas").rect().center() - point(90.0, 50.0);
+        let snap = h.snapshot();
+        // A nonblack pixel marks an occupied column. Both stacks shape the same file.
+        let columns = |row| {
+            (4..165)
+                .filter(|x| {
+                    (3..39).any(|y| {
+                        let idx = (origin.y.round() as usize + y + row) * snap.width as usize
+                            + origin.x.round() as usize
+                            + *x;
+                        snap.pixels[idx] & 0xffffff != 0
+                    })
+                })
+                .collect::<Vec<usize>>()
+        };
+        let main = columns(0);
+        assert!(main.len() > 40);
+        assert_eq!(main, columns(45));
+    }
+
+    #[test]
+    fn localized_text_resolves_by_column_and_font_type() {
+        let data = json!({"string id":["EMPTY","YES"], "languages":[{"EN":["","Yes"]},{"CHS":["","是"]}],
+                          "font names":[["Latin 16 1bpp"],["SC 24 1bpp","SC 28 1bpp"]]});
+        let lang = Language::new(Some(&data), 1);
+        assert_eq!(
+            lang.text(
+                &json!({"widget":"Label","string id":"None","text":""}),
+                "text"
+            ),
+            "Text"
+        );
+        assert_eq!(
+            lang.text(&json!({"widget":"Message box","content":""}), "content"),
+            "Message"
+        );
+        assert_eq!(
+            lang.text(
+                &json!({"widget":"Label","string id":"EMPTY","text":""}),
+                "text"
+            ),
+            ""
+        );
+        let label = json!({"string id":"YES","font type":"Font_Type1","text":"Yes"});
+        assert_eq!(lang.text(&label, "text"), "是");
+        assert_eq!(
+            font_size(lang.font(&label, &Value::Null, "font type")),
+            28.0
+        );
+        assert_eq!(
+            lang.text(&json!({"string id":"None","text":"00:00"}), "text"),
+            "00:00"
+        );
+        assert_eq!(
+            lang.text(&json!({"string id":"EMPTY","text":"fallback"}), "text"),
+            ""
+        );
+    }
+}

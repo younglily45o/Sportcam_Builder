@@ -1,0 +1,68 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Preferences {
+    #[serde(skip)]
+    pub(super) file: Option<PathBuf>,
+    pub recent: Vec<PathBuf>,
+    pub autosave_minutes: u8,
+    pub undo_limit: usize,
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            file: None,
+            recent: vec![],
+            autosave_minutes: 0,
+            undo_limit: 24,
+        }
+    }
+}
+impl Preferences {
+    fn path() -> Option<PathBuf> {
+        let config = if cfg!(windows) {
+            env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        } else {
+            env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .or_else(|| env::var_os("HOME").map(|v| PathBuf::from(v).join(".config")))
+        };
+        config.map(|p| p.join("sportcam-builder").join("settings.json"))
+    }
+    pub fn load() -> Self {
+        let path = Self::path();
+        let mut s: Self = path
+            .as_ref()
+            .and_then(|p| fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        s.file = path;
+        s.undo_limit = s.undo_limit.clamp(2, 128);
+        s.autosave_minutes = s.autosave_minutes.min(10);
+        s.recent.truncate(10);
+        s
+    }
+    pub fn save(&self) -> Result<()> {
+        let path = self
+            .file
+            .as_ref()
+            .context("No user configuration directory available")?;
+        let dir = path.parent().unwrap();
+        fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer_pretty(file.as_file_mut(), self)?;
+        file.persist(path)?;
+        Ok(())
+    }
+    pub fn opened(&mut self, path: &Path) {
+        self.recent.retain(|p| p != path);
+        self.recent.insert(0, path.into());
+        self.recent.truncate(10);
+    }
+}

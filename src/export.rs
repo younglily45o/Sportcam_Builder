@@ -1,0 +1,359 @@
+//! Standalone Novatek LVGL 7 C export. Build all files in a sibling directory
+//! before publishing them, so a bad resource cannot leave a partial export.
+mod assets;
+mod extra_widgets;
+mod firmware;
+mod fonts;
+mod strings;
+mod widgets;
+
+use crate::project::Project;
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::Value;
+use std::{collections::BTreeSet, fmt::Write as _, fs, path::Path};
+
+pub(super) fn field<'a>(obj: &'a Value, key: &str) -> Result<&'a str> {
+    obj[key]
+        .as_str()
+        .with_context(|| format!("expected a string in {key:?}"))
+}
+
+pub(super) fn number(obj: &Value, key: &str) -> Result<i32> {
+    let n = obj[key]
+        .as_i64()
+        .with_context(|| format!("expected an integer in {key:?}"))?;
+    Ok(i32::try_from(n)?)
+}
+
+// Numeric octal escapes have a fixed maximum length in C. UTF-8 remains
+// readable in the C file, while '?' is escaped to prevent C99 trigraphs.
+pub(super) fn literal(s: &str) -> Result<String> {
+    ensure!(
+        !s.contains('\0'),
+        "embedded NUL cannot be represented in an LVGL string"
+    );
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '?' => out.push_str("\\?"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_ascii_control() => write!(out, "\\{:03o}", c as u8)?,
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    Ok(out)
+}
+
+fn array<'a>(v: &'a Value, key: &str) -> Result<&'a [Value]> {
+    match v.get(key) {
+        None => Ok(&[]),
+        Some(a) => a
+            .as_array()
+            .map(Vec::as_slice)
+            .with_context(|| format!("expected an array in {key:?}")),
+    }
+}
+
+pub(super) fn warn_fields(obj: &Value, allowed: &[&str], path: &str, notes: &mut BTreeSet<String>) {
+    if let Some(map) = obj.as_object() {
+        for k in map.keys().filter(|k| !allowed.contains(&k.as_str())) {
+            notes.insert(format!("Skipped field {path}.{k}"));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    All,
+    Screens,
+    Images,
+    Fonts,
+    Palette,
+    Languages,
+}
+
+impl Scope {
+    fn includes(self, part: Self) -> bool {
+        self == Self::All || self == part
+    }
+}
+
+pub fn export(project: &Project, destination: &Path) -> Result<String> {
+    export_scope(project, destination, Scope::All)
+}
+
+pub fn export_scope(project: &Project, destination: &Path, scope: Scope) -> Result<String> {
+    ensure!(
+        !destination.as_os_str().is_empty() && destination.file_name().is_some(),
+        "choose a new output directory"
+    );
+    ensure!(
+        fs::symlink_metadata(destination).is_err(),
+        "output already exists: {}",
+        destination.display()
+    );
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let stage = tempfile::Builder::new()
+        .prefix(".lvgl-export-")
+        .tempdir_in(parent)
+        .with_context(|| format!("create staging directory in {}", parent.display()))?;
+    let dir = stage.path();
+    let mut notes = BTreeSet::new();
+    warn_fields(
+        &project.manifest,
+        &[
+            "project",
+            "display",
+            "screens",
+            "images",
+            "fonts",
+            "language table",
+        ],
+        "manifest",
+        &mut notes,
+    );
+    let mut images = assets::Images::new();
+    if scope.includes(Scope::Images) {
+        images = assets::export(project, dir, &mut notes)?;
+    } else if scope == Scope::Screens {
+        for spec in array(&project.manifest, "images")? {
+            let gif = field(spec, "filename")?.to_lowercase().ends_with(".gif");
+            images.insert(field(spec, "name")?.to_owned(), gif);
+        }
+    }
+    let fonts = if scope.includes(Scope::Fonts) {
+        fonts::export(project, dir, &mut notes)?
+    } else {
+        0
+    };
+    if scope.includes(Scope::Languages) {
+        strings::export(project.language.as_ref(), dir)?;
+    }
+    let widget_count = if scope.includes(Scope::Screens) {
+        write_screens(project, dir, &images, &mut notes)?
+    } else {
+        0
+    };
+    let palette = if scope.includes(Scope::Palette) {
+        assets::write_palette(project, dir)?
+    } else {
+        0
+    };
+    if scope == Scope::Palette {
+        ensure!(
+            palette > 0,
+            "This project has no display palette table. Import a palette before exporting."
+        );
+    } else {
+        fs::write(dir.join("builder_ui.h"), HEADER)?;
+        match firmware::validate(project) {
+            Ok(()) => {
+                firmware::write_adapter(project, dir, scope)?;
+                #[cfg(v2_plugin_templates)]
+                if scope == Scope::All {
+                    write_plugin_templates(dir)?;
+                }
+            }
+            Err(error) => {
+                notes.insert(format!("Firmware adapter omitted: {error:#}"));
+            }
+        }
+    }
+    let description = match scope {
+        Scope::All => format!(
+            "LVGL 7 C export: {} screens, {widget_count} widgets, {} images, {fonts} fonts",
+            project.screens.len(),
+            images.len()
+        ),
+        Scope::Screens => format!(
+            "LVGL 7 screen export: {} screens, {widget_count} widgets",
+            project.screens.len()
+        ),
+        Scope::Images => format!("LVGL 7 image export: {} images", images.len()),
+        Scope::Fonts => format!("LVGL 7 font export: {fonts} fonts"),
+        Scope::Languages => format!(
+            "LVGL 7 language export: {} language columns",
+            project
+                .language
+                .as_ref()
+                .and_then(|l| l["languages"].as_array())
+                .map_or(0, Vec::len)
+        ),
+        Scope::Palette => format!("Novatek display palette: {palette} entries"),
+    };
+    let summary = format!(
+        "{description}. {} export notes; see EXPORT.txt.",
+        notes.len()
+    );
+    let mut report = format!("{summary}\n\n");
+    if scope != Scope::All && scope != Scope::Palette {
+        report.push_str("Partial export: overlay the generated files onto a complete export of the same project, then rebuild. The aggregate firmware registration files carry current resource IDs. If another resource category also changed, export that category or use All.\n\n");
+    }
+    if scope != Scope::Palette {
+        report.push_str(INCLUDE_GUIDE);
+    }
+    for note in notes {
+        writeln!(report, "- {note}")?;
+    }
+    fs::write(dir.join("EXPORT.txt"), report)?;
+    crate::publish::directory(dir, destination)?;
+    Ok(summary)
+}
+
+#[cfg(v2_plugin_templates)]
+fn write_plugin_templates(dir: &Path) -> Result<()> {
+    let target = dir.join("firmware/Resource/Plugin");
+    fs::create_dir_all(&target)?;
+    macro_rules! template {
+        ($name:literal) => {
+            fs::write(
+                target.join($name),
+                include_bytes!(concat!(env!("OUT_DIR"), "/", $name)),
+            )?;
+        };
+    }
+    template!("lv_plugin_common.c");
+    template!("lv_plugin_common.h");
+    template!("lv_plugin_menu.c");
+    template!("lv_plugin_menu.h");
+    template!("lvgl_plugin.h");
+    Ok(())
+}
+
+fn write_screens(
+    project: &Project,
+    dir: &Path,
+    images: &assets::Images,
+    notes: &mut BTreeSet<String>,
+) -> Result<usize> {
+    let mut factories = String::from("#include \"builder_ui.h\"\n#include <string.h>\n\n");
+    let palette = assets::palette_colors(project)?;
+    let mut branches = String::new();
+    let mut screen_names = BTreeSet::new();
+    let mut count = 0;
+    for (i, screen) in project.screens.iter().enumerate() {
+        let name = field(&screen.data, "name")?;
+        ensure!(screen_names.insert(name), "duplicate screen {name:?}");
+        let (code, n) = widgets::screen(&screen.data, i, images, notes, &palette)
+            .with_context(|| format!("export screen {}", screen.path))?;
+        fs::write(dir.join(format!("screen_{i}.c")), code)?;
+        count += n;
+        writeln!(
+            factories,
+            "lv_obj_t *builder_screen_{i}(const char *, const builder_hooks_t *);"
+        )?;
+        writeln!(
+            branches,
+            "    if (strcmp(name, {}) == 0) return builder_screen_{i}(language, hooks);",
+            literal(name)?
+        )?;
+    }
+    writeln!(
+        factories,
+        "\nlv_obj_t *builder_screen_create(const char *name, const char *language, const builder_hooks_t *hooks) {{\n    (void)language; (void)hooks;\n    if (!name) return NULL;\n{branches}    return NULL;\n}}"
+    )?;
+    fs::write(dir.join("builder_ui.c"), factories)?;
+    Ok(count)
+}
+
+const HEADER: &str = r#"#ifndef SPORTCAM_BUILDER_UI_H
+#define SPORTCAM_BUILDER_UI_H
+#include "lvgl/lvgl.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if LV_COLOR_DEPTH == 8
+#define BUILDER_STYLE_COLOR(index, rgb) ((lv_color_t){ .full = (index) })
+#else
+#define BUILDER_STYLE_COLOR(index, rgb) lv_color_hex(rgb)
+#endif
+
+typedef struct {
+    lv_event_cb_t (*event)(const char *callback_name);
+    void (*created)(const char *screen_name, const char *widget_name, lv_obj_t *object);
+    const lv_font_t *(*font)(const char *font_name);
+    lv_obj_t *(*screen)(void);
+} builder_hooks_t;
+
+lv_obj_t *builder_screen_create(const char *name, const char *language, const builder_hooks_t *hooks);
+const lv_img_dsc_t *builder_image(const char *name);
+const lv_img_dsc_t *builder_button_frame(const char *name);
+const lv_font_t *builder_font(const char *name, const builder_hooks_t *hooks);
+const char *builder_text(const char *language, const char *id, const char *fallback);
+const char *builder_language_font(const char *language, const char *string_id, unsigned type);
+#ifdef __cplusplus
+}
+#endif
+#endif
+"#;
+const INCLUDE_GUIDE: &str = r#"Compile all generated .c files as UTF-8 C99 alongside Novatek LVGL 7.
+Set LV_COLOR_DEPTH to the project's export depth. Initialize the display at the project's
+resolution. To open a screen, call builder_screen_create(screen_name, language, hooks)
+and pass the non-NULL result to lv_scr_load. Delete it with lv_obj_del after loading another screen.
+Language is a project code such as EN. NULL selects the first language. Recreate the screen
+to switch languages. builder_text also exposes the translated strings to application code.
+Pass NULL hooks for a static preview. Implement hooks.event to resolve firmware callbacks,
+hooks.created to record widget handles (valid until deletion), and hooks.font for firmware fonts.
+Standalone factories use LVGL screen objects and these hooks in place of the vendor plugin ABI.
+Bindings and resource names are looked up by their original UTF-8 strings.
+Still images contain all four compile-time color-depth branches. Eight-bit targets use palette
+indices, 16-bit targets use little-endian RGB565, 24-bit targets use RGB565 + alpha, and
+32-bit targets use BGRA. Novatek uses chroma-keyed descriptors for 8/16-bit projects.
+For indexed display output, use the project's firmware/Resource/Palette/palette.c on the board.
+Define LV_IMG_USE_RAW_DATA=1 to embed the original PNG/JPEG streams instead; initialize the corresponding Novatek 7.11.2+ decoders.
+If firmware/ is present, it contains Novatek screen factories, resource tables and the aggregate project entry point.
+To use the adapter compile the root and firmware C sources with -DBUILDER_NOVATEK_API.
+Add the export root and firmware/ to include paths. A full export built with the v2.00.6
+templates includes firmware/Resource/Plugin; compile its two C sources, or link one copy
+from your SDK instead. On POSIX targets compiling these templates under strict C99, enable
+strdup with -D_POSIX_C_SOURCE=200809L. For builds without plugin templates, include the SDK
+directory containing Resource/Plugin/lvgl_plugin.h and link its runtime. With application-owned callbacks, leave
+BUILDER_DEFAULT_CALLBACKS unset. For a new firmware project, compile firmware/default_callbacks/
+with -DBUILDER_DEFAULT_CALLBACKS=1 to supply all screen and widget callback implementations.
+The screen defaults wait for non-Enter key release on the active input device. Widget defaults
+are empty. Copy individual template functions into your application when adding custom behavior.
+When updating screens, replace the generated default_callbacks directory as a unit.
+Select either your previous generated UI and resources or this export to avoid duplicate symbols.
+By default the native rasterizer emits uncompressed fonts without kerning or hinting.
+Set LV_FONT_CONV to the converter executable or JS entry point to use its rasterizer and compression.
+Unresolved font names use the current LVGL theme or a matching enabled built-in font.
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn partial_exports_preserve_png_alpha_and_publish_only_after_success() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let root = work.path().join("source");
+        let mut p = Project::create(&root.join("Demo.lvglp"), "Demo", 320, 240)?;
+        p.manifest["display"]["color depth"] = json!(32);
+        p.manifest["images"] = json!([{"name":"icon","filename":"icon.png","colorFormat":"RGBA"}]);
+        let rgba = image::RgbaImage::from_raw(2, 1, vec![17, 34, 51, 0, 68, 85, 102, 127]).unwrap();
+        rgba.save(root.join("icon.png"))?;
+        let out = work.path().join("images");
+        export_scope(&p, &out, Scope::Images)?;
+        let code = fs::read_to_string(out.join("images.c"))?;
+        assert!(code.contains(r"\x33\x22\x11\x00\x66\x55\x44\x7f"));
+        assert!(code.contains("LV_IMG_USE_RAW_DATA"));
+        assert!(!out.join("screen_0.c").exists() && !out.join("languages.c").exists());
+        assert!(export_scope(&p, &out, Scope::Images).is_err());
+        p.manifest["images"][0]["filename"] = json!("missing.png");
+        let failed = work.path().join("failed");
+        assert!(export_scope(&p, &failed, Scope::Images).is_err());
+        assert!(!failed.exists());
+        export_scope(&p, &work.path().join("languages"), Scope::Languages)?;
+        Ok(())
+    }
+}
