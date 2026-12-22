@@ -33,6 +33,20 @@
 
 **Export C…** 支持全量导出，也可单独导出页面、图片、字体、调色板或语言表。导出完成后，查看输出目录中的 `EXPORT.txt`，核对字体缺字、资源转换和控件属性提示。工具箱中标为 **Requires newer LVGL** 的控件需要更高版本的 LVGL。
 
+| 导出路径 | 内容 |
+| --- | --- |
+| `ui/include/builder_ui.h` | 页面和资源的公共接口 |
+| `ui/screens/` | 页面创建入口 `builder_ui.c` 和各页面的 C 文件 |
+| `ui/images/`、`ui/fonts/`、`ui/languages/` | 图片数据、字体和译文查询表 |
+| `firmware/<工程名>/` | 联咏 SDK 的工程入口 |
+| `firmware/<工程名>/<页面名>/` | 页面接口、实现及默认回调文件 `<页面名>EventCallback.c`（有回调时生成） |
+| `firmware/Resource/` | 按工程和导出范围生成的 SDK 资源 |
+| `EXPORT.txt` | 本次导出统计、编译说明和提示 |
+
+独立预览需递归编译 `ui/` 下的 C 文件，并将 `ui/include/` 加入头文件搜索路径。接入联咏 SDK 时，还要编译对应的 `firmware/` 源文件，加入 `firmware/` 头文件路径并定义 `BUILDER_NOVATEK_API`。使用生成的默认回调时，编译页面目录中的 `*EventCallback.c` 并定义 `BUILDER_DEFAULT_CALLBACKS=1`。从旧目录迁移时，先保留自行修改的回调，再从编译列表中移除 `firmware/default_callbacks/` 的旧文件，以免重复定义。
+
+从 v0.1.0 的平铺目录迁移时，先全量导出到新目录，再更新固件构建的源码和头文件路径。之后可将单项导出按相对路径覆盖到同一工程的完整导出中。删除或重命名页面、资源后，重新全量导出可避免残留旧的 C 文件。
+
 Windows 版也可从 PowerShell 执行导出。以下示例假设程序和工程文件位于当前目录，输出目录 `camera-ui` 尚未创建。
 
 ```powershell

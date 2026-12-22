@@ -10,7 +10,12 @@ mod widgets;
 use crate::project::Project;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
-use std::{collections::BTreeSet, fmt::Write as _, fs, path::Path};
+use std::{
+    collections::BTreeSet,
+    fmt::Write as _,
+    fs,
+    path::{Path, PathBuf},
+};
 
 pub(super) fn field<'a>(obj: &'a Value, key: &str) -> Result<&'a str> {
     obj[key]
@@ -83,6 +88,12 @@ impl Scope {
     }
 }
 
+fn output_folder(root: &Path, relative: &str) -> Result<PathBuf> {
+    let folder = root.join(relative);
+    fs::create_dir_all(&folder)?;
+    Ok(folder)
+}
+
 pub fn export(project: &Project, destination: &Path) -> Result<String> {
     export_scope(project, destination, Scope::All)
 }
@@ -122,7 +133,7 @@ pub fn export_scope(project: &Project, destination: &Path, scope: Scope) -> Resu
     );
     let mut images = assets::Images::new();
     if scope.includes(Scope::Images) {
-        images = assets::export(project, dir, &mut notes)?;
+        images = assets::export(project, &output_folder(dir, "ui/images")?, &mut notes)?;
     } else if scope == Scope::Screens {
         for spec in array(&project.manifest, "images")? {
             let gif = field(spec, "filename")?.to_lowercase().ends_with(".gif");
@@ -130,15 +141,23 @@ pub fn export_scope(project: &Project, destination: &Path, scope: Scope) -> Resu
         }
     }
     let fonts = if scope.includes(Scope::Fonts) {
-        fonts::export(project, dir, &mut notes)?
+        fonts::export(project, &output_folder(dir, "ui/fonts")?, &mut notes)?
     } else {
         0
     };
     if scope.includes(Scope::Languages) {
-        strings::export(project.language.as_ref(), dir)?;
+        strings::export(
+            project.language.as_ref(),
+            &output_folder(dir, "ui/languages")?,
+        )?;
     }
     let widget_count = if scope.includes(Scope::Screens) {
-        write_screens(project, dir, &images, &mut notes)?
+        write_screens(
+            project,
+            &output_folder(dir, "ui/screens")?,
+            &images,
+            &mut notes,
+        )?
     } else {
         0
     };
@@ -153,7 +172,10 @@ pub fn export_scope(project: &Project, destination: &Path, scope: Scope) -> Resu
             "This project has no display palette table. Import a palette before exporting."
         );
     } else {
-        fs::write(dir.join("builder_ui.h"), HEADER)?;
+        fs::write(
+            output_folder(dir, "ui/include")?.join("builder_ui.h"),
+            HEADER,
+        )?;
         match firmware::validate(project) {
             Ok(()) => {
                 firmware::write_adapter(project, dir, scope)?;
@@ -195,7 +217,7 @@ pub fn export_scope(project: &Project, destination: &Path, scope: Scope) -> Resu
     );
     let mut report = format!("{summary}\n\n");
     if scope != Scope::All && scope != Scope::Palette {
-        report.push_str("Partial export: overlay the generated files onto a complete export of the same project, then rebuild. The aggregate firmware registration files carry current resource IDs. If another resource category also changed, export that category or use All.\n\n");
+        report.push_str("Partial export: overlay the generated files onto a complete export of the same project and directory layout, then rebuild. After deleting or renaming screens or resources, use a fresh full export to remove obsolete C files. The aggregate firmware registration files carry current resource IDs. If another resource category also changed, export that category or use All.\n\n");
     }
     if scope != Scope::Palette {
         report.push_str(INCLUDE_GUIDE);
@@ -295,7 +317,9 @@ const char *builder_language_font(const char *language, const char *string_id, u
 #endif
 #endif
 "#;
-const INCLUDE_GUIDE: &str = r#"Compile all generated .c files as UTF-8 C99 alongside Novatek LVGL 7.
+const INCLUDE_GUIDE: &str = r#"Compile the .c files under ui/ recursively as UTF-8 C99 alongside Novatek LVGL 7.
+Add ui/include/ to the include path for builder_ui.h. Page factories are in ui/screens/,
+image data in ui/images/, fonts in ui/fonts/, and language lookups in ui/languages/.
 Set LV_COLOR_DEPTH to the project's export depth. Initialize the display at the project's
 resolution. To open a screen, call builder_screen_create(screen_name, language, hooks)
 and pass the non-NULL result to lv_scr_load. Delete it with lv_obj_del after loading another screen.
@@ -311,17 +335,18 @@ indices, 16-bit targets use little-endian RGB565, 24-bit targets use RGB565 + al
 For indexed display output, use the project's firmware/Resource/Palette/palette.c on the board.
 Define LV_IMG_USE_RAW_DATA=1 to embed the original PNG/JPEG streams instead; initialize the corresponding Novatek 7.11.2+ decoders.
 If firmware/ is present, it contains Novatek screen factories, resource tables and the aggregate project entry point.
-To use the adapter compile the root and firmware C sources with -DBUILDER_NOVATEK_API.
-Add the export root and firmware/ to include paths. A full export built with the v2.00.6
+To use the adapter compile the ui/ and firmware/ C sources with -DBUILDER_NOVATEK_API.
+Add ui/include/ and firmware/ to include paths. A full export built with the v2.00.6
 templates includes firmware/Resource/Plugin; compile its two C sources, or link one copy
 from your SDK instead. On POSIX targets compiling these templates under strict C99, enable
 strdup with -D_POSIX_C_SOURCE=200809L. For builds without plugin templates, include the SDK
 directory containing Resource/Plugin/lvgl_plugin.h and link its runtime. With application-owned callbacks, leave
-BUILDER_DEFAULT_CALLBACKS unset. For a new firmware project, compile firmware/default_callbacks/
-with -DBUILDER_DEFAULT_CALLBACKS=1 to supply all screen and widget callback implementations.
+BUILDER_DEFAULT_CALLBACKS unset. For the generated defaults, compile the *EventCallback.c files beside their screen sources
+in firmware/<project>/<screen>/ with -DBUILDER_DEFAULT_CALLBACKS=1 to supply all screen and widget callback implementations.
 The screen defaults wait for non-Enter key release on the active input device. Widget defaults
 are empty. Copy individual template functions into your application when adding custom behavior.
-When updating screens, replace the generated default_callbacks directory as a unit.
+When migrating from firmware/default_callbacks/, remove the old generated sources from the build
+and preserve any application edits before replacing templates.
 Select either your previous generated UI and resources or this export to avoid duplicate symbols.
 By default the native rasterizer emits uncompressed fonts without kerning or hinting.
 Set LV_FONT_CONV to the converter executable or JS entry point to use its rasterizer and compression.
@@ -334,6 +359,54 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn full_and_partial_exports_share_the_same_layout() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut project = Project::create(&temp.path().join("Demo.sqlite"), "Demo", 320, 240)?;
+        project.manifest["display"]["palette table"] = json!([
+            {"index": 0, "color": {"red": 0, "green": 0, "blue": 0, "alpha": 255}}
+        ]);
+        project.screens[0].data["event callback"] = json!("on_screen_event");
+        let callback = "firmware/Demo/Screen_1/Screen_1EventCallback.c";
+        let full = temp.path().join("full");
+        export(&project, &full)?;
+        for (scope, relative) in [
+            (Scope::Screens, "ui/screens/screen_0.c"),
+            (Scope::Images, "ui/images/images.c"),
+            (Scope::Fonts, "ui/fonts/fonts.c"),
+            (Scope::Languages, "ui/languages/languages.c"),
+            (Scope::Palette, "firmware/Resource/Palette/palette.c"),
+        ] {
+            let partial = temp.path().join(format!("{scope:?}"));
+            export_scope(&project, &partial, scope)?;
+            assert_eq!(
+                fs::read(full.join(relative))?,
+                fs::read(partial.join(relative))?
+            );
+            if scope == Scope::Screens {
+                assert_eq!(
+                    fs::read(full.join(callback))?,
+                    fs::read(partial.join(callback))?
+                );
+            } else {
+                assert!(!partial.join(callback).exists());
+            }
+            assert!(!partial.join("firmware/default_callbacks").exists());
+            assert_eq!(
+                partial.join("ui/include/builder_ui.h").is_file(),
+                scope != Scope::Palette
+            );
+        }
+        assert!(!full.join("firmware/default_callbacks").exists());
+        assert!(full.join("firmware/Demo/Demo.h").is_file());
+        assert!(full.join("ui/screens/builder_ui.c").is_file());
+        assert!(fs::read_dir(&full)?.all(|entry| {
+            let path = entry.unwrap().path();
+            path.is_dir() || path.file_name().unwrap() == "EXPORT.txt"
+        }));
+        Ok(())
+    }
+
+    #[test]
     fn partial_exports_preserve_png_alpha_and_publish_only_after_success() -> Result<()> {
         let work = tempfile::tempdir()?;
         let root = work.path().join("source");
@@ -344,10 +417,10 @@ mod tests {
         rgba.save(root.join("icon.png"))?;
         let out = work.path().join("images");
         export_scope(&p, &out, Scope::Images)?;
-        let code = fs::read_to_string(out.join("images.c"))?;
+        let code = fs::read_to_string(out.join("ui/images/images.c"))?;
         assert!(code.contains(r"\x33\x22\x11\x00\x66\x55\x44\x7f"));
         assert!(code.contains("LV_IMG_USE_RAW_DATA"));
-        assert!(!out.join("screen_0.c").exists() && !out.join("languages.c").exists());
+        assert!(!out.join("ui/screens").exists() && !out.join("ui/languages").exists());
         assert!(export_scope(&p, &out, Scope::Images).is_err());
         p.manifest["images"][0]["filename"] = json!("missing.png");
         let failed = work.path().join("failed");

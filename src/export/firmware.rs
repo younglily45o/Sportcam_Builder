@@ -153,7 +153,6 @@ fn event_callback(widget: &Value) -> Option<&str> {
 }
 
 fn callback_template(
-    project: &str,
     screen: &str,
     root: Option<&str>,
     events: &BTreeSet<&str>,
@@ -179,11 +178,10 @@ fn callback_template(
         body.push_str("}\n");
     }
     if !body.is_empty() {
-        fs::create_dir_all(dir)?;
         fs::write(
             dir.join(format!("{screen}EventCallback.c")),
             format!(
-                "#include \"{project}/{screen}/{screen}.h\"\n\n#if defined(BUILDER_DEFAULT_CALLBACKS) && BUILDER_DEFAULT_CALLBACKS\n{body}#endif\n"
+                "#include \"{screen}.h\"\n\n#if defined(BUILDER_DEFAULT_CALLBACKS) && BUILDER_DEFAULT_CALLBACKS\n{body}#endif\n"
             ),
         )?;
     }
@@ -194,7 +192,6 @@ fn wrapper(
     screen: &Value,
     project: &str,
     folder: &Path,
-    callback_dir: &Path,
     root_events: &BTreeSet<&str>,
     emitted: &mut BTreeSet<String>,
 ) -> Result<()> {
@@ -216,14 +213,15 @@ fn wrapper(
         .chain(widgets.iter().copied())
         .filter_map(event_callback)
         .collect();
+    let screen_dir = folder.join(name);
+    fs::create_dir(&screen_dir)?;
     callback_template(
-        project,
         name,
         event_callback(screen),
         &events,
         root_events,
         emitted,
-        callback_dir,
+        &screen_dir,
     )?;
     for cb in &events {
         writeln!(header, "void {cb}(lv_obj_t *, lv_event_t);")?;
@@ -298,8 +296,6 @@ fn wrapper(
         "    return NULL;\n}}\nlv_obj_t *{name}_create(void) {{\n    static const builder_hooks_t hooks = {{ .event = resolve, .created = created, .screen = lv_plugin_scr_create }};\n    return builder_screen_create({}, NULL, &hooks);\n}}",
         literal(name)?
     )?;
-    let screen_dir = folder.join(name);
-    fs::create_dir(&screen_dir)?;
     fs::write(screen_dir.join(format!("{name}.h")), header)?;
     fs::write(screen_dir.join(format!("{name}.c")), c)?;
     Ok(())
@@ -323,18 +319,10 @@ pub(super) fn write_adapter(p: &Project, dir: &Path, scope: Scope) -> Result<()>
         .iter()
         .filter_map(|s| event_callback(&s.data))
         .collect();
-    let callback_dir = firmware.join("default_callbacks");
     let mut emitted = BTreeSet::new();
     for screen in &p.screens {
         if scope.includes(Scope::Screens) {
-            wrapper(
-                &screen.data,
-                project,
-                &folder,
-                &callback_dir,
-                &root_events,
-                &mut emitted,
-            )?;
+            wrapper(&screen.data, project, &folder, &root_events, &mut emitted)?;
         }
         let name = field(&screen.data, "name")?;
         writeln!(
@@ -539,7 +527,6 @@ fn shared_event_templates_belong_to_one_screen_and_keep_root_key_behavior() -> R
     let events = BTreeSet::from(["MainEvent", "MenuEvent", "ItemEvent"]);
     for (name, root) in [("Main", "MainEvent"), ("Menu", "MenuEvent")] {
         callback_template(
-            "Project",
             name,
             Some(root),
             &events,

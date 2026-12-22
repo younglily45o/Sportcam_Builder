@@ -82,12 +82,18 @@ def compile_units(units, flags, work, prefix, jobs):
 def compile_runner(component, generated, work, args):
     sdk_sources = sorted(f for f in (component / "lvgl/src").rglob("*.c")
                          if "lv_gpu" not in f.parts and re.fullmatch(r"[a-zA-Z_0-9]+", f.stem))
-    # The board-facing firmware subdirectory binds the user application's event callbacks.
-    # The root factories provide a self-contained software preview.
     sdk_sources.append(Path(__file__).with_name("preview_host.c").resolve())
-    units = sdk_sources + sorted(generated.glob("*.c"))
+    ui = generated / "ui"
+    if ui.is_dir():
+        sources = ui.rglob("*.c")
+        include = ui / "include"
+    else:
+        # Older builder executables export the standalone preview sources at the root.
+        sources = generated.glob("*.c")
+        include = generated
+    units = sdk_sources + sorted(sources)
     common = [args.cc, "-std=c99", "-O1", "-DLV_CONF_PATH=preview_conf.h",
-              "-I" + str(work), "-I" + str(component), "-I" + str(generated)]
+              "-I" + str(work), "-I" + str(component), "-I" + str(include)]
     if getattr(args, "match_montserrat16", False):
         common.append("-DPREVIEW_MATCH_MONTSERRAT16=1")
     if (work / "preview_palette.h").is_file():
