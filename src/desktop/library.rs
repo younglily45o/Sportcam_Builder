@@ -1,7 +1,6 @@
 use super::*;
 use cpui::{Color, FileDialog, FileDialogOutcome, Rect, TableColumn, Ui};
 use sportcam_builder::{language, palette};
-use std::fs::File;
 use std::path::Path;
 
 fn panel_files<'u>(
@@ -390,47 +389,51 @@ impl Studio {
                 match panel_files(
                     ui,
                     (&p.manifest_path, "language-import"),
-                    "Import CSV…",
-                    || FileDialog::open_file().filter("CSV", &["csv"]),
+                    "Import Excel / CSV…",
+                    || FileDialog::open_file().filter("Language tables", &["xlsx", "csv"]),
                 ) {
-                    Ok([path]) => {
-                        match File::open(path)
-                            .map_err(anyhow::Error::from)
-                            .and_then(|f| language::import(table, f))
-                        {
-                            Ok(v) => {
-                                *table = v;
-                                changed = true;
-                                self.language_index = 0;
-                            }
-                            Err(e) => msg = Some(Err(e)),
+                    Ok([path]) => match language::import_file(table, path) {
+                        Ok(v) => {
+                            *table = v;
+                            changed = true;
+                            self.language_index = 0;
                         }
-                    }
+                        Err(e) => msg = Some(Err(e)),
+                    },
                     Err(e) => msg = Some(Err(e)),
                     _ => {}
                 }
-                match panel_files(
-                    ui,
-                    (&p.manifest_path, "language-export"),
-                    "Export CSV…",
-                    || {
-                        FileDialog::save_file()
-                            .filter("CSV", &["csv"])
-                            .file_name("languages.csv")
-                    },
-                ) {
-                    Ok([path]) => {
-                        msg = Some((|| -> Result<String> {
-                            let mut f = tempfile::NamedTempFile::new_in(
-                                path.parent().context("Invalid output path")?,
-                            )?;
-                            language::write_csv(table, f.as_file_mut())?;
-                            f.persist(path)?;
-                            Ok("Language CSV exported".into())
-                        })());
+                for (label, format, extension) in [
+                    ("Export Excel…", "Excel", "xlsx"),
+                    ("Export CSV…", "CSV", "csv"),
+                ] {
+                    match panel_files(
+                        ui,
+                        (&p.manifest_path, "language-export", extension),
+                        label,
+                        || {
+                            FileDialog::save_file()
+                                .filter(format, &[extension])
+                                .file_name(format!("languages.{extension}"))
+                        },
+                    ) {
+                        Ok([path]) => {
+                            msg = Some((|| -> Result<String> {
+                                let mut output = path.to_path_buf();
+                                if output.extension().is_none() {
+                                    output.set_extension(extension);
+                                }
+                                let mut f = tempfile::NamedTempFile::new_in(
+                                    output.parent().context("Invalid output path")?,
+                                )?;
+                                language::write_file(table, &output, f.as_file_mut())?;
+                                f.persist(&output)?;
+                                Ok(format!("Exported {}", output.display()))
+                            })());
+                        }
+                        Err(e) => msg = Some(Err(e)),
+                        _ => {}
                     }
-                    Err(e) => msg = Some(Err(e)),
-                    _ => {}
                 }
                 if ui.button("Manage IDs, languages & fonts…").clicked() {
                     self.lang_draft = Some(serde_json::to_string_pretty(table).unwrap());
@@ -958,7 +961,7 @@ mod tests {
     }
 
     #[test]
-    fn edit_filtered_translation_and_export_it_to_csv() -> Result<()> {
+    fn edit_filtered_translation_and_exchange_csv_and_excel() -> Result<()> {
         let (dir, mut h) = open_panel(Page::Languages)?;
         let source = dir.path().join("source.csv");
         let mut data = String::from(",English\nONE,first\n");
@@ -967,7 +970,10 @@ mod tests {
         }
         data.push_str("TWO,second\n");
         fs::write(&source, data)?;
-        let (id, _) = h.click(Role::Button, "Import CSV…").file_dialog.unwrap();
+        let (id, _) = h
+            .click(Role::Button, "Import Excel / CSV…")
+            .file_dialog
+            .unwrap();
         h.ctx.input.file_dialog = Some((id, vec![source]));
         h.frame();
         assert!(h.find(Role::TextInput, "TWO").is_none());
@@ -988,6 +994,29 @@ mod tests {
         let csv = fs::read_to_string(path)?;
         assert!(csv.contains("ONE,first\r\n"));
         assert!(csv.ends_with("TWO,changed\r\n"));
+        let xlsx = dir.path().join("edited.xlsx");
+        let (id, _) = h.click(Role::Button, "Export Excel…").file_dialog.unwrap();
+        h.ctx.input.file_dialog = Some((id, vec![xlsx.clone()]));
+        h.frame();
+        assert!(xlsx.is_file());
+        h.click(Role::TextInput, "TWO");
+        h.key(cpui::Key::SelectAll);
+        h.type_text("temporary");
+        let (id, _) = h
+            .click(Role::Button, "Import Excel / CSV…")
+            .file_dialog
+            .unwrap();
+        h.ctx.input.file_dialog = Some((id, vec![xlsx]));
+        h.frame();
+        let table = h.app.project.as_ref().unwrap().language.as_ref().unwrap();
+        assert_eq!(
+            table["languages"][0]["English"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap(),
+            "changed"
+        );
         Ok(())
     }
 

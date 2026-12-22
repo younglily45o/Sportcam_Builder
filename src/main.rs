@@ -6,12 +6,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 use sportcam_builder::{editing, export, language, palette, project::Project};
-use std::{
-    env,
-    ffi::OsString,
-    fs::{self, File},
-    path::Path,
-};
+use std::{env, ffi::OsString, fs, path::Path};
 
 #[cfg(feature = "desktop")]
 mod desktop;
@@ -23,8 +18,8 @@ sportcam-builder copy PROJECT DESTINATION
 sportcam-builder new DESTINATION NAME WIDTH HEIGHT
 sportcam-builder export PROJECT NEW_OUTPUT_DIR [all|screens|images|fonts|palette|languages]
 sportcam-builder font-bins PROJECT NEW_OUTPUT_DIR
-sportcam-builder language-export PROJECT OUTPUT.csv
-sportcam-builder language-import PROJECT INPUT.csv
+sportcam-builder language-export PROJECT OUTPUT.xlsx|OUTPUT.csv
+sportcam-builder language-import PROJECT INPUT.xlsx|INPUT.csv
 sportcam-builder palette-import PROJECT INPUT.xmc";
 
 fn run(args: Vec<OsString>) -> Result<()> {
@@ -105,16 +100,16 @@ fn run(args: Vec<OsString>) -> Result<()> {
                     .filter(|s| !s.as_os_str().is_empty())
                     .unwrap_or(Path::new(".")),
             )?;
-            language::write_csv(table, out.as_file_mut())?;
+            language::write_file(table, p, out.as_file_mut())?;
             out.persist_noclobber(p)
-                .context("Choose an unused CSV filename")?;
+                .context("Choose an unused output filename")?;
         }
         "language-import" => {
             let table = project
                 .language
                 .as_ref()
                 .context("No language file in this project")?;
-            project.language = Some(language::import(table, File::open(&args[2])?)?);
+            project.language = Some(language::import_file(table, Path::new(&args[2]))?);
             project.save()?;
         }
         "palette-import" => {

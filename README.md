@@ -26,8 +26,17 @@
 
 - 在 **Layers** 中拖动控件可调整父子关系和顺序。右键选择 **Paste inside** 可粘贴为子控件，选择 **Paste as sibling** 可粘贴到同级。
 - 在 **Resources** 导入图片和字体，点击图片缩略图可选中素材。`Shift` 连选，`Ctrl` 逐项多选，**Unregister** 批量取消登记并保留源文件。
-- 在 **Languages** 编辑译文、字符串 ID 和字体槽，也可以导入或导出 CSV。
+- 在 **Languages** 编辑译文、字符串 ID 和字体槽。点击 **Export Excel…** 导出 `.xlsx`，编辑后用 **Import Excel / CSV…** 导入，按 `Ctrl+S` 保存到工程。仍可单独导出 CSV。
 - 点击工具栏右侧的太阳或月亮切换浅色、深色主题。编辑器会记住选择。
+
+## Excel 语言表
+
+编辑工作簿的第一张工作表。首行是表头，A 列是字符串 ID，从 B 列起每种语言占一列。可增删或调整行列，导入时会替换工程中的 ID 和译文，并按语言名保留已有字体槽。ID 和语言列名均需唯一。需要保留前导零或以 `=` 开头的译文时，按文本填写；公式请先粘贴为值。
+
+```powershell
+.\sportcam-builder.exe language-export .\Camera.sqlite .\languages.xlsx
+.\sportcam-builder.exe language-import .\Camera.sqlite .\languages.xlsx
+```
 
 ## LVGL 7 固件导出
 

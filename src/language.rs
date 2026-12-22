@@ -1,7 +1,11 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::io::{Read, Write};
+use std::path::Path;
+
+mod excel;
 
 pub fn codes(table: &Value) -> Result<Vec<String>> {
     table["languages"]
@@ -16,13 +20,21 @@ pub fn codes(table: &Value) -> Result<Vec<String>> {
         .collect()
 }
 
-/// Replace CSV-managed values only after validating every record. Keep font settings for retained languages.
+/// Import CSV, retaining the project settings for each language.
 pub fn import(table: &Value, source: impl Read) -> Result<Value> {
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)
         .from_reader(source);
     let mut rows = reader.records();
     let header = rows.next().context("CSV has no header")??;
+    import_records(table, header, rows.map(|row| Ok(row?)))
+}
+
+fn import_records(
+    table: &Value,
+    header: csv::StringRecord,
+    rows: impl Iterator<Item = Result<csv::StringRecord>>,
+) -> Result<Value> {
     ensure!(
         header.len() > 1,
         "Expected a string-ID column followed by language columns"
@@ -36,7 +48,7 @@ pub fn import(table: &Value, source: impl Read) -> Result<Value> {
     let mut ids = Vec::new();
     let mut seen_ids = HashSet::new();
     for (line, record) in rows.enumerate() {
-        let row = record.with_context(|| format!("CSV record {}", line + 2))?;
+        let row = record.with_context(|| format!("Language table record {}", line + 2))?;
         let key = &row[0];
         ensure!(
             !key.is_empty() && seen_ids.insert(key.to_owned()),
@@ -80,6 +92,16 @@ pub fn import(table: &Value, source: impl Read) -> Result<Value> {
 }
 
 pub fn write_csv(table: &Value, mut dest: impl Write) -> Result<()> {
+    dest.write_all(&[0xef, 0xbb, 0xbf])?;
+    let mut writer = csv::WriterBuilder::new()
+        .terminator(csv::Terminator::CRLF)
+        .from_writer(dest);
+    write_rows(table, |_, row| Ok(writer.write_record(row)?))?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn write_rows(table: &Value, mut write: impl FnMut(usize, &[&str]) -> Result<()>) -> Result<()> {
     let names = codes(table)?;
     let ids = table["string id"]
         .as_array()
@@ -97,20 +119,42 @@ pub fn write_csv(table: &Value, mut dest: impl Write) -> Result<()> {
         );
         columns.push(col);
     }
-    dest.write_all(&[0xef, 0xbb, 0xbf])?;
-    let mut writer = csv::WriterBuilder::new()
-        .terminator(csv::Terminator::CRLF)
-        .from_writer(dest);
-    writer.write_record(std::iter::once("").chain(names.iter().map(String::as_str)))?;
+    let header: Vec<_> = std::iter::once("")
+        .chain(names.iter().map(String::as_str))
+        .collect();
+    write(0, &header)?;
     for (i, id) in ids.iter().enumerate() {
         let mut row = vec![id.as_str().context("Invalid string ID")?];
         for col in &columns {
             row.push(col[i].as_str().context("Invalid translation")?);
         }
-        writer.write_record(row)?;
+        write(i + 1, &row)?;
     }
-    writer.flush()?;
     Ok(())
+}
+
+fn is_excel(path: &Path) -> Result<bool> {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("xlsx") => Ok(true),
+        Some(ext) if ext.eq_ignore_ascii_case("csv") => Ok(false),
+        _ => anyhow::bail!("Choose a .xlsx or .csv language table"),
+    }
+}
+
+pub fn import_file(table: &Value, path: &Path) -> Result<Value> {
+    if is_excel(path)? {
+        excel::read(table, path)
+    } else {
+        import(table, File::open(path)?)
+    }
+}
+
+pub fn write_file(table: &Value, path: &Path, dest: &mut File) -> Result<()> {
+    if is_excel(path)? {
+        excel::write(table, dest)
+    } else {
+        write_csv(table, dest)
+    }
 }
 
 #[test]
