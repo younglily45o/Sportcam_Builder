@@ -9,6 +9,9 @@ pub(super) fn supports(cls: &str) -> bool {
     matches!(
         cls,
         "lv_btnmatrix"
+            | "lv_canvas"
+            | "lv_win"
+            | "lv_tileview"
             | "lv_arc"
             | "lv_led"
             | "lv_page"
@@ -137,6 +140,19 @@ fn list_source(name: &str, images: &Images) -> Result<String> {
         "AUDIO|VIDEO|LIST|OK|CLOSE|POWER|SETTINGS|HOME|DOWNLOAD|DRIVE|REFRESH|MUTE|VOLUME_MID|VOLUME_MAX|IMAGE|EDIT|PREV|PLAY|PAUSE|STOP|NEXT|EJECT|LEFT|RIGHT|PLUS|MINUS|EYE_OPEN|EYE_CLOSE|WARNING|SHUFFLE|UP|DOWN|LOOP|DIRECTORY|UPLOAD|CALL|CUT|COPY|SAVE|CHARGE|PASTE|BELL|KEYBOARD|GPS|FILE|WIFI|BATTERY_FULL|BATTERY_3|BATTERY_2|BATTERY_1|BATTERY_EMPTY|USB|BLUETOOTH|TRASH|BACKSPACE|SD_CARD|NEW_LINE|DUMMY|BULLET",
     )
 }
+fn validate_selection(w: &Value) -> Result<()> {
+    if w.get("selected").is_some() {
+        let i = u16::try_from(number(w, "selected")?).context("Invalid option index")?;
+        if let Some(options) = w["options"].as_str() {
+            ensure!(
+                usize::from(i) < options.split('\n').count(),
+                "Selected option outside list"
+            );
+        }
+    }
+    Ok(())
+}
+
 const ALIGN: &str = "LEFT|CENTER|RIGHT|AUTO";
 const SCROLL: &str = "OFF|ON|DRAG|AUTO|HIDE|UNHIDE";
 
@@ -245,8 +261,16 @@ pub(super) fn properties(
                     }
                 }
             }
-            scalar(c, obj, w, &[("rotation", "lv_arc_set_rotation")])?;
-            Ok(&["set angle", "set bg angle", "rotation"])
+            scalar(
+                c,
+                obj,
+                w,
+                &[
+                    ("adjustable", "lv_arc_set_adjustable"),
+                    ("rotation", "lv_arc_set_rotation"),
+                ],
+            )?;
+            Ok(&["set angle", "set bg angle", "rotation", "adjustable"])
         }
         "lv_led" => {
             if let Some(v) = w.get("switch") {
@@ -292,7 +316,173 @@ pub(super) fn properties(
                 "scrollbars",
             ])
         }
-        "lv_table" | "lv_spinbox" => Ok(&[]),
+        "lv_table" => {
+            use crate::widget_catalog::{TABLE_MAX_CELLS, TABLE_MAX_COLUMNS};
+            if w.get("row count").is_some() || w.get("column count").is_some() {
+                let count = |key: &str| -> Result<u16> {
+                    match w.get(key) {
+                        Some(_) => Ok(u16::try_from(number(w, key)?)
+                            .with_context(|| format!("Invalid {key}"))?),
+                        None => Ok(0),
+                    }
+                };
+                let rows = count("row count")?;
+                let cols = count("column count")?;
+                ensure!(
+                    cols <= TABLE_MAX_COLUMNS,
+                    "Table supports up to {TABLE_MAX_COLUMNS} columns"
+                );
+                ensure!(
+                    u32::from(rows) * u32::from(cols) <= u32::from(TABLE_MAX_CELLS),
+                    "Too many table cells"
+                );
+                writeln!(c, "    lv_table_set_col_cnt({obj}, {cols});")?;
+                if cols > 0 {
+                    let width = number(&w["geometry"], "width")?.max(i32::from(cols));
+                    for col in 0..i32::from(cols) {
+                        let col_width =
+                            width / i32::from(cols) + i32::from(col < width % i32::from(cols));
+                        writeln!(c, "    lv_table_set_col_width({obj}, {col}, {col_width});")?;
+                    }
+                }
+                writeln!(c, "    lv_table_set_row_cnt({obj}, {rows});")?;
+            }
+            Ok(&["row count", "column count"])
+        }
+        "lv_win" => {
+            text(c, obj, w, "title", "lv_win_set_title")?;
+            let header = number(w, "header height")?;
+            ensure!(
+                (1..=31768).contains(&header),
+                "Invalid window header height"
+            );
+            writeln!(c, "    lv_win_set_header_height({obj}, {header});")?;
+            choices(
+                c,
+                obj,
+                w,
+                &[(
+                    "scrollbars",
+                    "lv_win_set_scrollbar_mode",
+                    "LV_SCROLLBAR_MODE_",
+                    SCROLL,
+                )],
+            )?;
+            Ok(&["title", "header height", "scrollbars"])
+        }
+        "lv_tileview" => {
+            let cols = number(w, "tile columns")?;
+            let rows = number(w, "tile rows")?;
+            let x = number(w, "active x")?;
+            let y = number(w, "active y")?;
+            let width = number(&w["geometry"], "width")?;
+            let height = number(&w["geometry"], "height")?;
+            let extent =
+                |n: i32, size: i32| n > 0 && size > 0 && i64::from(n) * i64::from(size) <= 31768;
+            ensure!(
+                extent(cols, width)
+                    && extent(rows, height)
+                    && i64::from(cols) * i64::from(rows) <= 65535,
+                "Tile grid exceeds LVGL coordinate or tile count limit"
+            );
+            ensure!(
+                (0..cols).contains(&x) && (0..rows).contains(&y),
+                "Active tile outside grid"
+            );
+            writeln!(c, "    static const lv_point_t {obj}_tiles[] = {{")?;
+            for j in 0..rows {
+                c.push_str("        ");
+                for i in 0..cols {
+                    write!(c, "{{{i},{j}}},")?;
+                }
+                c.push('\n');
+            }
+            writeln!(
+                c,
+                "    }};\n    lv_page_set_scrollable_fit({obj}, LV_FIT_NONE);\n    lv_obj_set_size(lv_page_get_scrollable({obj}), {}, {});",
+                cols * width,
+                rows * height
+            )?;
+            writeln!(
+                c,
+                "    lv_tileview_set_valid_positions({obj}, {obj}_tiles, {});",
+                cols * rows
+            )?;
+            writeln!(
+                c,
+                "    lv_tileview_set_tile_act({obj}, {x}, {y}, LV_ANIM_OFF);"
+            )?;
+            u16::try_from(number(w, "animation time")?).context("Invalid animation time")?;
+            scalar(
+                c,
+                obj,
+                w,
+                &[
+                    ("animation time", "lv_tileview_set_anim_time"),
+                    ("edge flash", "lv_tileview_set_edge_flash"),
+                ],
+            )?;
+            Ok(&[
+                "tile columns",
+                "tile rows",
+                "active x",
+                "active y",
+                "animation time",
+                "edge flash",
+            ])
+        }
+        "lv_spinbox" => {
+            let digits = w
+                .get("digits")
+                .map(|_| number(w, "digits"))
+                .transpose()?
+                .unwrap_or(5);
+            let sep = w
+                .get("separator position")
+                .map(|_| number(w, "separator position"))
+                .transpose()?
+                .unwrap_or(0);
+            ensure!(
+                (1..=10).contains(&digits) && (0..digits).contains(&sep),
+                "Invalid spinbox digit format"
+            );
+            if let Some(limits) = w.get("range") {
+                let lo = number(limits, "min")?;
+                let hi = number(limits, "max")?;
+                ensure!(lo <= hi && lo > i32::MIN, "Invalid spinbox range");
+                range(c, obj, w, "range", "lv_spinbox_set_range")?;
+            }
+            if w.get("digits").is_some() || w.get("separator position").is_some() {
+                writeln!(
+                    c,
+                    "    lv_spinbox_set_digit_format({obj}, {digits}, {sep});"
+                )?;
+            }
+            if w.get("value").is_some() {
+                number(w, "value")?;
+            }
+            if w.get("step").is_some() {
+                ensure!(number(w, "step")? > 0, "Spinbox step must be positive");
+            }
+            scalar(
+                c,
+                obj,
+                w,
+                &[
+                    ("value", "lv_spinbox_set_value"),
+                    ("step", "lv_spinbox_set_step"),
+                    ("rollover", "lv_spinbox_set_rollover"),
+                ],
+            )?;
+            Ok(&[
+                "range",
+                "value",
+                "digits",
+                "separator position",
+                "step",
+                "rollover",
+            ])
+        }
         "lv_tabview" => {
             if let Some(tabs) = w["add tabs"].as_array() {
                 for tab in tabs {
@@ -553,8 +743,17 @@ pub(super) fn properties(
             ])
         }
         "lv_dropdown" => {
+            validate_selection(w)?;
             text(c, obj, w, "options", "lv_dropdown_set_options")?;
-            scalar(c, obj, w, &[("max height", "lv_dropdown_set_max_height")])?;
+            scalar(
+                c,
+                obj,
+                w,
+                &[
+                    ("selected", "lv_dropdown_set_selected"),
+                    ("max height", "lv_dropdown_set_max_height"),
+                ],
+            )?;
             choices(
                 c,
                 obj,
@@ -577,7 +776,7 @@ pub(super) fn properties(
             if w["open"] == true {
                 writeln!(c, "    lv_dropdown_open({obj});")?;
             }
-            Ok(&["options", "max height", "dir", "arrow", "open"])
+            Ok(&["options", "selected", "max height", "dir", "arrow", "open"])
         }
         "lv_gauge" | "lv_lmeter" => {
             if cls == "lv_gauge" {
@@ -665,6 +864,7 @@ pub(super) fn properties(
             Ok(&["items", "edge flash", "scroll propagation"])
         }
         "lv_roller" => {
+            validate_selection(w)?;
             if w.get("options").is_some() {
                 writeln!(
                     c,
@@ -688,8 +888,12 @@ pub(super) fn properties(
                     ("visible rows", "lv_roller_set_visible_row_count"),
                 ],
             )?;
+            if let Some(i) = w.get("selected") {
+                writeln!(c, "    lv_roller_set_selected({obj}, {i}, LV_ANIM_OFF);")?;
+            }
             Ok(&[
                 "options",
+                "selected",
                 "align",
                 "auto fit",
                 "animation time",

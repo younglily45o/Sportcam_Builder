@@ -228,12 +228,18 @@ struct Layer {
     opacity: f32,
 }
 
+fn content_origin(w: &Value, rect: Rect, scale: f32) -> Point {
+    let [x, y] = crate::editing::content_offset(w);
+    rect.left_top() + point(x as f32, y as f32) * scale
+}
+
 fn collect<'a>(
     widgets: &'a [Value],
     path: &mut Vec<usize>,
     layer: &Layer,
     scale: f32,
     drag: Option<&Drag>,
+    preview: Option<&controls::Preview>,
     nodes: &mut Vec<Node<'a>>,
 ) {
     for (index, widget) in widgets.iter().enumerate() {
@@ -262,9 +268,22 @@ fn collect<'a>(
                 locked,
                 opacity,
             });
+            let child_parent = preview
+                .and_then(|r| r.overrides.get(path))
+                .unwrap_or(widget);
             let child_layer = Layer {
-                origin: rect.left_top(),
-                clip: visible,
+                origin: content_origin(child_parent, rect, scale),
+                clip: if widget["class"] == "lv_win" {
+                    visible.intersect(corners_rect(
+                        point(
+                            rect.x,
+                            content_origin(widget, rect, scale).y.min(rect.bottom()),
+                        ),
+                        rect.right_bottom(),
+                    ))
+                } else {
+                    visible
+                },
                 locked,
                 opacity,
             };
@@ -274,6 +293,7 @@ fn collect<'a>(
                 &child_layer,
                 scale,
                 drag,
+                preview,
                 nodes,
             );
         }
@@ -340,6 +360,7 @@ fn visible_nodes<'a>(
     viewport: Rect,
     scale: f32,
     drag: Option<&Drag>,
+    preview: Option<&controls::Preview>,
 ) -> Vec<Node<'a>> {
     let layer = Layer {
         origin: display.left_top(),
@@ -354,6 +375,7 @@ fn visible_nodes<'a>(
         &layer,
         scale,
         drag,
+        preview,
         &mut nodes,
     );
     nodes
@@ -497,7 +519,14 @@ impl Canvas {
         if let (Some(drag), Some(pointer)) = (&mut self.drag, cursor) {
             drag.update(pointer);
         }
-        let nodes = visible_nodes(&current.data, display, viewport, scale, self.drag.as_ref());
+        let nodes = visible_nodes(
+            &current.data,
+            display,
+            viewport,
+            scale,
+            self.drag.as_ref(),
+            self.preview.as_ref(),
+        );
         if self.preview.is_none()
             && let Some(pointer) = cursor.filter(|p| display.contains(p.x, p.y))
             && let Some(tool) = ui.drop_target::<ToolboxWidget>(&response).drop()
@@ -599,7 +628,14 @@ impl Canvas {
         let size = screen_size(project);
         let scale = self.zoom.unwrap_or_else(|| fit_scale(viewport, size));
         let display = centered_rect(viewport.center() + self.pan, size * scale);
-        let nodes = visible_nodes(&current.data, display, viewport, scale, self.drag.as_ref());
+        let nodes = visible_nodes(
+            &current.data,
+            display,
+            viewport,
+            scale,
+            self.drag.as_ref(),
+            self.preview.as_ref(),
+        );
         let shared = RefCell::new(frame);
         let painter = Painter {
             frame: &shared,
@@ -662,6 +698,8 @@ impl Canvas {
                     | "List"
                     | "Page"
                     | "Tabview"
+                    | "Window"
+                    | "Tile view"
                     | "Button Matrix"
                     | "Keyboard"
                     | "Spinbox"
@@ -670,6 +708,28 @@ impl Canvas {
                     | "Roller"
             );
             draw_box(&p, node.rect, st, scale, opaque);
+            let pattern = &st["Patter"];
+            if let Some(name) = pattern["pattern_image"].as_str()
+                && let Some(path) = sources
+                    .get(name)
+                    .and_then(|source| project.resource_path(source).ok())
+                && let Some(image) = cached_image(&mut self.images, &path, load_image)
+            {
+                let tile = point(image.width() as f32, image.height() as f32) * scale;
+                let bounds = if pattern["pattern_repeat"] == true || pattern["pattern_repeat"] == 1
+                {
+                    node.rect
+                } else {
+                    sized_rect(node.rect.center() - tile * 0.5, tile)
+                };
+                p.tiled_image(
+                    bounds,
+                    image,
+                    point(0.0, 0.0),
+                    scale,
+                    f32::from(alpha(&pattern["pattern_opa"], 255)) / 255.0,
+                );
+            }
             match kind {
                 "Label" => self.fonts.draw(
                     &p,
@@ -1172,6 +1232,7 @@ mod tests {
             &layer,
             2.0,
             None,
+            None,
             &mut nodes,
         );
         assert_eq!(nodes.len(), 2);
@@ -1396,6 +1457,33 @@ mod tests {
         h.click(Role::Button, "Run");
         assert!(h.app.canvas.preview.as_ref().unwrap().overrides.is_empty());
         assert_eq!(h.app.project.screens[0].data, initial);
+    }
+
+    #[test]
+    fn tile_swipe_moves_child_viewport_without_changing_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut project =
+            Project::create(&dir.path().join("Test.lvglp"), "Test", 120, 120).unwrap();
+        let screen = &mut project.screens[0].data;
+        let tile = crate::editing::add(screen, &[], "lv_tileview", 120).unwrap();
+        screen["widgets"][0]["geometry"] = json!({"x":0,"y":0,"width":90,"height":80});
+        crate::editing::add(screen, &tile, "lv_canvas", 120).unwrap();
+        screen["widgets"][0]["children"][0]["geometry"] =
+            json!({"x":97,"y":5,"width":15,"height":15});
+        let mut h = harness(project);
+        let origin = h.get(Role::Image, "Screen canvas").rect().center() - Point::splat(60.);
+        h.click(Role::Button, "Run");
+        h.drag_at(
+            (origin.x + 70., origin.y + 25.),
+            (origin.x + 15., origin.y + 25.),
+        );
+        let preview = h.app.canvas.preview.as_ref().unwrap();
+        assert_eq!(preview.overrides[&tile]["active x"], 1);
+        let screen = &h.app.project.screens[0].data;
+        assert_eq!(screen["widgets"][0]["active x"], 0);
+        let viewport = sized_rect(origin, Point::splat(120.));
+        let nodes = visible_nodes(screen, viewport, viewport, 1., None, Some(preview));
+        assert_eq!(nodes[1].rect.left_top(), origin + point(7., 5.));
     }
 
     #[test]

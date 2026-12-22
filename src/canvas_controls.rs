@@ -8,6 +8,7 @@ pub(super) struct Preview {
     screen: usize,
     pub(super) pressed: Option<Vec<usize>>,
     focused: Option<Vec<usize>>,
+    tile_drag: Option<(Vec<usize>, Point)>,
     dropdown: Option<Vec<usize>>,
     pub(super) overrides: HashMap<Vec<usize>, Value>,
 }
@@ -57,7 +58,7 @@ pub(super) fn state_style(w: &Value, down: bool) -> Cow<'_, Value> {
 
 fn options(w: &Value) -> Vec<&str> {
     match &w["options"] {
-        Value::String(s) => s.lines().collect(),
+        Value::String(s) => s.split('\n').collect(),
         Value::Array(arr) => arr.iter().filter_map(Value::as_str).collect(),
         _ => Vec::new(),
     }
@@ -151,8 +152,41 @@ impl Preview {
         if press {
             self.pressed = hit.map(|n| n.path.clone());
             self.focused = self.pressed.clone();
+            self.tile_drag = hit.zip(cursor).and_then(|(hit, start)| {
+                nodes
+                    .iter()
+                    .rev()
+                    .find(|n| hit.path.starts_with(&n.path) && n.widget["class"] == "lv_tileview")
+                    .map(|n| (n.path.clone(), start))
+            });
             if hit.is_some() {
                 ui.focus(response);
+            }
+        }
+        if release
+            && let Some((path, start)) = self.tile_drag.take()
+            && let Some(end) = cursor
+            && let Some(node) = nodes.iter().find(|n| n.path == path)
+        {
+            let delta = end - start;
+            let (distance, axis, count) = if delta.x.abs() >= delta.y.abs() {
+                (delta.x, "active x", "tile columns")
+            } else {
+                (delta.y, "active y", "tile rows")
+            };
+            if distance.abs() >= (12.0 * scale).max(4.0) {
+                let w = self
+                    .overrides
+                    .entry(path)
+                    .or_insert_with(|| node.widget.clone());
+                let current = w[axis].as_i64().unwrap_or(0);
+                let last = w[count].as_i64().unwrap_or(1).max(1) - 1;
+                w[axis] = current
+                    .saturating_sub(distance.signum() as i64)
+                    .clamp(0, last)
+                    .into();
+                self.pressed = None;
+                return;
             }
         }
         let mut keyboard_input = None;
@@ -180,6 +214,12 @@ impl Preview {
                 w["value"] = (min + (max - min) * fraction.clamp(0.0, 1.0))
                     .round()
                     .into();
+            }
+            if kind == "Arc"
+                && flag(&w["adjustable"])
+                && let Some(at) = cursor
+            {
+                widgets::drag_arc(w, node.rect, at);
             }
             if kind == "Color picker"
                 && let Some(point) = cursor
@@ -293,7 +333,22 @@ impl Preview {
                 let offset = i64::from(ui.key_pressed_on(response, Key::Up))
                     - i64::from(ui.key_pressed_on(response, Key::Down));
                 let current = w["value"].as_i64().unwrap_or(0);
-                w["value"] = current.saturating_add(offset).clamp(-99999, 99999).into();
+                let digits = w["digits"].as_u64().unwrap_or(5).clamp(1, 10);
+                let limit = (10_i64.pow(digits as u32) - 1).min(i32::MAX.into());
+                let lo = w["range"]["min"]
+                    .as_i64()
+                    .unwrap_or(-99999)
+                    .clamp(-limit, limit);
+                let hi = w["range"]["max"].as_i64().unwrap_or(99999).clamp(lo, limit);
+                let step = w["step"].as_i64().unwrap_or(1).max(1);
+                let value = if flag(&w["rollover"]) && offset > 0 && current == hi {
+                    lo
+                } else if flag(&w["rollover"]) && offset < 0 && current == lo {
+                    hi
+                } else {
+                    current.saturating_add(offset * step).clamp(lo, hi)
+                };
+                w["value"] = value.into();
                 return;
             }
             let mut text = string(&w["text"]).to_owned();
@@ -377,7 +432,7 @@ pub(super) fn draw(
         "Check box" => {
             let side = rect.h.min(rect.w / 3.0);
             let mark = sized_rect(rect.left_top(), Point::splat(side));
-            draw_box(p, mark, style(w, 1), scale, true);
+            draw_box(p, mark, style(w, 64), scale, true);
             if flag(&w["checked"]) {
                 p.polyline(
                     vec![

@@ -130,10 +130,25 @@ pub enum Placement {
     After,
 }
 
-fn layer_origin(screen: &Value, path: &[usize]) -> Result<[i64; 2]> {
+/// Offset from the outer widget to coordinates used by its children.
+pub fn content_offset(w: &Value) -> [i64; 2] {
+    match w["class"].as_str() {
+        Some("lv_win") => [0, w["header height"].as_i64().unwrap_or(32).clamp(1, 31768)],
+        Some("lv_tileview") => {
+            let offset = |axis: &str, size: &str| {
+                -w[axis].as_i64().unwrap_or(0).clamp(0, 31768)
+                    * w["geometry"][size].as_i64().unwrap_or(0).clamp(0, 31768)
+            };
+            [offset("active x", "width"), offset("active y", "height")]
+        }
+        _ => [0, 0],
+    }
+}
+
+fn layer_origin(screen: &Value, path: &[usize], content: bool) -> Result<[i64; 2]> {
     let mut origin = [0_i64; 2];
     let mut nodes = &screen["widgets"];
-    for &index in path {
+    for (depth, &index) in path.iter().enumerate() {
         let node = nodes.get(index).context("Layer no longer exists")?;
         ensure!(node["locked"] != true, "Layer is locked");
         for (total, key) in origin.iter_mut().zip(["x", "y"]) {
@@ -141,6 +156,13 @@ fn layer_origin(screen: &Value, path: &[usize]) -> Result<[i64; 2]> {
             if !v.is_null() {
                 *total = total
                     .checked_add(v.as_i64().context("Invalid layer position")?)
+                    .context("Layer position is out of range")?;
+            }
+        }
+        if content || depth + 1 < path.len() {
+            for (total, offset) in origin.iter_mut().zip(content_offset(node)) {
+                *total = total
+                    .checked_add(offset)
                     .context("Layer position is out of range")?;
             }
         }
@@ -159,7 +181,7 @@ pub fn move_layer(
     let (&old_index, old_parent) = from.split_last().context("Select a widget to move")?;
     let node = widget(screen, from).context("Layer no longer exists")?;
     ensure!(node.is_object(), "Invalid layer");
-    let origin = layer_origin(screen, from)?;
+    let origin = layer_origin(screen, from, false)?;
     let (parent, mut slot) = match placement {
         Placement::Inside => {
             let children = if target.is_empty() {
@@ -185,7 +207,7 @@ pub fn move_layer(
         !parent.starts_with(from),
         "Cannot move a layer inside its own subtree"
     );
-    let parent_origin = layer_origin(screen, parent)?;
+    let parent_origin = layer_origin(screen, parent, true)?;
     let mut new_parent = parent.to_vec();
     let mut position = None;
     if parent == old_parent {
@@ -247,6 +269,11 @@ pub fn add(
         .unwrap();
     let mut w = crate::widget_catalog::properties_for_display(class, display_height)
         .context("Missing widget defaults")?;
+    if let Some(parent) = widget(screen, parent).filter(|w| w["class"] == "lv_tileview") {
+        let [x, y] = content_offset(parent);
+        w["geometry"]["x"] = (-x).into();
+        w["geometry"]["y"] = (-y).into();
+    }
     let fields = w.as_object_mut().unwrap();
     fields.entry("click").or_insert(Value::Bool(false));
     fields.extend(json!({"class":class,"widget":kind,"name":name,"drag":false,"hidden":false,"locked":false,"event callback":""}).as_object().unwrap().clone());

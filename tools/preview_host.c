@@ -17,6 +17,11 @@
 #include "preview_palette.h"
 #endif
 
+/* The V29B roller calls the camera sound service during navigation. */
+void gxsound_play_again(void) {}
+void gxsound_continue_play_mode(bool enabled) { (void)enabled; }
+void UISound_PlayContinueStart(int index) { (void)index; }
+
 static uint8_t *rgba;
 static unsigned long flush_count;
 static lv_indev_t *pointer;

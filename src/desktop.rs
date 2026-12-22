@@ -1166,6 +1166,47 @@ mod tests {
     }
 
     #[test]
+    fn legacy_checkbox_can_style_the_bullet_without_changing_it_on_selection() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("UI/Camera.lvglp");
+        let mut project = Project::create(&path, "Camera", 320, 240)?;
+        let selection = editing::add(&mut project.screens[0].data, &[], "lv_checkbox", 240)?;
+        let styles = project.screens[0].data["widgets"][0]["styles"]
+            .as_array_mut()
+            .unwrap();
+        styles.retain(|s| s["part"] == 0);
+        let original = styles.clone();
+        project.save()?;
+        let mut studio = Studio::new();
+        studio.project = Some(project);
+        studio.selection = Some(selection);
+        studio.show_styles = true;
+        studio.record();
+        studio.saved = Some(studio.serial);
+        let mut h = Harness::with(Setup::new().size(1400, 1400), studio);
+        h.click(Role::ComboBox, "Style part");
+        h.settle();
+        h.click(Role::ListBoxOption, "CHECKBOX_PART_BULLET");
+        h.settle();
+        assert!(!h.app.dirty());
+        assert_eq!(
+            h.app.project.as_ref().unwrap().screens[0].data["widgets"][0]["styles"],
+            Value::Array(original)
+        );
+        h.click(Role::Button, "Background");
+        h.settle();
+        h.click(Role::Button, "Set bg_color");
+        h.settle();
+        h.shortcut(Shortcut::command('s'));
+        let saved = Project::open(&path)?;
+        assert_eq!(
+            saved.screens[0].data["widgets"][0]["styles"][7]["Background"]["bg_color"],
+            "0xffffff"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn label_dropdowns_use_project_font_slots_and_save_the_selected_values() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("Camera/Camera.lvglp");

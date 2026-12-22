@@ -1,8 +1,20 @@
-//! Creation defaults captured by adding every exposed widget to a blank project
-//! in LVGLBuilder 2.00.6. The group order and class IDs follow the widget box
-//! and its saved screen. LVGL's base object and extra library classes have no
-//! creation entry in this build. Existing screen files may contain other IDs.
+//! Builder 2.00.6 creation defaults plus controls and parts from the Novatek LVGL 7 SDK.
 use serde_json::{Value, json};
+
+// The Novatek LVGL 7 SDK sets LV_TABLE_COL_MAX to 12 and rejects counts >= 12.
+pub const TABLE_MAX_COLUMNS: u16 = 11;
+// This SDK stores the flat cell index in a uint16_t.
+pub const TABLE_MAX_CELLS: u16 = u16::MAX;
+
+pub const TRANSITION_PATHS: &[&str] = &[
+    "Linear",
+    "Ease in",
+    "Ease out",
+    "Ease in out",
+    "Overshoot",
+    "Bounce",
+    "Step",
+];
 
 pub const WIDGETS: &[(&str, &str)] = &[
     ("lv_btn", "Button"),
@@ -34,6 +46,9 @@ pub const WIDGETS: &[(&str, &str)] = &[
     ("lv_spinbox", "Spinbox"),
     ("lv_spinner", "Spinner"),
     ("lv_switch", "Switch"),
+    ("lv_canvas", "Canvas"),
+    ("lv_tileview", "Tile view"),
+    ("lv_win", "Window"),
 ];
 
 /// Use the reference screen height if the caller has no display configuration.
@@ -94,13 +109,35 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
                     "state": "Released"
                 }),
             ),
+            "lv_canvas" => (
+                120,
+                80,
+                &[0],
+                &[],
+                json!({"fill color":"0x306070","click":false}),
+            ),
+            "lv_win" => (
+                220,
+                150,
+                &[0, 64, 65, 66],
+                &[],
+                json!({"title":"Window","header height":32,"scrollbars":"Auto","click":true}),
+            ),
+            "lv_tileview" => (
+                160,
+                100,
+                &[0, 1, 2],
+                &[],
+                json!({"tile columns":2,"tile rows":1,"active x":0,"active y":0,"animation time":300,"edge flash":false,"click":true}),
+            ),
             "lv_arc" => (
                 75,
                 75,
-                &[0, 1],
+                &[0, 1, 2],
                 &[],
                 json!({
                     "click": true,
+                    "adjustable": false,
                     "rotation": 0,
                     "set angle": ["135@135@"],
                     "set bg angle": ["135@45@"],
@@ -163,7 +200,7 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_msgbox" => (
                 200,
                 46,
-                &[0],
+                &[0, 64, 65],
                 &[0],
                 json!({
                     "add buttons": [],
@@ -198,7 +235,9 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
                 &[0, 1, 2, 3, 4],
                 &[0],
                 json!({
-                    "click": true
+                    "click": true,
+                    "row count": 3,
+                    "column count": 3
                 }),
             ),
             "lv_tabview" => (
@@ -266,7 +305,7 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_checkbox" => (
                 116,
                 22,
-                &[0],
+                &[0, 64],
                 &[0],
                 json!({
                     "checked": false,
@@ -308,6 +347,7 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
                 &[0, 64, 66],
                 json!({
                     "arrow": "Down",
+                    "selected": 0,
                     "click": true,
                     "dir": "Down",
                     "max height": (u64::from(display_height) * 3 / 4),
@@ -388,6 +428,7 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
                     "auto fit": true,
                     "click": true,
                     "options": "Option 1\nOption 2\nOption 3\nOption 4\nOption 5",
+                    "selected": 0,
                     "visible rows": 3
                 }),
             ),
@@ -412,6 +453,8 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
                 &[0, 3],
                 &[0, 3],
                 json!({
+                    "range":{"min":-99999,"max":99999}, "value":0, "digits":5,
+                    "separator position":0, "step":1, "rollover":false,
                     "click": true
                 }),
             ),
@@ -485,7 +528,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen.len(), 29);
+        assert_eq!(seen.len(), 32);
         assert!(properties("lv_obj").is_none());
     }
 

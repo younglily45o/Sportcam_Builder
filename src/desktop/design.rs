@@ -62,9 +62,8 @@ impl Studio {
                         .copied()
                         .filter(|&(class, name)| {
                             let section = match class {
-                                "lv_cont" | "lv_page" | "lv_tabview" | "lv_list" | "lv_table" => {
-                                    "Layout"
-                                }
+                                "lv_tileview" | "lv_win" | "lv_cont" | "lv_page" | "lv_tabview"
+                                | "lv_list" | "lv_table" => "Layout",
                                 "lv_btn" | "lv_btnmatrix" | "lv_imgbtn" | "lv_textarea"
                                 | "lv_checkbox" | "lv_cpicker" | "lv_dropdown" | "lv_kb"
                                 | "lv_roller" | "lv_slider" | "lv_spinbox" | "lv_switch" => "Input",
@@ -99,6 +98,30 @@ impl Studio {
                         }
                     }
                 }
+                let newer = [
+                    ("Animation Image", "lv_animimg"),
+                    ("Lottie", "lv_lottie"),
+                    ("Menu", "lv_menu"),
+                    ("Scale", "lv_scale"),
+                    ("Span", "lv_span"),
+                ];
+                let mut matches = newer
+                    .iter()
+                    .filter(|(name, class)| {
+                        name.to_lowercase().contains(&query) || class.contains(&query)
+                    })
+                    .peekable();
+                if matches.peek().is_some() {
+                    ui.key(("newer widgets", query.as_str()), |ui| {
+                        ui.collapsible("Requires newer LVGL")
+                            .default_open(!query.is_empty())
+                            .children(|ui| {
+                                for (name, class) in matches {
+                                    ui.text(format_args!("{name} ({class})")).muted();
+                                }
+                            });
+                    });
+                }
             });
             ui.checkbox(&mut self.as_child, "Add inside selection");
             ui.separator();
@@ -115,14 +138,19 @@ impl Studio {
     }
 
     fn tool_button(&mut self, ui: &mut Ui<'_>, class: &'static str, name: &str, can_add: bool) {
-        let picture = widget_icon(class);
+        let picture: cpui::IconSource = match class {
+            "lv_canvas" => IconName::Brush.into(),
+            "lv_tileview" => IconName::Modules.into(),
+            "lv_win" => IconName::FloatingWindow.into(),
+            _ => widget_icon(class).into(),
+        };
         let button = ui.button(name);
         let button = if self.selected_tool == Some(class) {
             button.primary()
         } else {
             button.ghost()
         }
-        .icon(picture)
+        .icon(picture.clone())
         .disabled(!can_add)
         .tooltip(format_args!(
             "Select {name}. Drag it onto the canvas to add it."
@@ -140,10 +168,7 @@ impl Studio {
         {
             self.selected_tool = Some(class);
             ui.drag_preview(|ui| {
-                ui.row().gap(6).items_center().children(|ui| {
-                    ui.image(picture).size(24, 24);
-                    ui.text(name);
-                });
+                ui.button(name).ghost().icon(picture);
             });
         }
         if button.clicked() {
@@ -371,6 +396,7 @@ impl Studio {
                             node,
                             &mut self.style_index,
                             &project.manifest["fonts"],
+                            &project.manifest["images"],
                         );
                         return;
                     }
@@ -425,6 +451,7 @@ impl Studio {
                         &project.manifest["images"],
                     );
                 }
+                let canvas_buffer = node["class"] == "lv_canvas";
                 if let Some(g) = node.get_mut("geometry").and_then(Value::as_object_mut) {
                     ui.collapsible("Geometry")
                         .default_open(true)
@@ -434,9 +461,13 @@ impl Studio {
                                     && let Some(mut v) = n.as_i64()
                                 {
                                     inspector::row(ui, key, |ui| {
-                                        let min = if key == "x" || key == "y" { -32768 } else { 0 };
+                                        let bounds = match key {
+                                            "x" | "y" => -32768..=32767,
+                                            _ if canvas_buffer => 1..=2047,
+                                            _ => 0..=32767,
+                                        };
                                         if ui
-                                            .number_input(&mut v, min..=32767)
+                                            .number_input(&mut v, bounds)
                                             .small()
                                             .w_fill()
                                             .aria_label(key)

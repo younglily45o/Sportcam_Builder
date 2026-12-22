@@ -77,6 +77,7 @@ const STYLE_GROUPS: &[(&str, &[&str])] = &[
     (
         "Patter",
         &[
+            "pattern_image",
             "pattern_opa",
             "pattern_recolor",
             "pattern_recolor_opa",
@@ -137,6 +138,7 @@ const STYLE_GROUPS: &[(&str, &[&str])] = &[
     (
         "Transition",
         &[
+            "transition_path",
             "transition_time",
             "transition_delay",
             "transition_prop_1",
@@ -334,10 +336,152 @@ pub(super) fn properties(
     let mut changed = false;
     ui.column().w_fill().gap(3).children(|ui| {
         let class = node["class"].as_str().unwrap_or_default().to_owned();
+        if class == "lv_table" {
+            use sportcam_builder::widget_catalog::{TABLE_MAX_CELLS, TABLE_MAX_COLUMNS};
+            for (key, label, other, limit) in [
+                ("row count", "Rows", "column count", TABLE_MAX_CELLS),
+                ("column count", "Columns", "row count", TABLE_MAX_COLUMNS),
+            ] {
+                // Older projects leave the table empty until a count is set.
+                let mut count = node[key].as_i64().unwrap_or(0);
+                let other_count = node[other].as_i64().unwrap_or(0).max(1);
+                let max = i64::from(limit).min(i64::from(TABLE_MAX_CELLS) / other_count);
+                if row(ui, label, |ui| {
+                    ui.number_input(&mut count, 0..=max)
+                        .small()
+                        .w_fill()
+                        .aria_label(label)
+                        .changed()
+                }) {
+                    node[key] = count.into();
+                    changed = true;
+                }
+            }
+        }
+        // Supply newly exposed fields for old projects without changing them on inspection.
+        let extra: &[&str] = match class.as_str() {
+            "lv_spinbox" => &[
+                "range",
+                "value",
+                "digits",
+                "separator position",
+                "step",
+                "rollover",
+            ],
+            "lv_dropdown" | "lv_roller" => &["selected"],
+            "lv_arc" => &["adjustable"],
+            "lv_tileview" => &[
+                "tile columns",
+                "tile rows",
+                "active x",
+                "active y",
+                "animation time",
+            ],
+            "lv_win" => &["header height"],
+            _ => &[],
+        };
+        if !extra.is_empty() {
+            static DEFAULTS: std::sync::LazyLock<std::collections::HashMap<&str, Value>> =
+                std::sync::LazyLock::new(|| {
+                    [
+                        "lv_spinbox",
+                        "lv_dropdown",
+                        "lv_roller",
+                        "lv_arc",
+                        "lv_win",
+                        "lv_tileview",
+                    ]
+                    .into_iter()
+                    .map(|c| (c, sportcam_builder::widget_catalog::properties(c).unwrap()))
+                    .collect()
+                });
+            for &key in extra {
+                let mut value = node
+                    .get(key)
+                    .unwrap_or(&DEFAULTS[class.as_str()][key])
+                    .clone();
+                let limit = match key {
+                    "digits" => Some(1..=10),
+                    "separator position" => {
+                        Some(0..=node["digits"].as_i64().unwrap_or(5).clamp(1, 10) - 1)
+                    }
+                    "selected" => Some(
+                        0..=node["options"].as_str().map_or(0, |s| {
+                            s.bytes().filter(|&b| b == b'\n').count().min(65535) as i64
+                        }),
+                    ),
+                    "active x" | "active y" => Some(
+                        0..=node[if key == "active x" {
+                            "tile columns"
+                        } else {
+                            "tile rows"
+                        }]
+                        .as_i64()
+                        .unwrap_or(1)
+                        .clamp(1, 31768)
+                            - 1,
+                    ),
+                    "tile columns" | "tile rows" => {
+                        let size = if key == "tile columns" {
+                            "width"
+                        } else {
+                            "height"
+                        };
+                        let other = if key == "tile columns" {
+                            "tile rows"
+                        } else {
+                            "tile columns"
+                        };
+                        let max = (31768 / node["geometry"][size].as_i64().unwrap_or(1).max(1))
+                            .min(65535 / node[other].as_i64().unwrap_or(1).max(1));
+                        Some(1..=max.max(1))
+                    }
+                    "step" => Some(1..=i64::from(i32::MAX)),
+                    "header height" => Some(1..=31768),
+                    "animation time" => Some(0..=65535),
+                    _ => None,
+                };
+                let edited = if let (Some(bounds), Some(mut n)) = (limit, value.as_i64()) {
+                    let response = row(ui, key, |ui| {
+                        ui.number_input(&mut n, bounds)
+                            .aria_label(key)
+                            .w_fill()
+                            .small()
+                            .changed()
+                    });
+                    if response {
+                        value = n.into();
+                    }
+                    response
+                } else {
+                    editor(ui, key, &mut value)
+                };
+                if edited {
+                    node[key] = value;
+                    if let Some(dependent) = match key {
+                        "tile columns" => Some("active x"),
+                        "tile rows" => Some("active y"),
+                        "digits" => Some("separator position"),
+                        _ => None,
+                    } {
+                        let count = node[key].as_i64().unwrap_or(1);
+                        if node[dependent].as_i64().is_some_and(|v| v >= count) {
+                            node[dependent] = (count - 1).into();
+                        }
+                    }
+                    changed = true;
+                }
+            }
+        }
         let Some(fields) = node.as_object_mut() else {
             return;
         };
         for (k, v) in fields {
+            if extra.contains(&k.as_str())
+                || (class == "lv_table" && matches!(k.as_str(), "row count" | "column count"))
+            {
+                continue;
+            }
             if !matches!(
                 k.as_str(),
                 "class"
@@ -401,6 +545,15 @@ pub(super) fn properties(
                 };
             }
         }
+        if changed
+            && matches!(class.as_str(), "lv_dropdown" | "lv_roller")
+            && let Some(options) = node["options"].as_str()
+        {
+            let last = options.bytes().filter(|&b| b == b'\n').count() as u64;
+            if node["selected"].as_u64().is_some_and(|i| i > last) {
+                node["selected"] = last.into();
+            }
+        }
     });
     changed
 }
@@ -432,9 +585,45 @@ fn options(class: &str, key: &str) -> Option<&'static str> {
     })
 }
 
-pub(super) fn styles(ui: &mut Ui<'_>, node: &mut Value, index: &mut usize, fonts: &Value) -> bool {
+pub(super) fn styles(
+    ui: &mut Ui<'_>,
+    node: &mut Value,
+    index: &mut usize,
+    fonts: &Value,
+    images: &Value,
+) -> bool {
     let class = node["class"].as_str().unwrap_or_default().to_owned();
-    let Some(styles) = node.get_mut("styles").and_then(Value::as_array_mut) else {
+    let extra: &[u8] = match class.as_str() {
+        "lv_checkbox" => &[64],
+        "lv_msgbox" => &[64, 65],
+        "lv_arc" => &[2],
+        _ => &[],
+    };
+    let existing = node["styles"].as_array();
+    let mut additions = Vec::new();
+    for &part in extra {
+        for state in 0..7 {
+            if !existing
+                .into_iter()
+                .flatten()
+                .any(|s| s["part"] == part && s["state"] == state)
+            {
+                additions.push(serde_json::json!({"part":part,"state":state}));
+            }
+        }
+    }
+    let mut expanded;
+    let temporary = !additions.is_empty();
+    let styles = if temporary {
+        expanded = existing.cloned().unwrap_or_default();
+        if expanded.is_empty() {
+            expanded.extend((0..7).map(|state| serde_json::json!({"part":0,"state":state})));
+        }
+        expanded.extend(additions);
+        &mut expanded
+    } else if let Some(styles) = node.get_mut("styles").and_then(Value::as_array_mut) {
+        styles
+    } else {
         return false;
     };
     if styles.is_empty() {
@@ -519,7 +708,7 @@ pub(super) fn styles(ui: &mut Ui<'_>, node: &mut Value, index: &mut usize, fonts
             }
         }
         ui.key((*index, &group), |ui| {
-            ui.collapsible(&group)
+            ui.collapsible(if group == "Patter" { "Pattern" } else { &group })
                 .default_open(style.contains_key(&group))
                 .children(|ui| {
                     ui.column().w_fill().gap(2).children(|ui| {
@@ -528,7 +717,7 @@ pub(super) fn styles(ui: &mut Ui<'_>, node: &mut Value, index: &mut usize, fonts
                                 let value = style.get_mut(&group).and_then(|g| g.get_mut(&key));
                                 if let Some(v) = value {
                                     let reset = row(ui, &key, |ui| {
-                                        changed |= style_editor(ui, &key, v, fonts);
+                                        changed |= style_editor(ui, &key, v, fonts, images);
                                         ui.button(format_args!("Reset {key}"))
                                             .icon(IconName::Undo)
                                             .icon_only()
@@ -572,10 +761,65 @@ pub(super) fn styles(ui: &mut Ui<'_>, node: &mut Value, index: &mut usize, fonts
         styles[*index][&group][&key] = value;
         changed = true;
     }
+    if changed && temporary {
+        node["styles"] = Value::Array(std::mem::take(styles));
+    }
     changed
 }
 
-fn style_editor(ui: &mut Ui<'_>, key: &str, value: &mut Value, fonts: &Value) -> bool {
+fn style_editor(
+    ui: &mut Ui<'_>,
+    key: &str,
+    value: &mut Value,
+    fonts: &Value,
+    images: &Value,
+) -> bool {
+    if let Value::String(selected) = value {
+        if key == "transition_path" {
+            let options: Vec<_> = sportcam_builder::widget_catalog::TRANSITION_PATHS
+                .iter()
+                .map(|&name| (name, name))
+                .collect();
+            let mut picked = selected.as_str();
+            if ui
+                .select(&mut picked, &options)
+                .small()
+                .w_fill()
+                .aria_label(key)
+                .changed()
+            {
+                *selected = picked.to_owned();
+                return true;
+            }
+            return false;
+        }
+        if key == "pattern_image" {
+            let mut choices: Vec<_> = vec![("", "None")];
+            choices.extend(
+                images
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|i| i["name"].as_str())
+                    .map(|name| (name, name)),
+            );
+            if !choices.iter().any(|(name, _)| *name == selected) {
+                choices.push((selected.as_str(), selected.as_str()));
+            }
+            let mut picked = selected.as_str();
+            if ui
+                .select(&mut picked, &choices)
+                .small()
+                .w_fill()
+                .aria_label(key)
+                .changed()
+            {
+                *selected = picked.to_owned();
+                return true;
+            }
+            return false;
+        }
+    }
     if let Value::String(font) = value
         && key.ends_with("_font")
     {
@@ -679,7 +923,9 @@ fn initial_style_value(key: &str) -> Value {
         json!("0xffffff")
     } else if key.ends_with("font") {
         json!("montserrat 16 4bpp")
-    } else if key == "value_str" {
+    } else if key == "transition_path" {
+        json!("Linear")
+    } else if matches!(key, "value_str" | "pattern_image") {
         json!("")
     } else if key.ends_with("opa") || key == "opa_scale" || key == "bg_grad_stop" {
         json!(255)
@@ -693,9 +939,13 @@ fn initial_style_value(key: &str) -> Value {
 fn part_name(class: &str, part: &Value) -> String {
     let id = part.as_u64().unwrap_or(u64::MAX);
     let name = match (class, id) {
-        ("lv_page" | "lv_list" | "lv_textarea", 1) => "SCROLLBAR",
-        ("lv_page" | "lv_list" | "lv_textarea", 2) => "EDGE_FLASH",
+        ("lv_page" | "lv_list" | "lv_textarea" | "lv_tileview", 1) => "SCROLLBAR",
+        ("lv_page" | "lv_list" | "lv_textarea" | "lv_tileview", 2) => "EDGE_FLASH",
         ("lv_page" | "lv_list", 64) => "SCROLLABLE",
+        ("lv_win", 64) => "HEADER",
+        ("lv_win", 65) => "CONTENT_SCROLLABLE",
+        ("lv_win", 66) => "SCROLLBAR",
+        ("lv_canvas", 0) => "MAIN",
         ("lv_dropdown", 64) => "LIST",
         ("lv_dropdown", 65) => "SCROLLBAR",
         ("lv_dropdown", 66) => "SELECTED",

@@ -50,6 +50,7 @@ fn styles(
     c: &mut String,
     notes: &mut BTreeSet<String>,
     palette: &assets::Palette,
+    images: &assets::Images,
 ) -> Result<()> {
     for style in array(w, "styles")? {
         let part = u8::try_from(number(style, "part")?)?;
@@ -166,6 +167,28 @@ fn styles(
                         )?;
                         continue;
                     }
+                    "pattern_image" => {
+                        let name = v.as_str().context("invalid pattern image")?;
+                        if name.is_empty() {
+                            "NULL".into()
+                        } else {
+                            ensure!(images.contains_key(name), "unknown pattern image {name:?}");
+                            format!("builder_button_frame({})", literal(name)?)
+                        }
+                    }
+                    "transition_path" => {
+                        let curve = crate::widget_catalog::TRANSITION_PATHS
+                            .iter()
+                            .find(|&&s| v.as_str() == Some(s))
+                            .context("unknown transition path")?
+                            .to_lowercase()
+                            .replace(' ', "_");
+                        writeln!(
+                            setters,
+                            "    {{ static const lv_anim_path_t curve = {{ .cb = lv_anim_path_{curve} }}; lv_obj_set_style_local_transition_path({args}, &curve); }}"
+                        )?;
+                        continue;
+                    }
                     "value_str" => literal(v.as_str().context("invalid value text")?)?,
                     _ => {
                         notes.insert(format!("Skipped style {path}.{group}.{name}"));
@@ -197,9 +220,24 @@ fn props(
     obj: &str,
     cls: &str,
     images: &assets::Images,
+    palette: &assets::Palette,
 ) -> Result<&'static [&'static str]> {
     match cls {
         "lv_obj" => Ok(&[]),
+        "lv_canvas" => {
+            let width = number(&w["geometry"], "width")?;
+            let height = number(&w["geometry"], "height")?;
+            ensure!(
+                (1..=2047).contains(&width) && (1..=2047).contains(&height),
+                "Canvas dimensions must be 1..2047"
+            );
+            let fill = color(&w["fill color"], palette)?;
+            writeln!(
+                c,
+                "    if (!builder_canvas_init({obj}, {width}, {height}, {fill})) goto failed;"
+            )?;
+            Ok(&["fill color"])
+        }
         "lv_img" => {
             if let Some(name) = w.get("source").and_then(Value::as_str)
                 && name != "default"
@@ -562,6 +600,7 @@ struct ScreenCode<'a> {
     count: usize,
     init: String,
     bindings: String,
+    has_canvas: bool,
     text_areas: std::collections::BTreeMap<String, String>,
     keyboards: Vec<(String, String)>,
 }
@@ -601,6 +640,7 @@ impl ScreenCode<'_> {
         let cls = field(w, "class")?;
         let name = field(w, "name")?;
         let path = format!("{}.{name}", self.name);
+        self.has_canvas |= cls == "lv_canvas";
         self.count += 1;
         let obj = format!("w{}", self.count);
         let known = matches!(
@@ -697,12 +737,12 @@ impl ScreenCode<'_> {
         } else {
             w
         };
-        let specific =
-            props(c, prop_source, &obj, cls, self.images).with_context(|| path.clone())?;
+        let specific = props(c, prop_source, &obj, cls, self.images, self.palette)
+            .with_context(|| path.clone())?;
         if cls == "lv_label" {
             c.push_str(&geometry);
         }
-        styles(w, &obj, &path, c, self.notes, self.palette)?;
+        styles(w, &obj, &path, c, self.notes, self.palette, self.images)?;
         if cls == "lv_label" {
             bind_font_type(w, &obj, "font type", "0", c)?;
         }
@@ -767,7 +807,14 @@ impl ScreenCode<'_> {
             } else {
                 None
             };
+            let child_id = self.count + 1;
             self.widget(child, &obj, linked)?;
+            if cls == "lv_tileview" {
+                writeln!(
+                    self.init,
+                    "    lv_tileview_add_element({obj}, w{child_id});"
+                )?;
+            }
         }
         Ok(())
     }
@@ -795,12 +842,13 @@ pub(super) fn screen(
         count: 0,
         init: String::new(),
         bindings: String::new(),
+        has_canvas: false,
         text_areas: Default::default(),
         keyboards: Vec::new(),
     };
     writeln!(
         s.init,
-        "#include \"builder_ui.h\"\n\nlv_obj_t *builder_screen_{i}(const char *language, const builder_hooks_t *hooks) {{\n    (void)language;\n    lv_obj_t *root = (hooks && hooks->screen) ? hooks->screen() : lv_obj_create(NULL, NULL);\n    if (!root) return NULL;"
+        "lv_obj_t *builder_screen_{i}(const char *language, const builder_hooks_t *hooks) {{\n    (void)language;\n    lv_obj_t *root = (hooks && hooks->screen) ? hooks->screen() : lv_obj_create(NULL, NULL);\n    if (!root) return NULL;"
     )?;
     if let Some(col) = data.get("screen color") {
         writeln!(
@@ -827,13 +875,90 @@ pub(super) fn screen(
             .push_str("failed:\n    lv_obj_del(root);\n    return NULL;\n");
     }
     s.init.push_str("}\n");
-    Ok((s.init, s.count))
+    let mut source = String::from("#include \"builder_ui.h\"\n\n");
+    if s.has_canvas {
+        source.push_str(include_str!("canvas_buffer.c"));
+        source.push('\n');
+    }
+    source.push_str(&s.init);
+    Ok((source, s.count))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn catalog_widgets_roundtrip_and_export_real_parts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Camera/Camera.lvglp");
+        let mut project = crate::project::Project::create(&path, "Camera", 320, 240)?;
+        let data = &mut project.screens[0].data;
+        for (class, _) in crate::widget_catalog::WIDGETS {
+            crate::editing::add(data, &[], class, 240)?;
+        }
+        let win = data["widgets"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|w| w["class"] == "lv_win")
+            .unwrap();
+        win["styles"][7]["Transition"] = json!({"transition_path":"Ease in out"});
+        win["styles"][7]["Patter"] = json!({"pattern_image":"grid"});
+        project.save()?;
+        let loaded = crate::project::Project::open(&path)?;
+        assert_eq!(loaded.screens[0].data, project.screens[0].data);
+        let mut notes = BTreeSet::new();
+        let (c, n) = screen(
+            &loaded.screens[0].data,
+            0,
+            &[("grid".into(), false)].into(),
+            &mut notes,
+            &assets::Palette::new(),
+        )?;
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(n, 32);
+        for call in [
+            "builder_canvas_init(w",
+            "lv_tileview_set_valid_positions",
+            "lv_win_set_header_height",
+            "lv_anim_path_ease_in_out",
+            "builder_button_frame(\"grid\")",
+            "lv_dropdown_set_selected",
+            "lv_spinbox_set_digit_format",
+            "lv_roller_set_selected",
+        ] {
+            assert!(c.contains(call), "{call}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn table_counts_export_and_legacy_tables_keep_constructor_defaults() -> Result<()> {
+        let mut data = json!({"name":"grid","widgets":[{"name":"table","class":"lv_table",
+            "geometry":{"x":10,"y":20,"width":181,"height":96}}]});
+        let render = |data: &Value| {
+            screen(
+                data,
+                0,
+                &assets::Images::new(),
+                &mut BTreeSet::new(),
+                &assets::Palette::new(),
+            )
+        };
+        assert!(!render(&data)?.0.contains("lv_table_set_"));
+        data["widgets"][0]["row count"] = 4.into();
+        data["widgets"][0]["column count"] = 3.into();
+        let code = render(&data)?.0;
+        assert!(code.contains("lv_table_set_row_cnt(w1, 4);"));
+        assert!(code.contains("lv_table_set_col_cnt(w1, 3);"));
+        assert!(code.contains("lv_table_set_col_width(w1, 0, 61);"));
+        assert!(code.contains("lv_table_set_col_width(w1, 2, 60);"));
+        data["widgets"][0]["column count"] = 12.into();
+        assert!(render(&data).is_err());
+        Ok(())
+    }
 
     #[test]
     fn unbound_empty_text_preserves_constructor_labels() -> Result<()> {

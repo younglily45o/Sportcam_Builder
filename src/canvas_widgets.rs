@@ -7,6 +7,28 @@ const TRACK: Color = Color::hex(0x555555);
 pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> bool {
     let ink = color(&st["Text"]["text_color"], WHITE);
     match string(&w["widget"]) {
+        "Canvas" => p.rect_filled(r, 0.0, color(&w["fill color"], Color::hex(0x306070))),
+        "Window" => {
+            let h = (number(&w["header height"], 32.0) * scale).clamp(0.0, r.h);
+            let header = sized_rect(r.left_top(), point(r.w, h));
+            draw_box(
+                p,
+                sized_rect(point(r.x, r.y + h), point(r.w, r.h - h)),
+                style(w, 65),
+                scale,
+                false,
+            );
+            draw_box(p, header, style(w, 64), scale, true);
+            txt(
+                &p.with_clip_rect(header),
+                header.left_center() + point(5.0 * scale, 0.0),
+                TextAnchor::LeftCenter,
+                string(&w["title"]),
+                scale,
+                color(&style(w, 64)["Text"]["text_color"], ink),
+            );
+        }
+        "Tile view" => {}
         "Arc" => {
             let rotation = number(&w["rotation"], 0.0);
             for (key, part, default, fallback) in [
@@ -27,6 +49,13 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
                 );
                 let radius = (r.size().min_elem() - stroke.width).max(0.0) * 0.5;
                 draw_arc(p, r.center(), radius, start + rotation, sweep, stroke);
+                if part == 1 && flag(&w["adjustable"]) {
+                    p.circle_filled(
+                        polar(r.center(), radius, end + rotation),
+                        stroke.width.max(3.0 * scale),
+                        color(&style(w, 2)["Background"]["bg_color"], ACCENT),
+                    );
+                }
             }
         }
         "Gauge" | "Line meter" => meter(p, r, w, scale),
@@ -42,7 +71,29 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
         "Color picker" => color_picker(p, r, w, scale),
         "Calendar" => calendar(p, r, w, scale),
         "Chart" => chart(p, r, w, scale),
-        "Page" | "List" | "Table" | "Tabview" => {
+        "Table" => {
+            let rows = w["row count"].as_u64().unwrap_or(0);
+            let cols = w["column count"].as_u64().unwrap_or(0);
+            if rows > 0 && cols > 0 {
+                let stroke = Stroke::new(1.0, color(&style(w, 1)["Border"]["border_color"], TRACK));
+                p.rect_stroke(r, 0.0, stroke, Edge::Inside);
+                // Once subdivisions are smaller than a pixel, draw at pixel resolution.
+                let visible_lines = |start: f32, length: f32, count: u64, lo: f32, hi: f32| {
+                    let count = count.min(length.ceil() as u64).max(1);
+                    let step = length / count as f32;
+                    let first = (((lo - start) / step).ceil() as u64).max(1);
+                    let last = (((hi - start) / step).floor() as u64).min(count - 1);
+                    (first..=last).map(move |i| start + i as f32 * step)
+                };
+                for y in visible_lines(r.y, r.h, rows, p.clip.y, p.clip.bottom()) {
+                    p.line_segment([point(r.x, y), point(r.right(), y)], stroke);
+                }
+                for x in visible_lines(r.x, r.w, cols, p.clip.x, p.clip.right()) {
+                    p.line_segment([point(x, r.y), point(x, r.bottom())], stroke);
+                }
+            }
+        }
+        "Page" | "List" | "Tabview" => {
             match string(&w["widget"]) {
                 "List" => {
                     let rh = (26.0 * scale).max(1.0);
@@ -85,8 +136,7 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
                         );
                     }
                 }
-                // Table rows and page children that are serialized as ordinary widgets
-                // are painted later by the normal parent-relative layout pass.
+                // Page children are painted by the parent-relative layout pass.
                 _ => {}
             }
         }
@@ -112,14 +162,18 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
         }
         "Spinbox" => {
             let n = w["value"].as_i64().unwrap_or(0);
-            txt(
-                p,
-                r.center(),
-                TextAnchor::Center,
-                &format!("{n:05}"),
-                scale,
-                ink,
-            );
+            let count = w["digits"].as_u64().unwrap_or(5).clamp(1, 10) as usize;
+            let sep = w["separator position"].as_u64().unwrap_or(0) as usize;
+            let mut value = format!("{:0count$}", n.unsigned_abs());
+            if sep > 0 && sep < count {
+                value.insert(sep, '.');
+            }
+            if n < 0 {
+                value.insert(0, '-');
+            } else if w["range"]["min"].as_i64().unwrap_or(-99999) < 0 {
+                value.insert(0, '+');
+            }
+            txt(p, r.center(), TextAnchor::Center, &value, scale, ink);
         }
         "Text area" => {
             let content = inner_rect(r, st, scale).shrink(3.0 * scale);
@@ -154,6 +208,27 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
         _ => return false,
     }
     true
+}
+
+pub(super) fn drag_arc(w: &mut Value, r: Rect, at: Point) {
+    let delta = at - r.center();
+    let rotation = number(&w["rotation"], 0.);
+    let (start, end) = angle_pair(w, "set bg angle", (135., 45.));
+    let span = if (end - start).abs() >= 360. {
+        360.
+    } else {
+        (end - start).rem_euclid(360.)
+    };
+    let relative = (delta.y.atan2(delta.x).to_degrees() - rotation - start).rem_euclid(360.);
+    let pos = if relative <= span {
+        relative
+    } else if relative - span < 360. - relative {
+        span
+    } else {
+        0.
+    };
+    let end = (start + pos).round().rem_euclid(360.) as i32;
+    w["set angle"] = serde_json::json!([format!("{}@{}@", start.round() as i32, end)]);
 }
 
 fn angle_pair(w: &Value, key: &str, default: (f32, f32)) -> (f32, f32) {

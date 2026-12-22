@@ -50,7 +50,28 @@ cargo build --locked --release --target x86_64-pc-windows-gnu
 
 所有 29 种可在 v2.00.6 工具箱中创建的控件，都取自原版新建、拖入控件并保存产生的样本。控件类名、默认尺寸、样式部件和状态来自这些样本，其中键盘和线性仪表使用原版的 `lv_kb` 和 `lv_lmeter`。原文件中的额外 JSON 属性会随工程保留。
 
+### 控件与 LVGL 7 兼容性
+
+对照 [LVGL master 控件索引](https://lvgl.100ask.net/master/details/widgets/index.html)，32 个控件条目中有 27 个可用当前联咏 LVGL 7 SDK 导出。Widget box 另保留 LVGL 7 的 Container、Page、Color picker、Gauge 和 Line meter，共可创建 32 种控件。索引中的 New Widget 是自定义控件开发指南。
+
+| 工具箱分组 | 对应文档中的控件 |
+| --- | --- |
+| Display | Arc、Bar、Calendar、Canvas、Chart、Image、Label、LED、Line、Message box、Spinner |
+| Input | Button、Button Matrix、Check box、Dropdown、Image button、Keyboard、Roller、Slider、Spinbox、Switch、Text area |
+| Layout | List、Table、Tabview、Tile view、Window |
+| Requires newer LVGL | Animation Image、Lottie、Menu、Scale、Span。可以搜索和查看名称，当前 SDK 缺少对应构造函数 |
+
+**Canvas** 的像素宽高取自 Geometry（每边 1–2047），在 Properties 中选择 `fill color`。导出后每个实例持有独立的真彩色绘图缓冲区，占用宽 × 高 × `sizeof(lv_color_t)` 字节，随控件销毁释放。可在应用的控件创建回调中使用 LVGL 7 的 Canvas 绘图 API。
+
+**Tile view** 的 `tile columns`、`tile rows` 定义矩形网格，`active x`、`active y` 从 0 开始。每页大小等于控件的 Geometry。例如宽 160、两列时，第二页子控件的 x 从 160 开始。切到目标页后，拖到 Tile view 的空白内容区即可将新控件放在该页。Run 中滑动可切换相邻页。可设置切页动画时长和边缘反馈。
+
+**Window** 支持标题、标题栏高度和滚动条，子控件坐标相对于内容区。Styles 可分别编辑背景、标题栏、可滚动内容和滚动条。**Spinbox** 可设置取值范围、当前值、位数、小数点位置、步长和循环。Dropdown 与 Roller 的 `selected` 是从 0 开始的初始选项索引。
+
+Styles 还可设置 Arc 的 KNOB、Check box 的 BULLET、Message box 的 BTN_BG 和 BTN。**Pattern → pattern_image** 可从已登记的图片选择图案。**Transition → transition_path** 提供七种 LVGL 7 曲线，配合过渡属性和时间生效。SDK 渲染结果可用下文的宿主预览核对。
+
 **Properties** 按 `Property / Value` 两列显示属性。标签的对齐、字体类型和长文本模式可以直接下拉选择。**Styles** 先选部件和状态，再展开 Background、Border、Text 等分组。点击 `Inherited` 可为当前部件和状态设置值，点击行末的复位按钮可清除这项设置。
+
+在 **Design → Widget box → Layout** 中将 **Table** 拖到画布，选中后在右侧 **Properties** 中设置 **Rows**（行数）和 **Columns**（列数）。例如 4 行 3 列会显示 12 个格子。新表默认为 3 行 3 列，旧工程缺少行列字段时显示为 0，可直接填写。当前 Novatek SDK 支持最多 11 列。画布按外框均分网格，导出的 LVGL 7 表格按字体、内容和样式计算实际行高。
 
 在设计页选中控件后，`Ctrl+C` 复制控件及其子控件，`Ctrl+V` 将副本粘贴到同级，勾选 **Add inside selection** 可粘贴到选中控件内部。`Delete` 删除当前选中的控件，`Ctrl+Z` 撤销。输入框获得焦点时，复制、粘贴和删除作用于文本。
 
@@ -108,7 +129,7 @@ python3 tools/check_roundtrip.py ../LVGL_SPORTCAM/UIFlowLVGL.lvglp \
 | 图片和调色板  | 307 张图的 RAW、8、16、24、32 位分支共 1,535 段逐字节一致。另一个 8 位探针工程的 256 个 ARGB 表项也一致                                                                                                                                                                                                                        |
 | 语言          | 28 个语言列、364 个 ID、10,192 条 UTF-8 译文及每条记录的 size 均与原版一致。原版对引号和反斜杠加斜杠的组合采用转义后的字节数，固件适配层在字符串结束处补零以容纳该长度                                                                                                                                                         |
 | 生成代码      | SPORTCAM 全量导出含 108 个 C 编译单元。Rust 生成的 106 个单元（含 23 份回调模板）通过宿主 GCC 和 ARM Cortex-A9 GCC 的 `-Wall -Wextra -Werror` 检查。两个原版插件源文件在 ARM GCC 10.4 上有一处原有的枚举转换警告。宿主机实测了应用提供回调和启用默认模板两种链接方式，验证了 76 处绑定和全部 23 屏的打开、切中文、刷新与关闭 |
-| 控件目录      | 原版空工程创建的 29 种控件在宿主 SDK 下全部创建、刷新、删除。另有非默认矩阵按钮、图表序列、列表项和多标签页样本                                                                                                                                                                                                                |
+| 控件目录      | 32 种工具箱控件在同一页面保存、重开、导出，在 V29B SDK 宿主预览中完成绘制。另用嵌套窗口和 Tile view 样例重复创建、删除 50 个页面实例，验证 Canvas 缓冲区隔离及释放后可用堆大小稳定                                                                                                                                                                                                                |
 
 ### 画面对照
 
