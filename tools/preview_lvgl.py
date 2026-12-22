@@ -115,6 +115,7 @@ def export_project(project, generated, work, builder):
     env = os.environ.copy()
     if cmd[0] == "cargo":
         env["CARGO_TARGET_DIR"] = str(work / "cargo-target")
+        env.setdefault("CARGO_BUILD_JOBS", "1")
     subprocess.run([*cmd, "export", str(project), str(generated)], cwd=work, env=env, check=True)
     for line in (generated / "EXPORT.txt").read_text(encoding="utf-8").splitlines():
         if line.startswith("- "):
@@ -157,7 +158,7 @@ def main():
     parser.add_argument("--tap", nargs=2, type=int, metavar=("X", "Y"), action="append", default=[], help="apply a native LVGL pointer tap before capture")
     parser.add_argument("--builder", help="Rust sportcam-builder executable")
     parser.add_argument("--cc", default=os.environ.get("CC", "cc"), help="host C compiler executable")
-    parser.add_argument("--jobs", type=int, default=min(6, os.cpu_count() or 1))
+    parser.add_argument("--jobs", type=int, default=1)
     args = parser.parse_args()
     if not args.output and not args.interactive:
         parser.error("supply --output or --interactive")

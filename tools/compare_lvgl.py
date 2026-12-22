@@ -108,7 +108,7 @@ def main():
     p.add_argument("--match-montserrat16",action="store_true",help="diagnostic: override non-Montserrat named fonts in Rust with the SDK Montserrat 16")
     p.add_argument("--builder")
     p.add_argument("--cc",default=os.environ.get("CC","cc"))
-    p.add_argument("--jobs",type=int,default=min(6,os.cpu_count() or 1))
+    p.add_argument("--jobs",type=int,default=1)
     args=p.parse_args()
     args.interactive=False
     args.language=list(dict.fromkeys(args.language or ["EN"]))
