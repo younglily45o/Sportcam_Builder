@@ -1,5 +1,6 @@
 use super::*;
 use cpui::{Color, FileDialog, FileDialogOutcome, Rect, TableColumn, Ui};
+use sportcam_builder::interface_language::translator;
 use sportcam_builder::{language, palette};
 use std::path::Path;
 
@@ -9,7 +10,8 @@ fn panel_files<'u>(
     label: &str,
     dialog: impl FnOnce() -> FileDialog,
 ) -> Result<&'u [PathBuf]> {
-    if ui.button(label).clicked() {
+    let tr = translator(ui);
+    if ui.button(tr(label)).clicked() {
         ui.show_file_dialog(&key, dialog());
     }
     match ui.file_dialog_outcome(key) {
@@ -67,6 +69,7 @@ impl ResourceSelection {
 
 impl Studio {
     pub(super) fn resources(&mut self, ui: &mut Ui<'_>) {
+        let tr = translator(ui);
         let mut changed = false;
         let mut message: Option<Result<String>> = None;
         let p = self.project.as_mut().unwrap();
@@ -75,10 +78,10 @@ impl Studio {
                 super::panel_heading(ui, IconName::Image, "Project resources");
                 let previous = self.asset_kind;
                 ui.segmented(&mut self.asset_kind)
-                    .aria_label("Resource type")
+                    .aria_label(tr("Resource type"))
                     .children(|tabs| {
-                        tabs.item(0, "Images");
-                        tabs.item(1, "Fonts");
+                        tabs.item(0, tr("Images"));
+                        tabs.item(1, tr("Fonts"));
                     });
                 if previous != self.asset_kind {
                     self.asset_selection = ResourceSelection::single(0);
@@ -109,7 +112,7 @@ impl Studio {
                         "Export BIN fonts…",
                         || {
                             FileDialog::save_file()
-                                .title("Name a new font output directory")
+                                .title(tr("Name a new font output directory"))
                                 .file_name("font-bin")
                         },
                     ) {
@@ -125,9 +128,9 @@ impl Studio {
                     || {
                         if is_image {
                             FileDialog::open_files()
-                                .filter("Images", &["png", "jpg", "jpeg", "gif", "bmp"])
+                                .filter(tr("Images"), &["png", "jpg", "jpeg", "gif", "bmp"])
                         } else {
-                            FileDialog::open_files().filter("Fonts", &["ttf", "otf"])
+                            FileDialog::open_files().filter(tr("Fonts"), &["ttf", "otf"])
                         }
                     },
                 ) {
@@ -158,7 +161,7 @@ impl Studio {
                 if let Some(entries) = p.manifest[key].as_array_mut().filter(|v| !v.is_empty()) {
                     let selected = &self.asset_selection.rows;
                     if ui
-                        .button("Edit registration…")
+                        .button(tr("Edit registration…"))
                         .disabled(selected.len() != 1)
                         .clicked()
                         && let Some(&index) = selected.first()
@@ -166,7 +169,7 @@ impl Studio {
                         self.asset_draft = Some(entries[index].clone());
                     }
                     if ui
-                        .button("Unregister")
+                        .button(tr("Unregister"))
                         .disabled(selected.is_empty())
                         .clicked()
                         && let Some(&first) = selected.first()
@@ -184,12 +187,20 @@ impl Studio {
                         changed = true;
                     }
                     if is_image && self.asset_selection.rows.len() > 1 {
-                        ui.text(format_args!("{} selected", self.asset_selection.rows.len()));
+                        ui.text(format_args!(
+                            "{} {}",
+                            self.asset_selection.rows.len(),
+                            tr("selected")
+                        ));
                     }
-                    let clear = ui.button("Clear list…").response();
+                    let clear = ui.button(tr("Clear list…")).response();
                     ui.dropdown_menu(&clear).children(|ui| {
                         if ui
-                            .menu_item(format!("Unregister all {key}"))
+                            .menu_item(tr(if is_image {
+                                "Unregister all images"
+                            } else {
+                                "Unregister all fonts"
+                            }))
                             .danger()
                             .clicked()
                         {
@@ -205,17 +216,17 @@ impl Studio {
             ui.separator();
             if let Some(entries) = p.manifest[key].as_array() {
                 let mut columns = vec![
-                    TableColumn::new("Resource").w(230),
-                    TableColumn::new("Project path").w_fill(),
-                    TableColumn::new(if is_image {
+                    TableColumn::new(tr("Resource")).w(230),
+                    TableColumn::new(tr("Project path")).w_fill(),
+                    TableColumn::new(tr(if is_image {
                         "Color format"
                     } else {
                         "Size / bpp"
-                    })
+                    }))
                     .w(195),
                 ];
                 if is_image {
-                    columns.insert(0, TableColumn::new("Preview").w(88));
+                    columns.insert(0, TableColumn::new(tr("Preview")).w(88));
                 }
                 let mut selected = (!entries.is_empty()).then_some(self.asset_selection.lead);
                 ui.key((&p.manifest_path, key, entries.len()), |ui| {
@@ -254,7 +265,7 @@ impl Studio {
                                         } else {
                                             ui.icon(IconName::FileImage)
                                                 .size(18)
-                                                .tooltip("Image unavailable");
+                                                .tooltip(tr("Image unavailable"));
                                         }
                                     });
                             });
@@ -288,7 +299,7 @@ impl Studio {
                 ui.open_dialog(title);
                 let (apply, cancel) = ui
                     .dialog(title)
-                    .title(title)
+                    .title(tr(title))
                     .children(|ui| {
                         inspector::heading(ui);
                         ui.scroll().w_fill().h(290).gap(3).children(|ui| {
@@ -369,13 +380,14 @@ impl Studio {
     }
 
     pub(super) fn languages(&mut self, ui: &mut Ui<'_>) {
+        let tr = translator(ui);
         let mut changed = false;
         let mut msg = None;
         let p = self.project.as_mut().unwrap();
         ui.column().fill().p(16).gap(8).children(|ui| {
             super::panel_heading(ui, IconName::Globe, "Language table");
             let Some(table) = p.language.as_mut() else {
-                ui.text("This project has no language table.");
+                ui.text(tr("This project has no language table."));
                 return;
             };
             let names = match language::codes(table) {
@@ -390,7 +402,7 @@ impl Studio {
                     ui,
                     (&p.manifest_path, "language-import"),
                     "Import Excel / CSV…",
-                    || FileDialog::open_file().filter("Language tables", &["xlsx", "csv"]),
+                    || FileDialog::open_file().filter(tr("Language tables"), &["xlsx", "csv"]),
                 ) {
                     Ok([path]) => match language::import_file(table, path) {
                         Ok(v) => {
@@ -435,119 +447,122 @@ impl Studio {
                         _ => {}
                     }
                 }
-                if ui.button("Manage IDs, languages & fonts…").clicked() {
+                if ui.button(tr("Manage IDs, languages & fonts…")).clicked() {
                     self.lang_draft = Some(serde_json::to_string_pretty(table).unwrap());
                 }
             });
-            ui.collapsible("Languages and string IDs").children(|ui| {
-                ui.flow().w_fill().gap(8).items_center().children(|ui| {
-                    ui.text("Name");
-                    ui.text_input(&mut self.lang_entry)
-                        .w(180)
-                        .aria_label("Language name or string ID");
-                    if ui.button("Add language").clicked() {
-                        match language::add_column(table, &self.lang_entry) {
-                            Ok(()) => {
-                                changed = true;
-                                self.language_index = language::codes(table).unwrap().len() - 1;
-                                self.lang_entry.clear();
-                            }
-                            Err(e) => msg = Some(Err(e)),
-                        }
-                    }
-                    if ui.button("Add ID").clicked() {
-                        match language::add_id(table, &self.lang_entry) {
-                            Ok(()) => {
-                                changed = true;
-                                self.search = self.lang_entry.trim().into();
-                                self.lang_entry.clear();
-                            }
-                            Err(e) => msg = Some(Err(e)),
-                        }
-                    }
-                    if ui.button("Remove named language").clicked() {
-                        if let Some(i) = names.iter().position(|c| c == self.lang_entry.trim()) {
-                            match language::remove_column(table, i) {
+            ui.collapsible(tr("Languages and string IDs"))
+                .children(|ui| {
+                    ui.flow().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text(tr("Name"));
+                        ui.text_input(&mut self.lang_entry)
+                            .w(180)
+                            .aria_label(tr("Language name or string ID"));
+                        if ui.button(tr("Add language")).clicked() {
+                            match language::add_column(table, &self.lang_entry) {
                                 Ok(()) => {
                                     changed = true;
-                                    self.language_index = 0;
+                                    self.language_index = language::codes(table).unwrap().len() - 1;
                                     self.lang_entry.clear();
                                 }
                                 Err(e) => msg = Some(Err(e)),
                             }
-                        } else {
-                            msg = Some(Err(anyhow::anyhow!(
-                                "Enter the exact language name to remove"
-                            )));
                         }
-                    }
-                    if ui.button("Remove named ID").clicked() {
-                        if let Some(i) = table["string id"]
-                            .as_array()
-                            .and_then(|ids| ids.iter().position(|v| v == self.lang_entry.trim()))
-                        {
-                            let mut referenced = false;
-                            for screen in &p.screens {
-                                if let Some(nodes) = screen.data["widgets"].as_array() {
-                                    editing::walk(nodes, &mut |w| {
-                                        referenced |= w["string id"] == self.lang_entry.trim()
-                                    });
+                        if ui.button(tr("Add ID")).clicked() {
+                            match language::add_id(table, &self.lang_entry) {
+                                Ok(()) => {
+                                    changed = true;
+                                    self.search = self.lang_entry.trim().into();
+                                    self.lang_entry.clear();
                                 }
+                                Err(e) => msg = Some(Err(e)),
                             }
-                            if referenced {
-                                msg = Some(Err(anyhow::anyhow!(
-                                    "A widget still uses this string ID"
-                                )));
-                            } else {
-                                match language::remove_id(table, i) {
+                        }
+                        if ui.button(tr("Remove named language")).clicked() {
+                            if let Some(i) = names.iter().position(|c| c == self.lang_entry.trim())
+                            {
+                                match language::remove_column(table, i) {
                                     Ok(()) => {
                                         changed = true;
+                                        self.language_index = 0;
                                         self.lang_entry.clear();
                                     }
                                     Err(e) => msg = Some(Err(e)),
                                 }
+                            } else {
+                                msg = Some(Err(anyhow::anyhow!(
+                                    "Enter the exact language name to remove"
+                                )));
                             }
-                        } else {
-                            msg = Some(Err(anyhow::anyhow!("Enter the exact string ID to remove")));
                         }
+                        if ui.button(tr("Remove named ID")).clicked() {
+                            if let Some(i) = table["string id"].as_array().and_then(|ids| {
+                                ids.iter().position(|v| v == self.lang_entry.trim())
+                            }) {
+                                let mut referenced = false;
+                                for screen in &p.screens {
+                                    if let Some(nodes) = screen.data["widgets"].as_array() {
+                                        editing::walk(nodes, &mut |w| {
+                                            referenced |= w["string id"] == self.lang_entry.trim()
+                                        });
+                                    }
+                                }
+                                if referenced {
+                                    msg = Some(Err(anyhow::anyhow!(
+                                        "A widget still uses this string ID"
+                                    )));
+                                } else {
+                                    match language::remove_id(table, i) {
+                                        Ok(()) => {
+                                            changed = true;
+                                            self.lang_entry.clear();
+                                        }
+                                        Err(e) => msg = Some(Err(e)),
+                                    }
+                                }
+                            } else {
+                                msg = Some(Err(anyhow::anyhow!(
+                                    "Enter the exact string ID to remove"
+                                )));
+                            }
+                        }
+                    });
+                    if let Some(fonts) = table["font names"]
+                        .get_mut(self.language_index)
+                        .and_then(Value::as_array_mut)
+                    {
+                        let count = fonts.len();
+                        ui.key(("font-slots", self.language_index), |ui| {
+                            ui.list(count)
+                                .row_height(34)
+                                .h((count.min(3) * 34) as f32)
+                                .show(|ui, i| {
+                                    if let Some(value) = fonts[i].as_str() {
+                                        let mut name = value.to_owned();
+                                        ui.row().fill().gap(8).items_center().children(|ui| {
+                                            ui.text(format_args!("{} {i}", tr("Font"))).w(70);
+                                            if ui
+                                                .text_input(&mut name)
+                                                .w(270)
+                                                .aria_label(format_args!("{} {i}", tr("Font")))
+                                                .changed()
+                                            {
+                                                fonts[i] = name.into();
+                                                changed = true;
+                                            }
+                                        });
+                                    }
+                                });
+                        });
                     }
                 });
-                if let Some(fonts) = table["font names"]
-                    .get_mut(self.language_index)
-                    .and_then(Value::as_array_mut)
-                {
-                    let count = fonts.len();
-                    ui.key(("font-slots", self.language_index), |ui| {
-                        ui.list(count)
-                            .row_height(34)
-                            .h((count.min(3) * 34) as f32)
-                            .show(|ui, i| {
-                                if let Some(value) = fonts[i].as_str() {
-                                    let mut name = value.to_owned();
-                                    ui.row().fill().gap(8).items_center().children(|ui| {
-                                        ui.text(format_args!("Font {i}")).w(70);
-                                        if ui
-                                            .text_input(&mut name)
-                                            .w(270)
-                                            .aria_label(format_args!("Font {i}"))
-                                            .changed()
-                                        {
-                                            fonts[i] = name.into();
-                                            changed = true;
-                                        }
-                                    });
-                                }
-                            });
-                    });
-                }
-            });
             let names = if changed {
                 language::codes(table).unwrap_or_default()
             } else {
                 names
             };
             ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.text("Language");
+                ui.text(tr("Language"));
                 let options: Vec<_> = names
                     .iter()
                     .enumerate()
@@ -555,7 +570,7 @@ impl Studio {
                         (
                             i,
                             if name.is_empty() {
-                                "(unnamed)"
+                                tr("(unnamed)")
                             } else {
                                 name.as_str()
                             },
@@ -565,11 +580,11 @@ impl Studio {
                 self.language_index = self.language_index.min(names.len().saturating_sub(1));
                 ui.select(&mut self.language_index, &options)
                     .w(170)
-                    .aria_label("Language");
-                ui.text("Find ID or text");
+                    .aria_label(tr("Language"));
+                ui.text(tr("Find ID or text"));
                 ui.text_input(&mut self.search)
                     .w_fill()
-                    .aria_label("Find ID or text");
+                    .aria_label(tr("Find ID or text"));
             });
             ui.separator();
             if let Some(code) = names.get(self.language_index)
@@ -591,7 +606,7 @@ impl Studio {
                     })
                     .map(|(i, _)| i)
                     .collect();
-                ui.text(format_args!("{} strings", filtered.len()));
+                ui.text(format_args!("{} {}", filtered.len(), tr("strings")));
                 let mut edit = None;
                 ui.key(("strings", code), |ui| {
                     ui.list(filtered.len())
@@ -648,17 +663,173 @@ impl Studio {
             }
         }
     }
-    pub(super) fn settings(&mut self, ui: &mut Ui<'_>) {
-        let p = self.project.as_mut().unwrap();
-        let mut edited = false;
-        let mut err = None;
+    pub(super) fn settings(&mut self, ui: &mut Ui<'_>, mut tab: SettingsTab) {
+        let tr = translator(ui);
+        ui.row()
+            .w_fill()
+            .px(16)
+            .py(8)
+            .gap(12)
+            .items_center()
+            .children(|ui| {
+                super::panel_heading(ui, IconName::Gear, "Settings");
+                ui.segmented(&mut tab)
+                    .aria_label(tr("Settings sections"))
+                    .children(|tabs| {
+                        tabs.item(SettingsTab::General, tr("General"));
+                        if self.project.is_some() {
+                            tabs.item(SettingsTab::Display, tr("Display & project"));
+                        }
+                        tabs.item(SettingsTab::About, tr("About"));
+                    });
+                ui.spacer();
+                if self.dirty() {
+                    let warning = ui.theme().warning;
+                    ui.text(tr("Modified")).text_color(warning);
+                }
+                self.settings_tab = if ui.button(tr("Back")).outline().clicked() {
+                    None
+                } else {
+                    Some(tab)
+                };
+            });
+        ui.separator();
+        match tab {
+            SettingsTab::General => self.general_settings(ui),
+            SettingsTab::Display => self.display_settings(ui),
+            SettingsTab::About => self.about(ui),
+        }
+    }
+
+    fn about(&mut self, ui: &mut Ui<'_>) {
+        use super::updates::{RELEASES_PAGE, UpdateStatus};
+        self.update_status.poll();
+        let tr = translator(ui);
         ui.scroll().fill().p(16).gap(10).children(|ui| {
-            super::panel_heading(ui, IconName::Monitor, "Display & project");
-            let old = (
-                self.preferences.autosave_minutes,
-                self.preferences.undo_limit,
-            );
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
+            super::panel_heading(ui, IconName::Camera, "Sportcam Builder");
+            ui.text(format!("{} {}", tr("Version"), env!("CARGO_PKG_VERSION")));
+            ui.text(tr("Desktop UI editor for LVGL 7 and LVGL 9.6."));
+            ui.separator();
+            ui.row().gap(8).items_center().children(|ui| {
+                if ui
+                    .button(tr("Check for updates"))
+                    .primary()
+                    .disabled(matches!(self.update_status, UpdateStatus::Checking(_)))
+                    .clicked()
+                {
+                    self.update_status = UpdateStatus::start();
+                }
+                if ui.button(tr("Open releases page")).outline().clicked()
+                    && let Err(e) = open::that_detached(RELEASES_PAGE)
+                {
+                    self.fail(e.into());
+                }
+            });
+            match &self.update_status {
+                UpdateStatus::Idle => {}
+                UpdateStatus::Checking(_) => {
+                    ui.text(tr("Checking for updates…")).muted();
+                    ui.request_repaint_after(Duration::from_millis(150));
+                }
+                UpdateStatus::Current => {
+                    ui.text(tr("No newer version is available."));
+                }
+                UpdateStatus::Available(version) => {
+                    ui.text(format!("{} v{version}", tr("New version available:")))
+                        .font_semibold();
+                }
+                UpdateStatus::Failed(error) => {
+                    ui.text(format!("{} {error:#}", tr("Update check failed.")))
+                        .selectable();
+                }
+            }
+            ui.collapsible(tr("CPUI license")).children(|ui| {
+                ui.text(include_str!("../../assets/CPUI-LICENSE.txt").trim())
+                    .selectable();
+            });
+        });
+    }
+
+    fn general_settings(&mut self, ui: &mut Ui<'_>) {
+        use sportcam_builder::interface_language::InterfaceLanguage;
+        let tr = translator(ui);
+        let mut changed = false;
+        ui.scroll().fill().p(16).gap(10).children(|ui| {
+            super::panel_heading(ui, IconName::Sun, "Appearance");
+            ui.row().gap(12).items_center().children(|ui| {
+                ui.text(tr("Interface theme"));
+                let old = self.preferences.theme;
+                ui.segmented(&mut self.preferences.theme)
+                    .aria_label(tr("Interface theme"))
+                    .children(|tabs| {
+                        tabs.item(InterfaceTheme::System, tr("Follow system"));
+                        tabs.item(InterfaceTheme::Light, tr("Light"));
+                        tabs.item(InterfaceTheme::Dark, tr("Dark"));
+                    });
+                if old != self.preferences.theme {
+                    ui.set_appearance(self.preferences.theme.into());
+                    changed = true;
+                }
+            });
+            ui.row().gap(12).items_center().children(|ui| {
+                ui.text(tr("Accent color"));
+                let previous = self.preferences.accent;
+                ui.segmented(&mut self.preferences.accent)
+                    .aria_label(tr("Accent color"))
+                    .children(|tabs| {
+                        tabs.item(AccentColor::Blue, tr("Blue"));
+                        tabs.item(AccentColor::Green, tr("Green"));
+                        tabs.item(AccentColor::Purple, tr("Purple"));
+                        tabs.item(AccentColor::Orange, tr("Orange"));
+                    });
+                if previous != self.preferences.accent {
+                    let (light, dark) = editor_themes(self.preferences.accent);
+                    ui.set_themes(light, dark);
+                    changed = true;
+                }
+            });
+            ui.separator();
+            super::panel_heading(ui, IconName::Globe, "Interface language");
+            let old = self.preferences.language;
+            ui.segmented(&mut self.preferences.language)
+                .aria_label(tr("Interface language"))
+                .children(|tabs| {
+                    tabs.item(InterfaceLanguage::English, "English");
+                    tabs.item(InterfaceLanguage::Chinese, "简体中文");
+                });
+            if old != self.preferences.language {
+                ui.set_locale(self.preferences.language.locale());
+                changed = true;
+            }
+            ui.separator();
+            super::panel_heading(ui, IconName::History, "Startup & recent projects");
+            changed |= ui
+                .checkbox(
+                    &mut self.preferences.reopen_last,
+                    tr("Open the last project on startup"),
+                )
+                .changed();
+            ui.flow().gap(12).items_center().children(|ui| {
+                ui.text(format!(
+                    "{} ({})",
+                    tr("Recent projects"),
+                    self.preferences.recent.len()
+                ));
+                if ui
+                    .button(tr("Clear recent list"))
+                    .outline()
+                    .disabled(self.preferences.recent.is_empty())
+                    .clicked()
+                {
+                    self.preferences.recent.clear();
+                    changed = true;
+                }
+            });
+            ui.separator();
+            super::panel_heading(ui, IconName::Save, "Saving & undo");
+            let old_interval = self.preferences.autosave_minutes;
+            ui.row().gap(12).items_center().children(|ui| {
+                ui.text(tr("Auto-save interval"));
                 let options = [
                     (0, "Off"),
                     (1, "1 min"),
@@ -672,30 +843,56 @@ impl Studio {
                     (9, "9 min"),
                     (10, "10 min"),
                 ];
-                ui.text("AutoSave");
+                let options = options.map(|(n, label)| (n, tr(label)));
                 ui.select(&mut self.preferences.autosave_minutes, &options)
                     .w(110)
-                    .aria_label("AutoSave");
-                ui.text("Undo history limit");
-                ui.number_input(&mut self.preferences.undo_limit, 2..=128)
-                    .w(110)
-                    .aria_label("Undo history limit");
+                    .aria_label(tr("Auto-save interval"));
             });
-            if old
-                != (
-                    self.preferences.autosave_minutes,
-                    self.preferences.undo_limit,
-                )
-            {
+            if old_interval != self.preferences.autosave_minutes {
                 self.last_autosave = Instant::now();
-                if let Err(e) = self.preferences.save() {
-                    err = Some(e);
-                }
+                changed = true;
             }
-            ui.separator();
+            ui.row().gap(12).items_center().children(|ui| {
+                ui.text(tr("Undo history limit"));
+                if ui
+                    .number_input(&mut self.preferences.undo_limit, 2..=128)
+                    .w(110)
+                    .aria_label(tr("Undo history limit"))
+                    .changed()
+                {
+                    let limit = self.preferences.undo_limit;
+                    let excess = self.history.len().saturating_sub(limit).min(self.current);
+                    self.history.drain(..excess);
+                    self.current -= excess;
+                    self.history.truncate(limit);
+                    changed = true;
+                }
+            });
+        });
+        if changed && let Err(e) = self.preferences.save() {
+            self.fail(e.context("Could not save preferences"));
+        }
+    }
+
+    fn display_settings(&mut self, ui: &mut Ui<'_>) {
+        let tr = translator(ui);
+        let Some(p) = self.project.as_mut() else {
+            return;
+        };
+        let mut edited = false;
+        let mut err = None;
+        ui.scroll().fill().p(16).gap(10).children(|ui| {
+            super::panel_heading(ui, IconName::File, "Project");
             ui.text(p.manifest_path.display()).mono().selectable();
+            let version = p.lvgl_version().unwrap_or_default();
             ui.text(format!(
-                "Project format version {}",
+                "{}: LVGL {}",
+                tr("Target LVGL version"),
+                version.as_str()
+            ));
+            ui.text(format!(
+                "{} {}",
+                tr("Project format version"),
                 p.manifest["project"]["version"]
                     .as_str()
                     .unwrap_or("unknown")
@@ -703,11 +900,11 @@ impl Studio {
             if let Some(n) = p.manifest["project"]["name"].as_str() {
                 let mut name = n.to_string();
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.text("Project name");
+                    ui.text(tr("Project name"));
                     if ui
                         .text_input(&mut name)
                         .w(300)
-                        .aria_label("Project name")
+                        .aria_label(tr("Project name"))
                         .changed()
                     {
                         p.manifest["project"]["name"] = name.into();
@@ -715,16 +912,18 @@ impl Studio {
                     }
                 });
             }
+            ui.separator();
+            super::panel_heading(ui, IconName::Monitor, "Display");
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 for (key, label) in [("width", "Width"), ("height", "Height")] {
                     let mut value = p.manifest["display"]["resolution"][key]
                         .as_u64()
                         .unwrap_or(1);
-                    ui.text(label);
+                    ui.text(tr(label));
                     if ui
                         .number_input(&mut value, 1..=16384)
                         .w(120)
-                        .aria_label(label)
+                        .aria_label(tr(label))
                         .changed()
                     {
                         p.manifest["display"]["resolution"][key] = value.into();
@@ -735,42 +934,54 @@ impl Studio {
             let current = p.manifest["display"]["color depth"].as_u64().unwrap_or(32);
             let mut next = current;
             ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.text("Color depth");
-                ui.select(&mut next, &[(8, "8 bpp"), (24, "24 bpp"), (32, "32 bpp")])
+                ui.text(tr("Color depth"));
+                let depths: &[(u64, &str)] = if version == super::LvglVersion::V9_6 {
+                    &[(8, "8 bpp"), (16, "16 bpp"), (24, "24 bpp"), (32, "32 bpp")]
+                } else {
+                    &[(8, "8 bpp"), (24, "24 bpp"), (32, "32 bpp")]
+                };
+                ui.select(&mut next, depths)
                     .w(120)
-                    .aria_label("Color depth");
+                    .aria_label(tr("Color depth"));
             });
             if current != next {
                 p.manifest["display"]["color depth"] = next.into();
                 edited = true;
             }
-            match panel_files(
-                ui,
-                (&p.manifest_path, "display-palette"),
-                "Import XMC palette…",
-                || FileDialog::open_file().filter("UI Designer palette", &["xmc"]),
-            ) {
-                Ok([path]) => match fs::read_to_string(path)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|s| palette::parse_palette(&s))
-                {
-                    Ok(v) => {
-                        p.manifest["display"]["palette table"] = v;
-                        edited = true;
-                    }
+            ui.separator();
+            if version == super::LvglVersion::V7 {
+                super::panel_heading(ui, IconName::Image, "Palette");
+                match panel_files(
+                    ui,
+                    (&p.manifest_path, "display-palette"),
+                    "Import XMC palette…",
+                    || FileDialog::open_file().filter(tr("UI Designer palette"), &["xmc"]),
+                ) {
+                    Ok([path]) => match fs::read_to_string(path)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|s| palette::parse_palette(&s))
+                    {
+                        Ok(v) => {
+                            p.manifest["display"]["palette table"] = v;
+                            edited = true;
+                        }
+                        Err(e) => err = Some(e),
+                    },
                     Err(e) => err = Some(e),
-                },
-                Err(e) => err = Some(e),
-                _ => {}
+                    _ => {}
+                }
+                if let Some(colors) = p.manifest["display"]["palette table"].as_array() {
+                    ui.text(format!("{} {}", colors.len(), tr("palette entries")));
+                    palette_grid(ui, colors);
+                }
             }
-            if let Some(colors) = p.manifest["display"]["palette table"].as_array() {
-                ui.text(format!("{} palette entries", colors.len()));
-                palette_grid(ui, colors);
-            }
-            if ui.button("Edit display JSON…").clicked() {
-                self.manifest_draft =
-                    Some(serde_json::to_string_pretty(&p.manifest["display"]).unwrap());
-            }
+            ui.separator();
+            ui.collapsible(tr("Advanced")).children(|ui| {
+                if ui.button(tr("Edit display JSON…")).clicked() {
+                    self.manifest_draft =
+                        Some(serde_json::to_string_pretty(&p.manifest["display"]).unwrap());
+                }
+            });
             if let Some(draft) = &mut self.manifest_draft {
                 let (ok, cancel) = json_dialog(ui, "Display settings JSON", draft);
                 if ok {
@@ -807,6 +1018,7 @@ impl Studio {
 }
 
 fn palette_grid(ui: &mut Ui<'_>, colors: &[Value]) {
+    let tr = translator(ui);
     const COLS: usize = 16;
     const DX: usize = 18;
     const DY: usize = 14;
@@ -819,7 +1031,7 @@ fn palette_grid(ui: &mut Ui<'_>, colors: &[Value]) {
             (COLS * DX) as f32,
             (colors.len().div_ceil(COLS) * DY) as f32,
         )
-        .aria_label("Palette colors")
+        .aria_label(tr("Palette colors"))
         .track_pointer()
         .paint(|p| {
             for (i, entry) in colors.iter().enumerate() {
@@ -1022,7 +1234,9 @@ mod tests {
 
     #[test]
     fn display_palette_picker_records_import_and_ignores_cancel() -> Result<()> {
-        let (dir, mut h) = open_panel(Page::Settings)?;
+        let (dir, mut h) = open_panel(Page::Design)?;
+        h.click(Role::Button, "Settings");
+        h.click(Role::RadioButton, "Display & project");
         let palette = dir.path().join("red.xmc");
         fs::write(
             &palette,
@@ -1045,6 +1259,13 @@ mod tests {
         let colors = &h.app.project.as_ref().unwrap().manifest["display"]["palette table"];
         assert_eq!(colors.as_array().unwrap().len(), 1);
         assert_eq!(colors[0]["color"]["red"], 255);
+        h.shortcut(Shortcut::command('s'));
+        assert!(!h.app.dirty());
+        let saved = Project::open(&h.app.project.as_ref().unwrap().manifest_path)?;
+        assert_eq!(
+            saved.manifest["display"]["palette table"][0]["color"]["red"],
+            255
+        );
         Ok(())
     }
 }

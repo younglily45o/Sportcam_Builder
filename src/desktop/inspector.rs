@@ -1,5 +1,6 @@
 use cpui::{Color, IconName, Sizing, Ui};
 use serde_json::{Value, json};
+use sportcam_builder::interface_language::translator;
 
 const STYLE_GROUPS: &[(&str, &[&str])] = &[
     (
@@ -163,21 +164,23 @@ const STYLE_GROUPS: &[(&str, &[&str])] = &[
 ];
 
 pub(super) fn row<R>(ui: &mut Ui<'_>, label: &str, value: impl FnOnce(&mut Ui<'_>) -> R) -> R {
+    let tr = translator(ui);
     ui.row()
         .w_fill()
         .px(5)
         .gap(4)
         .items_center()
         .children(|ui| {
-            ui.text(label)
+            ui.text(tr(label))
                 .w(Sizing::Percent(0.43))
                 .truncate()
-                .tooltip(label);
+                .tooltip(tr(label));
             value(ui)
         })
 }
 
 pub(super) fn heading(ui: &mut Ui<'_>) {
+    let tr = translator(ui);
     let theme = ui.theme();
     ui.row()
         .w_fill()
@@ -188,11 +191,11 @@ pub(super) fn heading(ui: &mut Ui<'_>) {
         .py(4)
         .gap(4)
         .children(|ui| {
-            ui.text("Property")
+            ui.text(tr("Property"))
                 .w(Sizing::Percent(0.43))
                 .text_sm()
                 .font_semibold();
-            ui.text("Value").text_sm().font_semibold();
+            ui.text(tr("Value")).text_sm().font_semibold();
         });
 }
 
@@ -273,10 +276,11 @@ fn scalar(ui: &mut Ui<'_>, key: &str, v: &mut Value) -> bool {
 }
 
 pub(super) fn editor(ui: &mut Ui<'_>, key: &str, v: &mut Value) -> bool {
+    let tr = translator(ui);
     ui.key(key, |ui| match v {
         Value::Object(map) => {
             let mut changed = false;
-            ui.collapsible(key).children(|ui| {
+            ui.collapsible(tr(key)).children(|ui| {
                 for (name, item) in map {
                     changed |= editor(ui, name, item);
                 }
@@ -285,13 +289,13 @@ pub(super) fn editor(ui: &mut Ui<'_>, key: &str, v: &mut Value) -> bool {
         }
         Value::Array(items) => {
             let mut changed = false;
-            ui.collapsible(format_args!("{key} ({})", items.len()))
+            ui.collapsible(format_args!("{} ({})", tr(key), items.len()))
                 .children(|ui| {
                     let mut remove = None;
                     for (i, item) in items.iter_mut().enumerate() {
                         ui.key(i, |ui| {
                             changed |= editor(ui, &format!("[{i}]"), item);
-                            if ui.button("Remove entry").small().clicked() {
+                            if ui.button(tr("Remove entry")).small().clicked() {
                                 remove = Some(i);
                             }
                         });
@@ -300,7 +304,7 @@ pub(super) fn editor(ui: &mut Ui<'_>, key: &str, v: &mut Value) -> bool {
                         items.remove(i);
                         changed = true;
                     }
-                    if ui.button("Add entry").small().clicked() {
+                    if ui.button(tr("Add entry")).small().clicked() {
                         items.push(
                             items
                                 .last()
@@ -322,10 +326,35 @@ pub(super) fn select_string<'a>(
     value: &mut String,
     choices: impl IntoIterator<Item = &'a str>,
 ) -> bool {
+    select_choices(
+        ui,
+        label,
+        value,
+        choices.into_iter().map(|s| (s, s)).collect(),
+    )
+}
+
+fn select_enum(ui: &mut Ui<'_>, label: &str, value: &mut String, choices: &str) -> bool {
+    let tr = translator(ui);
+    select_choices(
+        ui,
+        label,
+        value,
+        choices.split('|').map(|s| (s, tr(s))).collect(),
+    )
+}
+
+fn select_choices(
+    ui: &mut Ui<'_>,
+    label: &str,
+    value: &mut String,
+    choices: Vec<(&str, &str)>,
+) -> bool {
+    let tr = translator(ui);
     ui.key(label, |ui| {
         row(ui, label, |ui| {
             let mut selected = value.as_str();
-            let mut options: Vec<_> = choices.into_iter().map(|s| (s, s)).collect();
+            let mut options = choices;
             // Keep values from other project versions visible until the user replaces them.
             if !options.iter().any(|&(s, _)| s == selected) {
                 options.push((selected, selected));
@@ -333,7 +362,7 @@ pub(super) fn select_string<'a>(
             if ui
                 .select(&mut selected, &options)
                 .w_fill()
-                .aria_label(label)
+                .aria_label(tr(label))
                 .changed()
             {
                 *value = selected.to_owned();
@@ -348,6 +377,7 @@ pub(super) fn properties(
     ui: &mut Ui<'_>,
     node: &mut Value,
     font_type_count: u64,
+    modern: bool,
     images: &Value,
 ) -> bool {
     let mut changed = false;
@@ -357,7 +387,7 @@ pub(super) fn properties(
             use sportcam_builder::widget_catalog::{TABLE_MAX_CELLS, TABLE_MAX_COLUMNS};
             for (key, label, other, limit) in [
                 ("row count", "Rows", "column count", TABLE_MAX_CELLS),
-                ("column count", "Columns", "row count", TABLE_MAX_COLUMNS),
+                ("column count", "Columns", "row count", if modern {TABLE_MAX_CELLS} else { TABLE_MAX_COLUMNS }),
             ] {
                 // Older projects leave the table empty until a count is set.
                 let mut count = node[key].as_i64().unwrap_or(0);
@@ -517,7 +547,7 @@ pub(super) fn properties(
             ) {
                 changed |= match (class.as_str(), k.as_str(), v) {
                     ("lv_label" | "lv_roller", "align", Value::String(s)) => {
-                        select_string(ui, "Align", s, ["Left", "Center", "Right", "Auto"])
+                        select_enum(ui, "Align", s, "Left|Center|Right|Auto")
                     }
                     (
                         "lv_label" | "lv_msgbox",
@@ -534,11 +564,12 @@ pub(super) fn properties(
                             fonts.iter().map(String::as_str),
                         )
                     }
-                    ("lv_label", "long mode", Value::String(s)) => select_string(
+                    ("lv_scale", "mode", Value::String(s)) => select_enum(ui, "Mode", s, "Horizontal Top|Horizontal Bottom|Vertical Left|Vertical Right|Round Inner|Round Outer"),
+                    ("lv_label", "long mode", Value::String(s)) => select_enum(
                         ui,
                         "Long mode",
                         s,
-                        ["Expand", "Break", "Dot", "Roll", "Roll Circularly", "Crop"],
+                        "Expand|Break|Dot|Roll|Roll Circularly|Crop",
                     ),
                     ("lv_img" | "lv_imgbtn", key, Value::String(s))
                         if key == "source" || key.starts_with("source ") =>
@@ -556,7 +587,7 @@ pub(super) fn properties(
                         )
                     }
                     (class, key, Value::String(s)) if options(class, key).is_some() => {
-                        select_string(ui, key, s, options(class, key).unwrap().split('|'))
+                        select_enum(ui, key, s, options(class, key).unwrap())
                     }
                     (_, _, value) => editor(ui, k, value),
                 };
@@ -609,6 +640,7 @@ pub(super) fn styles(
     fonts: &Value,
     images: &Value,
 ) -> bool {
+    let tr = translator(ui);
     let class = node["class"].as_str().unwrap_or_default().to_owned();
     let extra: &[u8] = match class.as_str() {
         "lv_checkbox" => &[64],
@@ -659,7 +691,7 @@ pub(super) fn styles(
         ui.select(&mut part, &parts)
             .small()
             .w_fill()
-            .aria_label("Style part")
+            .aria_label(tr("Style part"))
             .response()
     });
     let states: Vec<_> = styles
@@ -688,7 +720,7 @@ pub(super) fn styles(
         ui.select(index, &states)
             .small()
             .w_fill()
-            .aria_label("Style state")
+            .aria_label(tr("Style state"))
             .response()
     });
     let mut add = None;
@@ -725,7 +757,7 @@ pub(super) fn styles(
             }
         }
         ui.key((*index, &group), |ui| {
-            ui.collapsible(if group == "Patter" { "Pattern" } else { &group })
+            ui.collapsible(tr(if group == "Patter" { "Pattern" } else { &group }))
                 .default_open(style.contains_key(&group))
                 .children(|ui| {
                     ui.column().w_fill().gap(2).children(|ui| {
@@ -735,11 +767,11 @@ pub(super) fn styles(
                                 if let Some(v) = value {
                                     let reset = row(ui, &key, |ui| {
                                         changed |= style_editor(ui, &key, v, fonts, images);
-                                        ui.button(format_args!("Reset {key}"))
+                                        ui.button(format_args!("{} {key}", tr("Reset")))
                                             .icon(IconName::Undo)
                                             .icon_only()
                                             .small()
-                                            .tooltip(format_args!("Reset {key}"))
+                                            .tooltip(format_args!("{} {key}", tr("Reset")))
                                             .clicked()
                                     });
                                     if reset {
@@ -752,11 +784,11 @@ pub(super) fn styles(
                                         changed = true;
                                     }
                                 } else if row(ui, &key, |ui| {
-                                    ui.button("Inherited")
+                                    ui.button(tr("Inherited"))
                                         .small()
                                         .ghost()
                                         .w_fill()
-                                        .aria_label(format_args!("Set {key}"))
+                                        .aria_label(format_args!("{} {key}", tr("Set")))
                                         .tooltip(format_args!("Set {key} for this part and state"))
                                         .clicked()
                                 }) {
@@ -963,6 +995,8 @@ fn part_name(class: &str, part: &Value) -> String {
         ("lv_win", 65) => "CONTENT_SCROLLABLE",
         ("lv_win", 66) => "SCROLLBAR",
         ("lv_canvas", 0) => "MAIN",
+        ("lv_scale", 1) => "ITEMS",
+        ("lv_scale", 2) => "INDICATOR",
         ("lv_dropdown", 64) => "LIST",
         ("lv_dropdown", 65) => "SCROLLBAR",
         ("lv_dropdown", 66) => "SELECTED",

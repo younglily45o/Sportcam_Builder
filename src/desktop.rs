@@ -1,8 +1,10 @@
+use sportcam_builder::interface_language::translator;
 mod design;
 mod inspector;
 mod library;
 mod preferences;
-use preferences::{InterfaceTheme, Preferences};
+mod updates;
+use preferences::{AccentColor, InterfaceTheme, Preferences};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
@@ -11,7 +13,7 @@ use serde_json::{Value, json};
 use sportcam_builder::{
     canvas::Canvas,
     editing, export,
-    project::{NewProjectOptions, Project, Screen},
+    project::{LvglVersion, NewProjectOptions, Project, Screen},
 };
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -24,7 +26,13 @@ enum Page {
     Design,
     Resources,
     Languages,
-    Settings,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    Display,
+    About,
 }
 
 struct Revision {
@@ -57,9 +65,31 @@ enum Action {
 }
 
 #[derive(Clone, Copy)]
+enum ProjectFormat {
+    Sqlite,
+    Lvglp,
+}
+
+impl ProjectFormat {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Sqlite => "sqlite",
+            Self::Lvglp => "lvglp",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Sqlite => "SQLite single file (.sqlite)",
+            Self::Lvglp => "Directory project (.lvglp)",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Picker {
     Open,
-    SaveAs,
+    SaveAs(ProjectFormat),
     Export(export::Scope),
     NewParent,
     Palette,
@@ -71,6 +101,8 @@ pub struct Studio {
     screen: usize,
     selection: Option<Vec<usize>>,
     page: Page,
+    settings_tab: Option<SettingsTab>,
+    update_status: updates::UpdateStatus,
     canvas: Canvas,
     history: VecDeque<Revision>,
     current: usize,
@@ -82,12 +114,14 @@ pub struct Studio {
     error: bool,
     pending: Option<Action>,
     quitting: bool,
-    save_after_edit: Option<bool>,
+    save_after_edit: bool,
+    choosing_save_format: bool,
     export_after_edit: Option<export::Scope>,
     preview: bool,
     new_dialog: bool,
     new_name: String,
     first_screen: String,
+    new_lvgl_version: LvglVersion,
     new_depth: u32,
     new_font_slots: usize,
     new_palette: Option<(String, Value)>,
@@ -114,7 +148,13 @@ pub struct Studio {
     manifest_draft: Option<String>,
 }
 
-fn editor_themes() -> (Theme, Theme) {
+fn editor_themes(accent: AccentColor) -> (Theme, Theme) {
+    let (light_accent, dark_accent) = match accent {
+        AccentColor::Blue => (0x1766a3, 0x81caff),
+        AccentColor::Green => (0x15734d, 0x79d9ad),
+        AccentColor::Purple => (0x7048ad, 0xc5a5f8),
+        AccentColor::Orange => (0xa94e16, 0xffb481),
+    };
     let light = Theme {
         background: Color::hex(0xf1f5f9),
         surface: Color::hex(0xffffff),
@@ -127,7 +167,7 @@ fn editor_themes() -> (Theme, Theme) {
         border_strong: Color::hex(0x8297ae),
         radius: 6.0,
         ..Theme::light()
-            .with_accent(Color::hex(0x1766a3))
+            .with_accent(Color::hex(light_accent))
             .with_font_size(14)
     };
     let dark = Theme {
@@ -142,15 +182,15 @@ fn editor_themes() -> (Theme, Theme) {
         border_strong: Color::hex(0x63809b),
         radius: 6.0,
         ..Theme::dark()
-            .with_accent(Color::hex(0x81caff))
+            .with_accent(Color::hex(dark_accent))
             .with_font_size(14)
     };
     (light, dark)
 }
 
 pub fn run(initial: Option<PathBuf>) -> Result<()> {
-    let (light, dark) = editor_themes();
     let mut studio = Studio::new();
+    let (light, dark) = editor_themes(studio.preferences.accent);
     let pixels =
         image::load_from_memory(include_bytes!("../assets/sportcam-builder.png"))?.into_rgba8();
     let icon = cpui::Bitmap::from_rgba(pixels.width(), pixels.height(), pixels.into_raw())
@@ -160,11 +200,10 @@ pub fn run(initial: Option<PathBuf>) -> Result<()> {
         .size(1360, 850)
         .min_size(860, 560)
         .appearance(studio.preferences.theme.into())
+        .locale(studio.preferences.language.locale())
         .themes(light, dark)
         .fonts(sportcam_builder::canvas::base_fonts());
-    if let Some(path) = initial {
-        studio.perform(Action::Open(path));
-    }
+    studio.open_at_startup(initial);
     cpui::run(options, studio).map_err(|error| anyhow::anyhow!("{error}"))
 }
 
@@ -176,6 +215,8 @@ impl Studio {
             screen: 0,
             selection: None,
             page: Page::Design,
+            settings_tab: None,
+            update_status: updates::UpdateStatus::Idle,
             canvas: Canvas::default(),
             history: VecDeque::new(),
             current: 0,
@@ -187,12 +228,14 @@ impl Studio {
             error: false,
             pending: None,
             quitting: false,
-            save_after_edit: None,
+            save_after_edit: false,
+            choosing_save_format: false,
             export_after_edit: None,
             preview: false,
             new_dialog: false,
             new_name: "CameraUI".into(),
             first_screen: "Screen_1".into(),
+            new_lvgl_version: LvglVersion::V7,
             new_depth: 8,
             new_font_slots: 5,
             new_palette: None,
@@ -219,6 +262,19 @@ impl Studio {
             manifest_draft: None,
         }
     }
+    fn open_at_startup(&mut self, initial: Option<PathBuf>) {
+        let path = initial.or_else(|| {
+            self.preferences
+                .recent
+                .first()
+                .filter(|_| self.preferences.reopen_last)
+                .cloned()
+        });
+        if let Some(path) = path {
+            self.perform(Action::Open(path));
+        }
+    }
+
     fn dirty(&self) -> bool {
         self.project.is_some() && self.history.get(self.current).map(|r| r.id) != self.saved
     }
@@ -259,6 +315,7 @@ impl Studio {
         self.asset_selection = library::ResourceSelection::single(0);
         self.language_index = 0;
         self.page = Page::Design;
+        self.settings_tab = None;
         self.history.clear();
         self.current = 0;
         self.record();
@@ -294,7 +351,7 @@ impl Studio {
                 w,
                 h,
                 NewProjectOptions {
-                    lvgl_version: Default::default(),
+                    lvgl_version: self.new_lvgl_version,
                     screen_name: self.first_screen.trim(),
                     color_depth: self.new_depth,
                     max_font_types: self.new_font_slots,
@@ -388,28 +445,30 @@ impl Studio {
         Ok(())
     }
     fn pick(&mut self, ui: &mut Ui<'_>, operation: Picker) {
+        let tr = translator(ui);
         if self.picker.is_some() {
             return;
         }
         let dialog = match operation {
             Picker::Open => {
-                FileDialog::open_file().filter("Sportcam project", &["sqlite", "lvglp"])
+                FileDialog::open_file().filter(tr("Sportcam project"), &["sqlite", "lvglp"])
             }
-            Picker::Palette => FileDialog::open_file().filter("XMC palette", &["xmc"]),
-            Picker::NewParent => FileDialog::open_folder().title("Choose parent folder"),
-            Picker::SaveAs => FileDialog::save_file()
-                .title("Save a project copy (.sqlite or .lvglp)")
-                .filter("Sportcam project", &["sqlite", "lvglp"])
+            Picker::Palette => FileDialog::open_file().filter(tr("XMC palette"), &["xmc"]),
+            Picker::NewParent => FileDialog::open_folder().title(tr("Choose parent folder")),
+            Picker::SaveAs(format) => FileDialog::save_file()
+                .title(tr(format.label()))
+                .filter(tr(format.label()), &[format.extension()])
                 .file_name(format!(
-                    "{}-copy.sqlite",
+                    "{}-copy.{}",
                     self.project
                         .as_ref()
                         .and_then(|p| p.manifest_path.file_stem())
                         .and_then(|s| s.to_str())
-                        .unwrap_or("CameraUI")
+                        .unwrap_or("CameraUI"),
+                    format.extension()
                 )),
             Picker::Export(_) => FileDialog::save_file()
-                .title("Name a new C output directory")
+                .title(tr("Name a new C output directory"))
                 .file_name("sportcam-ui"),
         };
         self.picker = Some(operation);
@@ -417,6 +476,7 @@ impl Studio {
     }
 
     fn finish_picker(&mut self, ui: &mut Ui<'_>) {
+        let tr = translator(ui);
         let Some(outcome) = ui.file_dialog_outcome("studio-file-picker") else {
             return;
         };
@@ -435,13 +495,22 @@ impl Studio {
         };
         match operation {
             Picker::Open => self.request(Action::Open(path)),
-            Picker::SaveAs => {
-                let destination = if path.extension().is_none() {
-                    path.with_extension("sqlite")
-                } else {
-                    path
-                };
-                self.save(Some(&destination));
+            Picker::SaveAs(format) => {
+                let mut path = path;
+                if path.extension().is_none() {
+                    path.set_extension(format.extension());
+                } else if !path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case(format.extension()))
+                {
+                    self.fail(anyhow::anyhow!(
+                        "{} .{}",
+                        tr("Expected filename extension:"),
+                        format.extension()
+                    ));
+                    return;
+                }
+                self.save(Some(&path));
             }
             Picker::Export(scope) => {
                 if let Some(project) = self.project.as_ref() {
@@ -483,6 +552,7 @@ impl Studio {
     }
 
     fn welcome(&mut self, ui: &mut Ui<'_>) {
+        let tr = translator(ui);
         let theme = ui.theme();
         ui.column()
             .fill()
@@ -501,10 +571,10 @@ impl Studio {
                         ui.icon(IconName::FolderOpen)
                             .size(32)
                             .text_color(theme.accent);
-                        ui.heading("Open an LVGLBuilder project").text_size(23);
+                        ui.heading(tr("Open a project")).text_size(23);
                         ui.row().gap(8).children(|ui| {
                             if ui
-                                .button("Open project…")
+                                .button(tr("Open project…"))
                                 .primary()
                                 .icon(IconName::FolderOpen)
                                 .clicked()
@@ -512,7 +582,7 @@ impl Studio {
                                 self.pick(ui, Picker::Open);
                             }
                             if ui
-                                .button("Create project…")
+                                .button(tr("Create project…"))
                                 .outline()
                                 .icon(IconName::FilePlus)
                                 .clicked()
@@ -522,7 +592,7 @@ impl Studio {
                         });
                         if !self.preferences.recent.is_empty() {
                             ui.separator();
-                            ui.text("Recent projects").font_semibold().muted();
+                            ui.text(tr("Recent projects")).font_semibold().muted();
                             let mut chosen = None;
                             for path in self.preferences.recent.iter().take(4) {
                                 let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -545,6 +615,7 @@ impl Studio {
     }
 
     fn toolbar(&mut self, ui: &mut Ui<'_>) {
+        let tr = translator(ui);
         let theme = ui.theme();
         let has_project = self.project.is_some();
         let compact = ui.available_width() < 980.;
@@ -563,11 +634,16 @@ impl Studio {
                 });
                 ui.heading("Sportcam Builder").text_size(17);
                 ui.vertical_separator();
-                if ui.button("New").ghost().icon(IconName::FilePlus).clicked() {
+                if ui
+                    .button(tr("New"))
+                    .ghost()
+                    .icon(IconName::FilePlus)
+                    .clicked()
+                {
                     self.new_dialog = true;
                 }
                 if ui
-                    .button("Open…")
+                    .button(tr("Open…"))
                     .ghost()
                     .icon(IconName::FolderOpen)
                     .clicked()
@@ -575,12 +651,12 @@ impl Studio {
                     self.pick(ui, Picker::Open);
                 }
                 let recent = ui
-                    .button("Recent")
+                    .button(tr("Recent"))
                     .icon(IconName::History)
                     .ghost()
                     .disabled(self.preferences.recent.is_empty());
                 let recent = if compact {
-                    recent.icon_only().tooltip("Recent projects")
+                    recent.icon_only().tooltip(tr("Recent projects"))
                 } else {
                     recent
                 }
@@ -599,19 +675,19 @@ impl Studio {
                 if has_project {
                     ui.vertical_separator();
                     if ui
-                        .button("Save")
+                        .button(tr("Save"))
                         .primary()
                         .icon(IconName::Save)
                         .tooltip("Ctrl+S")
                         .clicked()
                     {
-                        self.save_after_edit = Some(false);
+                        self.save_after_edit = true;
                     }
-                    if ui.button("Save as…").ghost().clicked() {
-                        self.save_after_edit = Some(true);
+                    if ui.button(tr("Save as…")).ghost().clicked() {
+                        self.choosing_save_format = true;
                     }
                     let trigger = ui
-                        .button("Export C…")
+                        .button(tr("Export C…"))
                         .outline()
                         .icon(IconName::Code)
                         .response();
@@ -624,29 +700,35 @@ impl Studio {
                             ("Palette", export::Scope::Palette),
                             ("Languages", export::Scope::Languages),
                         ] {
-                            if ui.menu_item(label).clicked() {
+                            if scope == export::Scope::Palette
+                                && self.project.as_ref().is_some_and(|p| {
+                                    p.lvgl_version().ok() == Some(LvglVersion::V9_6)
+                                })
+                            {
+                                continue;
+                            }
+                            if ui.menu_item(tr(label)).clicked() {
                                 self.export_after_edit = Some(scope);
                             }
                         }
                     });
                 }
                 ui.spacer();
-                let (next, icon, label) = match self.preferences.theme {
-                    InterfaceTheme::Dark => (
+                let (next, icon, label) = if theme.is_dark() {
+                    (
                         InterfaceTheme::Light,
                         IconName::Sun,
                         "Switch to light theme",
-                    ),
-                    InterfaceTheme::Light => {
-                        (InterfaceTheme::Dark, IconName::Moon, "Switch to dark theme")
-                    }
+                    )
+                } else {
+                    (InterfaceTheme::Dark, IconName::Moon, "Switch to dark theme")
                 };
                 if ui
-                    .button(label)
+                    .button(tr(label))
                     .ghost()
                     .icon(icon)
                     .icon_only()
-                    .tooltip(label)
+                    .tooltip(tr(label))
                     .clicked()
                 {
                     self.preferences.theme = next;
@@ -655,10 +737,27 @@ impl Studio {
                         self.fail(e.context("Could not save the interface theme"));
                     }
                 }
+                if ui
+                    .button(tr("Settings"))
+                    .ghost()
+                    .icon(IconName::Gear)
+                    .icon_only()
+                    .tooltip(tr("Settings"))
+                    .clicked()
+                {
+                    self.settings_tab = if self.settings_tab.is_some() {
+                        None
+                    } else {
+                        Some(SettingsTab::General)
+                    };
+                }
                 if has_project {
-                    let close = ui.button("Close project").ghost().icon(IconName::LogOut);
+                    let close = ui
+                        .button(tr("Close project"))
+                        .ghost()
+                        .icon(IconName::LogOut);
                     let close = if compact {
-                        close.icon_only().tooltip("Close project")
+                        close.icon_only().tooltip(tr("Close project"))
                     } else {
                         close
                     };
@@ -668,7 +767,9 @@ impl Studio {
                 }
             });
         let dirty = self.dirty();
-        if let Some(p) = &self.project {
+        if let Some(p) = &self.project
+            && self.settings_tab.is_none()
+        {
             ui.row()
                 .w_fill()
                 .px(14)
@@ -677,15 +778,14 @@ impl Studio {
                 .gap(8)
                 .children(|ui| {
                     ui.segmented(&mut self.page)
-                        .aria_label("Workspace")
+                        .aria_label(tr("Workspace"))
                         .children(|tabs| {
-                            tabs.item(Page::Design, "Design").icon(IconName::PenTool);
-                            tabs.item(Page::Resources, "Resources")
+                            tabs.item(Page::Design, tr("Design"))
+                                .icon(IconName::PenTool);
+                            tabs.item(Page::Resources, tr("Resources"))
                                 .icon(IconName::Image);
-                            tabs.item(Page::Languages, "Languages")
+                            tabs.item(Page::Languages, tr("Languages"))
                                 .icon(IconName::Globe);
-                            tabs.item(Page::Settings, "Display & project")
-                                .icon(IconName::Settings);
                         });
                     ui.spacer();
                     ui.icon(IconName::File)
@@ -699,28 +799,29 @@ impl Studio {
                     )
                     .muted();
                     if dirty {
-                        ui.text("Modified").text_color(theme.warning);
+                        ui.text(tr("Modified")).text_color(theme.warning);
                     }
                 });
         }
     }
 
     fn dialogs(&mut self, ui: &mut Ui<'_>) {
+        let tr = translator(ui);
         if self.pending.is_some() {
             let key = "confirm-unsaved";
             ui.open_dialog(key);
             let choice = ui
                 .dialog(key)
-                .title("Save project changes?")
+                .title(tr("Save project changes?"))
                 .children(|ui| {
                     ui.row().gap(8).children(|ui| {
-                        if ui.button("Save").primary().clicked() {
+                        if ui.button(tr("Save")).primary().clicked() {
                             return Some(true);
                         }
-                        if ui.button("Discard changes").outline().clicked() {
+                        if ui.button(tr("Discard changes")).outline().clicked() {
                             return Some(false);
                         }
-                        if ui.button("Cancel").ghost().clicked() {
+                        if ui.button(tr("Cancel")).ghost().clicked() {
                             ui.close_dialog(key);
                             self.pending = None;
                         }
@@ -740,6 +841,36 @@ impl Studio {
             }
             return;
         }
+        if self.choosing_save_format {
+            let key = "choose-save-format";
+            ui.open_dialog(key);
+            let choice = ui
+                .dialog(key)
+                .title(tr("Save as…"))
+                .children(|ui| {
+                    ui.text(tr("Choose the project format"));
+                    for format in [ProjectFormat::Sqlite, ProjectFormat::Lvglp] {
+                        if ui.button(tr(format.label())).outline().clicked() {
+                            return Some(format);
+                        }
+                    }
+                    ui.text(tr("For .lvglp, save the file in a new or empty folder."))
+                        .muted();
+                    if ui.button(tr("Cancel")).ghost().clicked() {
+                        self.choosing_save_format = false;
+                    }
+                    None
+                })
+                .flatten();
+            if choice.is_some() || !self.choosing_save_format || ui.dialog_dismissed(key) {
+                self.choosing_save_format = false;
+                ui.close_dialog(key);
+            }
+            if let Some(format) = choice {
+                self.pick(ui, Picker::SaveAs(format));
+            }
+            return;
+        }
         if self.new_dialog {
             self.new_project_dialog(ui);
         }
@@ -748,9 +879,11 @@ impl Studio {
             ui.open_dialog(key);
             let add = ui
                 .dialog(key)
-                .title("Add screen")
+                .title(tr("Add screen"))
                 .children(|ui| {
-                    ui.text_input(name).aria_label("Screen name").autofocus();
+                    ui.text_input(name)
+                        .aria_label(tr("Screen name"))
+                        .autofocus();
                     dialog_buttons(ui, "Add screen")
                 })
                 .unwrap_or_default();
@@ -773,9 +906,11 @@ impl Studio {
             ui.open_dialog(key);
             let remove = ui
                 .dialog(key)
-                .title("Remove screen from project?")
+                .title(tr("Remove screen from project?"))
                 .children(|ui| {
-                    ui.text("The existing screen file stays in the project directory.");
+                    ui.text(tr(
+                        "The existing screen file stays in the project directory.",
+                    ));
                     dialog_buttons(ui, "Remove")
                 })
                 .unwrap_or_default();
@@ -838,28 +973,48 @@ impl Studio {
     }
 
     fn new_project_dialog(&mut self, ui: &mut Ui<'_>) {
+        let tr = translator(ui);
         let key = "new-project";
         ui.open_dialog(key);
         let (create, cancel) = ui
             .dialog(key)
-            .title("New project")
+            .title(tr("New project"))
             .children(|ui| {
-                ui.text("Project name");
+                ui.text(tr("Project name"));
                 ui.text_input(&mut self.new_name)
-                    .aria_label("Project name")
+                    .aria_label(tr("Project name"))
                     .autofocus();
-                ui.text("First screen");
+                ui.text(tr("First screen"));
                 ui.text_input(&mut self.first_screen)
-                    .aria_label("First screen");
-                ui.text("Color depth");
-                ui.segmented(&mut self.new_depth)
-                    .aria_label("Color depth")
+                    .aria_label(tr("First screen"));
+                ui.text(tr("Target LVGL version"));
+                let previous = self.new_lvgl_version;
+                ui.segmented(&mut self.new_lvgl_version)
+                    .aria_label(tr("Target LVGL version"))
                     .children(|group| {
-                        for depth in [8, 24, 32] {
+                        group.item(LvglVersion::V7, "LVGL 7 (Novatek)");
+                        group.item(LvglVersion::V9_6, "LVGL 9.6");
+                    });
+                if previous != self.new_lvgl_version {
+                    self.new_depth = if self.new_lvgl_version == LvglVersion::V9_6 {
+                        16
+                    } else {
+                        8
+                    };
+                }
+                ui.text(tr("Color depth"));
+                ui.segmented(&mut self.new_depth)
+                    .aria_label(tr("Color depth"))
+                    .children(|group| {
+                        for &depth in if self.new_lvgl_version == LvglVersion::V9_6 {
+                            &[8, 16, 24, 32][..]
+                        } else {
+                            &[8, 24, 32][..]
+                        } {
                             group.item(depth, format!("{depth} bpp"));
                         }
                     });
-                if self.new_depth == 8 {
+                if self.new_depth == 8 && self.new_lvgl_version == LvglVersion::V7 {
                     ui.row().gap(8).children(|ui| {
                         ui.text(
                             self.new_palette
@@ -867,26 +1022,26 @@ impl Studio {
                                 .map(|(s, _)| s.as_str())
                                 .unwrap_or("DemoKit"),
                         );
-                        if ui.button("Choose XMC…").outline().clicked() {
+                        if ui.button(tr("Choose XMC…")).outline().clicked() {
                             self.pick(ui, Picker::Palette);
                         }
                     });
                 }
                 ui.row().gap(12).children(|ui| {
                     ui.column().w_fill().children(|ui| {
-                        ui.text("Width");
+                        ui.text(tr("Width"));
                         ui.number_input(&mut self.new_width, 1..=16384)
-                            .aria_label("Width");
+                            .aria_label(tr("Width"));
                     });
                     ui.column().w_fill().children(|ui| {
-                        ui.text("Height");
+                        ui.text(tr("Height"));
                         ui.number_input(&mut self.new_height, 1..=16384)
-                            .aria_label("Height");
+                            .aria_label(tr("Height"));
                     });
                     ui.column().w_fill().children(|ui| {
-                        ui.text("Font types");
+                        ui.text(tr("Font types"));
                         ui.number_input(&mut self.new_font_slots, 1..=255)
-                            .aria_label("Font types");
+                            .aria_label(tr("Font types"));
                     });
                 });
                 dialog_buttons(ui, "Choose parent folder…")
@@ -915,6 +1070,7 @@ impl Studio {
     fn modal_open(&self) -> bool {
         self.pending.is_some()
             || self.new_dialog
+            || self.choosing_save_format
             || self.remove_screen
             || self.new_screen.is_some()
             || self.raw.is_some()
@@ -932,16 +1088,16 @@ impl Studio {
             self.pick(ui, Picker::Open);
         } else if self.project.is_some() {
             if pressed('s') {
-                self.save_after_edit = Some(false);
+                self.save_after_edit = true;
             } else if ui.shortcut_pressed(Shortcut::command('s').shift()) {
-                self.save_after_edit = Some(true);
+                self.choosing_save_format = true;
             } else if pressed('e') {
                 self.export_after_edit = Some(export::Scope::All);
             } else if pressed('z') {
                 self.undo(false);
             } else if pressed('y') || ui.shortcut_pressed(Shortcut::command('z').shift()) {
                 self.undo(true);
-            } else if self.page == Page::Design {
+            } else if self.page == Page::Design && self.settings_tab.is_none() {
                 if pressed('c') {
                     self.widget_action(design::WidgetAction::Copy);
                 } else if pressed('x') {
@@ -957,27 +1113,30 @@ impl Studio {
 }
 
 fn panel_heading(ui: &mut Ui<'_>, icon: IconName, title: &str) {
+    let tr = translator(ui);
     let accent = ui.theme().accent;
     ui.row().items_center().gap(7).children(|ui| {
         ui.icon(icon).size(16).text_color(accent);
-        ui.heading(title).text_size(15);
+        ui.heading(tr(title)).text_size(15);
     });
 }
 
 fn dialog_buttons(ui: &mut Ui<'_>, accept: &str) -> (bool, bool) {
+    let tr = translator(ui);
     ui.row().gap(8).children(|ui| {
         (
-            ui.button(accept).primary().clicked(),
-            ui.button("Cancel").outline().clicked(),
+            ui.button(tr(accept)).primary().clicked(),
+            ui.button(tr("Cancel")).outline().clicked(),
         )
     })
 }
 
 fn json_dialog(ui: &mut Ui<'_>, title: &str, text: &mut String) -> (bool, bool) {
+    let tr = translator(ui);
     ui.open_dialog(title);
     let (accept, cancel) = ui
         .dialog(title)
-        .title(title)
+        .title(tr(title))
         .children(|ui| {
             ui.textarea(text).multiline(14).aria_label(title);
             dialog_buttons(ui, "Apply JSON")
@@ -1038,6 +1197,7 @@ fn set_window_icons(ui: &mut Ui<'_>) {
 
 impl App for Studio {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        let tr = translator(ui);
         #[cfg(windows)]
         set_window_icons(ui);
         self.finish_picker(ui);
@@ -1056,7 +1216,7 @@ impl App for Studio {
             if self.last_autosave.elapsed() >= interval {
                 self.last_autosave = Instant::now();
                 if self.dirty() && !modal {
-                    self.save_after_edit = Some(false);
+                    self.save_after_edit = true;
                 }
             }
             ui.request_repaint_after(interval.saturating_sub(self.last_autosave.elapsed()));
@@ -1067,12 +1227,13 @@ impl App for Studio {
             .children(|ui| {
                 self.toolbar(ui);
                 ui.column().fill().children(|ui| {
-                    if self.project.is_some() {
+                    if let Some(tab) = self.settings_tab {
+                        self.settings(ui, tab);
+                    } else if self.project.is_some() {
                         match self.page {
                             Page::Design => self.design(ui),
                             Page::Resources => self.resources(ui),
                             Page::Languages => self.languages(ui),
-                            Page::Settings => self.settings(ui),
                         }
                     } else {
                         self.welcome(ui);
@@ -1099,11 +1260,13 @@ impl App for Studio {
                             } else {
                                 theme.accent
                             });
-                            ui.text(&self.status).text_sm().text_color(if self.error {
-                                theme.danger
-                            } else {
-                                theme.muted_foreground
-                            });
+                            ui.text(tr(&self.status))
+                                .text_sm()
+                                .text_color(if self.error {
+                                    theme.danger
+                                } else {
+                                    theme.muted_foreground
+                                });
                         });
                 }
             });
@@ -1116,12 +1279,8 @@ impl App for Studio {
             return;
         }
         // Wait for the focused CPUI field to apply all input in this frame.
-        if let Some(copy) = self.save_after_edit.take() {
-            if copy {
-                self.pick(ui, Picker::SaveAs);
-            } else {
-                self.save(None);
-            }
+        if std::mem::take(&mut self.save_after_edit) {
+            self.save(None);
         }
         if let Some(scope) = self.export_after_edit.take() {
             self.pick(ui, Picker::Export(scope));
@@ -1162,7 +1321,7 @@ mod tests {
         studio.preferences.file = Some(prefs_file.clone());
         assert_eq!(studio.preferences.theme, InterfaceTheme::Dark);
         let mut h = Harness::with(Setup::new().size(860, 560), studio);
-        let (light, dark) = editor_themes();
+        let (light, dark) = editor_themes(h.app.preferences.accent);
         h.ctx.set_themes(light, dark);
         h.ctx.set_appearance(cpui::Appearance::Dark);
         h.settle();
@@ -1185,6 +1344,140 @@ mod tests {
         assert_eq!(saved.theme, InterfaceTheme::Dark);
         assert!(!h.app.dirty());
         assert_eq!(fs::read(db)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn system_appearance_tracks_os_changes_and_keeps_the_selected_accent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        let mut studio = Studio::new();
+        studio.preferences = Preferences {
+            file: Some(path.clone()),
+            ..Default::default()
+        };
+        let mut h = Harness::with(Setup::new().size(860, 560), studio);
+        h.ctx.set_appearance(cpui::Appearance::Dark);
+        h.click(Role::Button, "Settings");
+        h.click(Role::RadioButton, "Follow system");
+        h.click(Role::RadioButton, "Purple");
+        let saved: Preferences = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(saved.theme, InterfaceTheme::System);
+        assert_eq!(saved.accent, AccentColor::Purple);
+        let (light, dark) = editor_themes(saved.accent);
+        assert_eq!(h.ctx.appearance(), cpui::Appearance::System);
+        for (system_dark, expected) in [(false, light), (true, dark)] {
+            h.ctx.set_system_dark(system_dark);
+            h.settle();
+            assert_eq!(h.ctx.theme().accent, expected.accent);
+            assert_eq!(h.ctx.theme().background, expected.background);
+        }
+        h.click(Role::Button, "Switch to light theme");
+        h.settle();
+        assert_eq!(h.ctx.appearance(), cpui::Appearance::Light);
+        assert_eq!(h.ctx.theme().accent, light.accent);
+        assert!(!h.app.dirty());
+        Ok(())
+    }
+
+    #[test]
+    fn general_settings_are_available_before_open_and_preserve_the_workspace() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let prefs_file = dir.path().join("settings.json");
+        let project = Project::create(&dir.path().join("Camera.sqlite"), "Camera", 320, 240)?;
+        let project_path = project.manifest_path.clone();
+        let mut studio = Studio::new();
+        studio.preferences = Preferences {
+            file: Some(prefs_file.clone()),
+            recent: vec![project_path.clone()],
+            ..Default::default()
+        };
+        let mut h = Harness::with(Setup::new().size(860, 560), studio);
+        h.click(Role::Button, "Settings");
+        assert!(h.find(Role::RadioButton, "Display & project").is_none());
+        h.click(Role::CheckBox, "Open the last project on startup");
+        h.click(Role::RadioButton, "Light");
+        let saved: Preferences = serde_json::from_slice(&fs::read(&prefs_file)?)?;
+        assert!(saved.reopen_last);
+        assert_eq!(saved.theme, InterfaceTheme::Light);
+        h.click(Role::Button, "Clear recent list");
+        let saved: Preferences = serde_json::from_slice(&fs::read(&prefs_file)?)?;
+        assert!(saved.recent.is_empty());
+        assert!(project_path.is_file());
+        h.click(Role::Button, "Back");
+        h.get(Role::Button, "Create project…");
+        h.app.replace(project);
+        h.settle();
+        h.click(Role::RadioButton, "Resources");
+        h.click(Role::Button, "Settings");
+        h.click(Role::RadioButton, "Dark");
+        assert!(!h.app.dirty());
+        h.click(Role::Button, "Back");
+        h.get(Role::Button, "Import files…");
+        Ok(())
+    }
+
+    #[test]
+    fn settings_language_switches_live_and_about_works_without_a_project() -> Result<()> {
+        use sportcam_builder::interface_language::InterfaceLanguage;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("prefs.json");
+        let mut studio = Studio::new();
+        studio.preferences = serde_json::from_str(r#"{"undo_limit":32}"#)?;
+        studio.preferences.file = Some(path.clone());
+        let mut h = Harness::with(Setup::new().size(860, 560), studio);
+        h.click(Role::Button, "Settings");
+        assert!(h.find(Role::RadioButton, "Language").is_none());
+        h.click(Role::RadioButton, "简体中文");
+        h.settle();
+        assert_eq!(h.ctx.locale(), cpui::Locale::zh_cn());
+        let saved: Preferences = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(saved.language, InterfaceLanguage::Chinese);
+        assert_eq!(saved.undo_limit, 32);
+        h.click(Role::RadioButton, "关于");
+        h.get(Role::Button, "检查更新");
+        assert!(h.find(Role::Button, "复制链接").is_none());
+        h.click(Role::Button, "返回");
+        h.get(Role::Button, "打开工程…");
+
+        let project = Project::create(&dir.path().join("Camera.sqlite"), "Camera", 320, 240)?;
+        let translations = project.language.clone();
+        h.app.replace(project);
+        h.settle();
+        h.get(Role::RadioButton, "设计");
+        h.click(Role::RadioButton, "语言表");
+        h.get(Role::Button, "导出 Excel…");
+        h.click(Role::Button, "设置");
+        h.click(Role::RadioButton, "English");
+        h.settle();
+        h.click(Role::Button, "Back");
+        h.get(Role::Button, "Export Excel…");
+        assert_eq!(h.ctx.locale(), cpui::Locale::en());
+        assert_eq!(h.app.project.as_ref().unwrap().language, translations);
+        assert!(!h.app.dirty());
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_the_last_project_is_opt_in_and_an_explicit_path_takes_priority() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first =
+            Project::create(&dir.path().join("First.sqlite"), "First", 320, 240)?.manifest_path;
+        let second =
+            Project::create(&dir.path().join("Second.sqlite"), "Second", 320, 240)?.manifest_path;
+        let mut studio = Studio::new();
+        studio.preferences = Preferences {
+            file: Some(dir.path().join("settings.json")),
+            recent: vec![first.clone()],
+            ..Default::default()
+        };
+        studio.open_at_startup(None);
+        assert!(studio.project.is_none());
+        studio.preferences.reopen_last = true;
+        studio.open_at_startup(None);
+        assert_eq!(studio.project.as_ref().unwrap().manifest_path, first);
+        studio.open_at_startup(Some(second.clone()));
+        assert_eq!(studio.project.as_ref().unwrap().manifest_path, second);
         Ok(())
     }
 
@@ -1652,6 +1945,7 @@ mod tests {
         };
         let mut h = Harness::with(Setup::new().size(1360, 850), studio);
         h.click(Role::Button, "Create project…");
+        h.click(Role::RadioButton, "LVGL 9.6");
         let (id, _) = h
             .click(Role::Button, "Choose parent folder…")
             .file_dialog
@@ -1659,7 +1953,12 @@ mod tests {
         h.ctx.input.file_dialog = Some((id, vec![temp.path().to_owned()]));
         h.frame();
         let original = temp.path().join("CameraUI.sqlite");
-        assert!(original.exists());
+        assert_eq!(
+            Project::open(&original).unwrap().lvgl_version().unwrap(),
+            LvglVersion::V9_6
+        );
+        assert!(h.find(Role::Button, "Color picker").is_none());
+        h.get(Role::Button, "Scale");
         h.double_click(Role::Button, "Label");
         h.shortcut(Shortcut::command('s'));
         assert_eq!(
@@ -1667,13 +1966,46 @@ mod tests {
             "lv_label"
         );
         assert!(h.find(Role::Dialog, "New project").is_none());
-        let (id, _) = h.click(Role::Button, "Save as…").file_dialog.unwrap();
+        h.click(Role::Button, "Save as…");
+        let (id, picker) = h
+            .click(Role::Button, "Directory project (.lvglp)")
+            .file_dialog
+            .unwrap();
+        assert_eq!(picker.file_name.as_deref(), Some("CameraUI-copy.lvglp"));
         let copy = temp.path().join("copy/CameraUI.lvglp");
-        h.ctx.input.file_dialog = Some((id, vec![copy.clone()]));
+        h.ctx.input.file_dialog = Some((id, vec![copy.with_extension("")]));
         h.frame();
         assert_eq!(
             h.app.project.as_ref().unwrap().manifest_path,
             copy.canonicalize().unwrap()
+        );
+        h.shortcut(Shortcut::command('s').shift());
+        h.click(Role::Button, "Cancel");
+        assert_eq!(
+            h.app.project.as_ref().unwrap().manifest_path,
+            copy.canonicalize().unwrap()
+        );
+        h.shortcut(Shortcut::command('s').shift());
+        let (id, picker) = h
+            .click(Role::Button, "SQLite single file (.sqlite)")
+            .file_dialog
+            .unwrap();
+        assert_eq!(picker.file_name.as_deref(), Some("CameraUI-copy.sqlite"));
+        let database = temp.path().join("portable.sqlite");
+        h.ctx.input.file_dialog = Some((id, vec![database.with_extension("")]));
+        h.frame();
+        assert_eq!(
+            h.app.project.as_ref().unwrap().manifest_path,
+            database.canonicalize().unwrap()
+        );
+        assert_eq!(&fs::read(&database).unwrap()[..16], b"SQLite format 3\0");
+        assert_eq!(
+            Project::open(&database).unwrap().screens[0].data["widgets"][0]["class"],
+            "lv_label"
+        );
+        assert_eq!(
+            Project::open(&database).unwrap().lvgl_version().unwrap(),
+            LvglVersion::V9_6
         );
         let (id, _) = h.shortcut(Shortcut::command('o')).file_dialog.unwrap();
         h.ctx.input.file_dialog = Some((id, vec![original.clone()]));

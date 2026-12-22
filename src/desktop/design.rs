@@ -1,6 +1,7 @@
 use super::{Page, Studio, inspector};
 use cpui::{Bitmap, IconName, Response, TreeUi, Ui};
 use serde_json::Value;
+use sportcam_builder::interface_language::translator;
 use sportcam_builder::{canvas::ToolboxWidget, editing};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -65,17 +66,18 @@ impl Studio {
     }
 
     fn compact_dock(&mut self, ui: &mut Ui<'_>) {
+        let tr = translator(ui);
         let mut panel = ui.local("compact-dock-tab", || SidePanel::Widgets);
         let surface = ui.theme().surface;
         ui.column().fill().bg(surface).children(|ui| {
             ui.row().w_fill().p(8).children(|ui| {
                 ui.segmented(&mut panel)
                     .small()
-                    .aria_label("Design panels")
+                    .aria_label(tr("Design panels"))
                     .children(|tabs| {
-                        tabs.item(SidePanel::Widgets, "Widgets");
-                        tabs.item(SidePanel::Layers, "Layers");
-                        tabs.item(SidePanel::Inspector, "Inspector");
+                        tabs.item(SidePanel::Widgets, tr("Widgets"));
+                        tabs.item(SidePanel::Layers, tr("Layers"));
+                        tabs.item(SidePanel::Inspector, tr("Inspector"));
                     });
             });
             ui.separator();
@@ -89,14 +91,19 @@ impl Studio {
     }
 
     fn toolbox(&mut self, ui: &mut Ui<'_>) {
+        let tr = translator(ui);
         let surface = ui.theme().surface;
         ui.column().fill().bg(surface).p(10).gap(8).children(|ui| {
             super::panel_heading(ui, IconName::Modules, "Widget box");
             ui.text_input(&mut self.widget_filter)
                 .icon(IconName::Search)
-                .placeholder("Filter widgets")
-                .aria_label("Filter widgets");
+                .placeholder(tr("Filter widgets"))
+                .aria_label(tr("Filter widgets"));
             let query = self.widget_filter.trim().to_lowercase();
+            let modern = self
+                .project
+                .as_ref()
+                .is_some_and(|p| p.lvgl_version().ok() == Some(super::LvglVersion::V9_6));
             let can_add = !self.canvas.is_running()
                 && self
                     .project
@@ -106,25 +113,35 @@ impl Studio {
                 for (index, group) in ["Display", "Input", "Layout"].into_iter().enumerate() {
                     let mut widgets = editing::WIDGETS
                         .iter()
+                        .chain(if modern {
+                            sportcam_builder::widget_catalog::LVGL96_ONLY
+                        } else {
+                            &[]
+                        })
                         .copied()
                         .filter(|&(class, name)| {
                             let section = match class {
                                 "lv_tileview" | "lv_win" | "lv_cont" | "lv_page" | "lv_tabview"
-                                | "lv_list" | "lv_table" => "Layout",
+                                | "lv_list" | "lv_table" | "lv_menu" => "Layout",
                                 "lv_btn" | "lv_btnmatrix" | "lv_imgbtn" | "lv_textarea"
                                 | "lv_checkbox" | "lv_cpicker" | "lv_dropdown" | "lv_kb"
                                 | "lv_roller" | "lv_slider" | "lv_spinbox" | "lv_switch" => "Input",
                                 _ => "Display",
                             };
-                            section == group
-                                && (name.to_lowercase().contains(&query) || class.contains(&query))
+                            (!modern
+                                || sportcam_builder::widget_catalog::lvgl96_constructor(class)
+                                    .is_some())
+                                && section == group
+                                && (name.to_lowercase().contains(&query)
+                                    || tr(name).to_lowercase().contains(&query)
+                                    || class.contains(&query))
                         })
                         .peekable();
                     if widgets.peek().is_some() {
                         let searching = !query.is_empty();
                         let mut expanded = self.toolbox_open[index];
                         ui.key((group, query.as_str()), |ui| {
-                            let section = ui.collapsible(group);
+                            let section = ui.collapsible(tr(group));
                             let section = if searching {
                                 section.default_open(true)
                             } else {
@@ -154,27 +171,37 @@ impl Studio {
                 ];
                 let mut matches = newer
                     .iter()
+                    .filter(|(_, class)| {
+                        !modern
+                            || sportcam_builder::widget_catalog::lvgl96_constructor(class).is_none()
+                    })
                     .filter(|(name, class)| {
-                        name.to_lowercase().contains(&query) || class.contains(&query)
+                        name.to_lowercase().contains(&query)
+                            || tr(name).to_lowercase().contains(&query)
+                            || class.contains(&query)
                     })
                     .peekable();
                 if matches.peek().is_some() {
                     ui.key(("newer widgets", query.as_str()), |ui| {
-                        ui.collapsible("Requires newer LVGL")
-                            .default_open(!query.is_empty())
-                            .children(|ui| {
-                                for (name, class) in matches {
-                                    ui.text(format_args!("{name} ({class})")).muted();
-                                }
-                            });
+                        ui.collapsible(tr(if modern {
+                            "Unavailable in this editor"
+                        } else {
+                            "Requires newer LVGL"
+                        }))
+                        .default_open(!query.is_empty())
+                        .children(|ui| {
+                            for (name, class) in matches {
+                                ui.text(format_args!("{} ({class})", tr(name))).muted();
+                            }
+                        });
                     });
                 }
             });
-            ui.checkbox(&mut self.as_child, "Add inside selection");
+            ui.checkbox(&mut self.as_child, tr("Add inside selection"));
             ui.separator();
             ui.row().gap(4).children(|ui| {
                 for (kind, label) in ["Images", "Fonts"].into_iter().enumerate() {
-                    if ui.button(label).small().clicked() {
+                    if ui.button(tr(label)).small().clicked() {
                         self.asset_kind = kind;
                         self.asset_selection = super::library::ResourceSelection::single(0);
                         self.page = Page::Resources;
@@ -185,12 +212,16 @@ impl Studio {
     }
 
     fn tool_button(&mut self, ui: &mut Ui<'_>, class: &'static str, name: &str, can_add: bool) {
+        let tr = translator(ui);
         let picture: cpui::IconSource = match class {
+            "lv_menu" => widget_icon("lv_list").into(),
+            "lv_scale" => widget_icon("lv_lmeter").into(),
             "lv_canvas" => IconName::Brush.into(),
             "lv_tileview" => IconName::Modules.into(),
             "lv_win" => IconName::FloatingWindow.into(),
             _ => widget_icon(class).into(),
         };
+        let name = tr(name);
         let button = ui.button(name);
         let button = if self.selected_tool == Some(class) {
             button.primary()
@@ -200,7 +231,8 @@ impl Studio {
         .icon(picture.clone())
         .disabled(!can_add)
         .tooltip(format_args!(
-            "Select {name}. Double-click to add, or drag onto the canvas."
+            "{name} · {}",
+            tr("Double-click to add, or drag onto the canvas.")
         ))
         .response();
         if can_add && ui.drag_source(&button, || ToolboxWidget { class }) {
@@ -218,14 +250,15 @@ impl Studio {
     }
 
     fn scene_tree(&mut self, ui: &mut Ui<'_>) {
+        let tr = translator(ui);
         let surface = ui.theme().surface;
         ui.column().fill().bg(surface).p(10).gap(5).children(|ui| {
             ui.row().w_fill().gap(4).children(|ui| {
                 super::panel_heading(ui, IconName::Monitor, "Screens");
                 ui.spacer();
                 let add = ui
-                    .button("Add screen")
-                    .tooltip("Add screen")
+                    .button(tr("Add screen"))
+                    .tooltip(tr("Add screen"))
                     .icon(IconName::Plus)
                     .icon_only()
                     .small()
@@ -234,8 +267,8 @@ impl Studio {
                     self.new_screen = Some(String::new());
                 }
                 let remove = ui
-                    .button("Unregister selected screen")
-                    .tooltip("Unregister selected screen")
+                    .button(tr("Unregister selected screen"))
+                    .tooltip(tr("Unregister selected screen"))
                     .icon(IconName::Minus)
                     .icon_only()
                     .small()
@@ -256,7 +289,7 @@ impl Studio {
                 .select(&mut self.screen, &screens)
                 .w_fill()
                 .small()
-                .aria_label("Current screen")
+                .aria_label(tr("Current screen"))
                 .changed()
             {
                 self.clear_selection();
@@ -331,6 +364,7 @@ impl Studio {
     }
 
     fn design_canvas(&mut self, ui: &mut Ui<'_>) {
+        let tr = translator(ui);
         ui.column().fill().p(8).gap(6).children(|ui| {
             ui.row().w_fill().items_center().gap(4).children(|ui| {
                 if let Some(screen) = self
@@ -344,11 +378,11 @@ impl Studio {
                         .truncate();
                 }
                 if ui
-                    .button(if self.preview {
+                    .button(tr(if self.preview {
                         "Back to design"
                     } else {
                         "Canvas only"
-                    })
+                    }))
                     .icon(IconName::Expand)
                     .ghost()
                     .small()
@@ -382,12 +416,12 @@ impl Studio {
                         ),
                     ] {
                         if ui
-                            .button(label)
+                            .button(tr(label))
                             .icon(icon)
                             .icon_only()
                             .ghost()
                             .small()
-                            .tooltip(format_args!("{label} ({hint})"))
+                            .tooltip(format_args!("{} ({hint})", tr(label)))
                             .disabled(!enabled)
                             .clicked()
                         {
@@ -397,10 +431,10 @@ impl Studio {
                 }
                 ui.vertical_separator();
                 if ui
-                    .button("Undo")
+                    .button(tr("Undo"))
                     .icon(IconName::Undo)
                     .icon_only()
-                    .tooltip("Undo (Ctrl+Z)")
+                    .tooltip(tr("Undo (Ctrl+Z)"))
                     .ghost()
                     .small()
                     .disabled(self.current == 0)
@@ -409,10 +443,10 @@ impl Studio {
                     self.undo(false);
                 }
                 if ui
-                    .button("Redo")
+                    .button(tr("Redo"))
                     .icon(IconName::Redo)
                     .icon_only()
-                    .tooltip("Redo (Ctrl+Y)")
+                    .tooltip(tr("Redo (Ctrl+Y)"))
                     .ghost()
                     .small()
                     .disabled(self.current + 1 >= self.history.len())
@@ -436,11 +470,13 @@ impl Studio {
     }
 
     fn inspector(&mut self, ui: &mut Ui<'_>) {
+        let tr = translator(ui);
         let Some(project) = &mut self.project else {
             return;
         };
+        let modern = project.lvgl_version().ok() == Some(super::LvglVersion::V9_6);
         let Some(screen) = project.screens.get_mut(self.screen) else {
-            ui.text("Add a screen to start editing.");
+            ui.text(tr("Add a screen to start editing."));
             return;
         };
         if self
@@ -461,10 +497,10 @@ impl Studio {
                 if self.selection.is_some() {
                     ui.segmented(&mut self.show_styles)
                         .small()
-                        .aria_label("Inspector view")
+                        .aria_label(tr("Inspector view"))
                         .children(|tabs| {
-                            tabs.item(false, "Properties").icon(IconName::Settings);
-                            tabs.item(true, "Styles").icon(IconName::Brush);
+                            tabs.item(false, tr("Properties")).icon(IconName::Settings);
+                            tabs.item(true, tr("Styles")).icon(IconName::Brush);
                         });
                     if self.show_styles {
                         edited |= inspector::styles(
@@ -524,12 +560,13 @@ impl Studio {
                         ui,
                         node,
                         font_type_count,
+                        modern,
                         &project.manifest["images"],
                     );
                 }
                 let canvas_buffer = node["class"] == "lv_canvas";
                 if let Some(g) = node.get_mut("geometry").and_then(Value::as_object_mut) {
-                    ui.collapsible("Geometry")
+                    ui.collapsible(tr("Geometry"))
                         .default_open(true)
                         .children(|ui| {
                             for key in ["x", "y", "width", "height"] {
@@ -557,7 +594,7 @@ impl Studio {
                             }
                         });
                 }
-                if ui.button("Edit all properties…").small().clicked() {
+                if ui.button(tr("Edit all properties…")).small().clicked() {
                     self.raw = Some((
                         self.screen,
                         self.selection.clone(),
@@ -573,7 +610,7 @@ impl Studio {
                     ("Lower", WidgetAction::Reorder(-1)),
                     ("Raise", WidgetAction::Reorder(1)),
                 ] {
-                    if ui.button(label).small().clicked() {
+                    if ui.button(tr(label)).small().clicked() {
                         self.widget_action(action);
                     }
                 }
@@ -591,6 +628,7 @@ impl Studio {
         if self.canvas.is_running() {
             return;
         }
+        let version = project.lvgl_version().unwrap_or_default();
         let Some(screen) = project.screens.get_mut(self.screen) else {
             return;
         };
@@ -645,7 +683,33 @@ impl Studio {
                     WidgetAction::PasteSibling => insertion_parent(path, false),
                     _ => parent,
                 };
-                editing::paste(&mut screen.data, target, copy).map(Some)
+                let mut unsupported = None;
+                editing::walk(std::slice::from_ref(copy), &mut |w| {
+                    if let Some(class) = w["class"].as_str() {
+                        let supported = match version {
+                            super::LvglVersion::V9_6 => {
+                                sportcam_builder::widget_catalog::lvgl96_constructor(class)
+                                    .is_some()
+                            }
+                            super::LvglVersion::V7 => {
+                                !sportcam_builder::widget_catalog::LVGL96_ONLY
+                                    .iter()
+                                    .any(|(c, _)| *c == class)
+                            }
+                        };
+                        if !supported {
+                            unsupported = Some(class);
+                        }
+                    }
+                });
+                if let Some(class) = unsupported {
+                    Err(anyhow::anyhow!(
+                        "{class} is unavailable for LVGL {}",
+                        version.as_str()
+                    ))
+                } else {
+                    editing::paste(&mut screen.data, target, copy).map(Some)
+                }
             }
             WidgetAction::Duplicate => editing::duplicate(&mut screen.data, path).map(Some),
             WidgetAction::Remove => editing::remove(&mut screen.data, path).map(|()| None),
@@ -761,6 +825,7 @@ impl LayerTreeDrag {
         locked: bool,
         parent_locked: bool,
     ) {
+        let tr = translator(ui);
         use editing::Placement;
         if !self.editing {
             return;
@@ -770,10 +835,10 @@ impl LayerTreeDrag {
         }
         let command = ui.context_menu(response).children(|ui| {
             if !path.is_empty() {
-                if ui.menu_item("Copy").clicked() {
+                if ui.menu_item(tr("Copy")).clicked() {
                     return Some(WidgetAction::Copy);
                 }
-                if ui.menu_item("Cut").disabled(locked).clicked() {
+                if ui.menu_item(tr("Cut")).disabled(locked).clicked() {
                     return Some(WidgetAction::Cut);
                 }
                 ui.menu_separator();
@@ -784,7 +849,7 @@ impl LayerTreeDrag {
                 "Paste inside"
             };
             if ui
-                .menu_item(label)
+                .menu_item(tr(label))
                 .disabled(!self.can_paste || locked)
                 .clicked()
             {
@@ -792,7 +857,7 @@ impl LayerTreeDrag {
             }
             if !path.is_empty()
                 && ui
-                    .menu_item("Paste as sibling")
+                    .menu_item(tr("Paste as sibling"))
                     .disabled(!self.can_paste || parent_locked)
                     .clicked()
             {
@@ -836,7 +901,7 @@ impl LayerTreeDrag {
             self.movement = Some((source.path, path.to_vec(), placement));
         } else {
             ui.drag_preview(|ui| {
-                ui.text(format_args!("{label} {name}"));
+                ui.text(format_args!("{} {name}", tr(label)));
             });
         }
     }

@@ -1,3 +1,4 @@
+use crate::interface_language::translator;
 use crate::project::Project;
 use cpui::{Color, CursorIcon, Font, Key, Rect, Sizing, Ui};
 use serde_json::Value;
@@ -394,6 +395,7 @@ impl Canvas {
         screen: usize,
         selected: &mut Option<Vec<usize>>,
     ) -> bool {
+        let tr = translator(ui);
         self.light_workspace = !ui.theme().is_dark();
         self.drop_outline = None;
         let Some(current) = project.screens.get(screen) else {
@@ -416,7 +418,7 @@ impl Canvas {
             .children(|ui| {
                 let running = self.preview.is_some();
                 if ui
-                    .button(if running { "Stop" } else { "Run" })
+                    .button(tr(if running { "Stop" } else { "Run" }))
                     .icon(if running {
                         cpui::IconName::Stop
                     } else {
@@ -424,33 +426,33 @@ impl Canvas {
                     })
                     .outline()
                     .small()
-                    .tooltip("Try controls in this screen")
+                    .tooltip(tr("Try controls in this screen"))
                     .clicked()
                 {
                     self.drag = None;
                     self.preview = (!running).then(Preview::default);
                 }
                 if ui
-                    .button("Fit")
+                    .button(tr("Fit"))
                     .small()
-                    .tooltip("Fit and center the screen")
+                    .tooltip(tr("Fit and center the screen"))
                     .clicked()
                 {
                     self.zoom = None;
                     self.pan = Point::default();
                 }
-                if ui.button("−").small().tooltip("Zoom out").clicked() {
+                if ui.button("−").small().tooltip(tr("Zoom out")).clicked() {
                     self.zoom = Some((scale / 1.25).clamp(0.005, 8.0));
                 }
                 if ui
                     .button(format!("{:.0}%", scale * 100.0))
                     .small()
-                    .tooltip("Show at 100%")
+                    .tooltip(tr("Show at 100%"))
                     .clicked()
                 {
                     self.zoom = Some(1.0);
                 }
-                if ui.button("+").small().tooltip("Zoom in").clicked() {
+                if ui.button("+").small().tooltip(tr("Zoom in")).clicked() {
                     self.zoom = Some((scale * 1.25).clamp(0.005, 8.0));
                 }
                 ui.text(format!("{} × {}", size.x, size.y)).muted();
@@ -465,7 +467,7 @@ impl Canvas {
                 if !options.is_empty() {
                     ui.select(&mut self.language, &options)
                         .small()
-                        .aria_label("Preview language");
+                        .aria_label(tr("Preview language"));
                 }
             });
 
@@ -474,7 +476,7 @@ impl Canvas {
             .opaque()
             .track_pointer()
             .keys(&[Key::Escape])
-            .aria_label("Screen canvas");
+            .aria_label(tr("Screen canvas"));
         let response = if self.preview.is_some() {
             area.ime()
         } else {

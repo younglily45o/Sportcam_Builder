@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use sportcam_builder::interface_language::InterfaceLanguage;
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -8,6 +9,7 @@ use std::{
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum InterfaceTheme {
+    System,
     Light,
     #[default]
     Dark,
@@ -16,10 +18,21 @@ pub(super) enum InterfaceTheme {
 impl From<InterfaceTheme> for cpui::Appearance {
     fn from(theme: InterfaceTheme) -> Self {
         match theme {
+            InterfaceTheme::System => Self::System,
             InterfaceTheme::Light => Self::Light,
             InterfaceTheme::Dark => Self::Dark,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum AccentColor {
+    #[default]
+    Blue,
+    Green,
+    Purple,
+    Orange,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -28,7 +41,10 @@ pub(super) struct Preferences {
     #[serde(skip)]
     pub(super) file: Option<PathBuf>,
     pub theme: InterfaceTheme,
+    pub accent: AccentColor,
+    pub language: InterfaceLanguage,
     pub recent: Vec<PathBuf>,
+    pub reopen_last: bool,
     pub autosave_minutes: u8,
     pub undo_limit: usize,
 }
@@ -37,7 +53,10 @@ impl Default for Preferences {
         Self {
             file: None,
             theme: InterfaceTheme::default(),
+            accent: AccentColor::default(),
+            language: InterfaceLanguage::default(),
             recent: vec![],
+            reopen_last: false,
             autosave_minutes: 0,
             undo_limit: 24,
         }
