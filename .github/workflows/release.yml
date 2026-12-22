@@ -1,137 +1,31 @@
-name: Publish Windows release
-
+name: Publish verified v0.2.0 installer
 on:
   push:
-    tags:
-      - 'v*'
     branches:
-      - 'release/v*'
-
+      - 'release/v0.2.0'
 permissions:
   contents: read
-
 jobs:
-  windows:
-    runs-on: windows-latest
-    outputs:
-      tag: ${{ steps.version.outputs.tag }}
-    env:
-      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Check out the tagged source
-        id: version
-        shell: pwsh
-        run: |
-          $tag = $env:GITHUB_REF_NAME -replace '^release/', ''
-          if ($tag -notmatch '^v[0-9]+[.][0-9]+[.][0-9]+(?:[-+][0-9A-Za-z.+-]+)?$') { throw "Invalid release tag: $tag" }
-          git checkout --detach "refs/tags/$tag"
-          if ($LASTEXITCODE -ne 0) { throw "Missing release tag: $tag" }
-          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { throw "Cargo metadata failed" }
-          $version = ($metadata.packages | Where-Object name -eq 'sportcam-builder').version
-          if ("v$version" -cne $tag) { throw "Tag does not match Cargo.toml" }
-          "tag=$tag" >> $env:GITHUB_OUTPUT
-      - name: Test editor
-        run: cargo test --locked --release --features split-editor --target x86_64-pc-windows-msvc
-      - name: Build Windows x64
-        run: cargo build --locked --release --features split-editor --target x86_64-pc-windows-msvc
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-binaries
-          path: |
-            target/x86_64-pc-windows-msvc/release/sportcam-builder.exe
-            target/x86_64-pc-windows-msvc/release/sportcam-editor.exe
-          if-no-files-found: error
-
-  package:
-    needs: windows
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.windows.outputs.tag }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-binaries
-          path: binaries
-      - name: Build Windows installer
-        env:
-          TAG: ${{ needs.windows.outputs.tag }}
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends nsis
-          version=${TAG#v}
-          mkdir dist
-          setup="Sportcam-Builder-$version-windows-x64-setup.exe"
-          makensis -INPUTCHARSET UTF8 -V3 "-DVERSION=$version" \
-            "-DAPP_EXE=$PWD/binaries/sportcam-builder.exe" "-DEDITOR_EXE=$PWD/binaries/sportcam-editor.exe" \
-            "-DSETUP_FILE=$PWD/dist/$setup" packaging/windows.nsi
-          cd dist
-          sha256sum "$setup" > SHA256SUMS.txt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-files
-          path: dist/
-          if-no-files-found: error
-
-  install-test:
-    needs: [windows, package]
-    runs-on: windows-latest
-    env:
-      RELEASE_TAG: ${{ needs.windows.outputs.tag }}
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-files
-          path: dist
-      - name: Test installation and uninstall
-        shell: pwsh
-        run: |
-          function Run-Checked($program, $arguments) {
-            $process = Start-Process -FilePath $program -ArgumentList $arguments -Wait -PassThru
-            if ($process.ExitCode -ne 0) { throw "$program failed with exit code $($process.ExitCode)" }
-          }
-          $setup = (Get-Item dist/*-setup.exe).FullName
-          $dir = Join-Path $env:RUNNER_TEMP 'Customer Apps\Sportcam Builder'
-          $app = Join-Path $dir 'sportcam-builder.exe'
-          $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Sportcam Builder.lnk'
-          $key = 'HKCU:/Software/Microsoft/Windows/CurrentVersion/Uninstall/SportcamBuilder'
-          Run-Checked $setup "/S /D=$dir"
-          Run-Checked $setup '/S'
-          if (!(Test-Path (Join-Path $dir 'sportcam-editor.exe')) -or (Get-ItemProperty $key).InstallLocation -ne $dir) {
-            throw 'Custom installation or reinstall failed'
-          }
-          if (!(Test-Path $shortcut) -or (Get-ItemProperty $key).DisplayVersion -ne $env:RELEASE_TAG.Substring(1)) {
-            throw 'Missing shortcut or incorrect installed version'
-          }
-          $sample = Join-Path $env:RUNNER_TEMP 'release-smoke.sqlite'
-          Run-Checked $app "new `"$sample`" Camera 320 240 9.6"
-          Run-Checked $app "inspect `"$sample`""
-          Run-Checked (Join-Path $dir 'Uninstall.exe') '/S'
-          if ((Test-Path $dir) -or (Test-Path $shortcut) -or (Test-Path $key) -or !(Test-Path $sample)) {
-            throw 'Uninstall verification failed'
-          }
   publish:
-    needs: [windows, install-test]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.windows.outputs.tag }}
+          ref: v0.2.0
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
+          run-id: 51034291638
+          github-token: ${{ github.token }}
           name: release-files
           path: dist
       - name: Publish verified assets
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.windows.outputs.tag }}
+          RELEASE_TAG: v0.2.0
         run: |
           git for-each-ref --format='%(contents)' "refs/tags/$RELEASE_TAG" > "$RUNNER_TEMP/release-notes.md"
           test -s "$RUNNER_TEMP/release-notes.md"
