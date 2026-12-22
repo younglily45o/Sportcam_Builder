@@ -11,6 +11,8 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
     steps:
       - uses: actions/checkout@v4
       - name: Check release version
@@ -21,10 +23,8 @@ jobs:
           $version = ($metadata.packages | Where-Object name -eq 'sportcam-builder').version
           if ("v$version" -cne $env:GITHUB_REF_NAME) { throw "Tag does not match Cargo.toml" }
       - name: Test editor
-        run: cargo test --locked --release --features split-editor
+        run: cargo test --locked --release --features split-editor --target x86_64-pc-windows-msvc
       - name: Build Windows x64
-        env:
-          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
         run: cargo build --locked --release --features split-editor --target x86_64-pc-windows-msvc
       - name: Build Windows installer
         shell: pwsh
@@ -93,6 +93,5 @@ jobs:
           cd dist
           sha256sum -c SHA256SUMS.txt
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Sportcam Builder $GITHUB_REF_NAME" --generate-notes \
-            --notes 'Windows x64 用户请下载下方的 `*-setup.exe`，双击安装后从开始菜单打开 Sportcam Builder。支持 LVGL 7 和 LVGL 9.6 工程。' \
+            --title "Sportcam Builder $GITHUB_REF_NAME" --notes-from-tag \
             *-setup.exe SHA256SUMS.txt
