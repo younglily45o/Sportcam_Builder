@@ -1,0 +1,67 @@
+name: Publish Windows release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check release version
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = ($metadata.packages | Where-Object name -eq 'sportcam-builder').version
+          if ("v$version" -cne $env:GITHUB_REF_NAME) { throw "Tag does not match Cargo.toml" }
+      - name: Test editor
+        run: cargo test --locked --release
+      - name: Build Windows x64
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+      - name: Package and smoke-test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $package = "sportcam-builder-$env:GITHUB_REF_NAME-windows-x64.zip"
+          New-Item -Type Directory package,dist | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/sportcam-builder.exe,README.md,assets/CPUI-LICENSE.txt package
+          $sample = Join-Path $env:RUNNER_TEMP 'release-smoke.sqlite'
+          foreach ($arguments in @(@('new',$sample,'Camera','320','240'), @('inspect',$sample))) {
+            $process = Start-Process -FilePath package/sportcam-builder.exe -ArgumentList $arguments -Wait -PassThru -NoNewWindow
+            if ($process.ExitCode -ne 0) { throw "Smoke test failed: $($arguments[0])" }
+          }
+          Compress-Archive -Path package/* -DestinationPath "dist/$package"
+          $hash = (Get-FileHash "dist/$package" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $package" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: dist
+      - name: Publish verified assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Sportcam Builder $GITHUB_REF_NAME" --generate-notes \
+            --notes 'Windows x64：下载下方 ZIP，解压后运行 `sportcam-builder.exe`。SQLite 已内置。可新建单文件工程，也可打开现有的 `.sqlite` 或 `.lvglp` 工程。导出的 C 代码面向联咏 LVGL 7 SDK，固件插件由 SDK 提供。' \
+            *.zip SHA256SUMS.txt
