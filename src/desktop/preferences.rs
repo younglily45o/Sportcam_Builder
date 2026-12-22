@@ -5,11 +5,29 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum InterfaceTheme {
+    Light,
+    #[default]
+    Dark,
+}
+
+impl From<InterfaceTheme> for cpui::Appearance {
+    fn from(theme: InterfaceTheme) -> Self {
+        match theme {
+            InterfaceTheme::Light => Self::Light,
+            InterfaceTheme::Dark => Self::Dark,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Preferences {
     #[serde(skip)]
     pub(super) file: Option<PathBuf>,
+    pub theme: InterfaceTheme,
     pub recent: Vec<PathBuf>,
     pub autosave_minutes: u8,
     pub undo_limit: usize,
@@ -18,6 +36,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             file: None,
+            theme: InterfaceTheme::default(),
             recent: vec![],
             autosave_minutes: 0,
             undo_limit: 24,

@@ -2,13 +2,11 @@ mod design;
 mod inspector;
 mod library;
 mod preferences;
-use preferences::Preferences;
+use preferences::{InterfaceTheme, Preferences};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use cpui::{
-    App, Appearance, Color, FileDialog, FileDialogOutcome, IconName, Options, Shortcut, Theme, Ui,
-};
+use cpui::{App, Color, FileDialog, FileDialogOutcome, IconName, Options, Shortcut, Theme, Ui};
 use serde_json::{Value, json};
 use sportcam_builder::{
     canvas::Canvas,
@@ -116,16 +114,43 @@ pub struct Studio {
     manifest_draft: Option<String>,
 }
 
-pub fn run(initial: Option<PathBuf>) -> Result<()> {
-    let theme = Theme {
-        background: Color::hex(0x171c21),
-        surface: Color::hex(0x20262c),
-        muted: Color::hex(0x2a323a),
-        border: Color::hex(0x3a454f),
-        ..Theme::dark()
-            .with_accent(Color::hex(0x7fc7bc))
+fn editor_themes() -> (Theme, Theme) {
+    let light = Theme {
+        background: Color::hex(0xf1f5f9),
+        surface: Color::hex(0xffffff),
+        foreground: Color::hex(0x17283b),
+        muted_foreground: Color::hex(0x475b70),
+        muted: Color::hex(0xe7eef5),
+        secondary: Color::hex(0xdeebf6),
+        secondary_foreground: Color::hex(0x223b53),
+        border: Color::hex(0xc8d5e1),
+        border_strong: Color::hex(0x8297ae),
+        radius: 6.0,
+        ..Theme::light()
+            .with_accent(Color::hex(0x1766a3))
             .with_font_size(14)
     };
+    let dark = Theme {
+        background: Color::hex(0x111924),
+        foreground: Color::hex(0xe8eff7),
+        surface: Color::hex(0x1a2533),
+        muted_foreground: Color::hex(0xa1b2c6),
+        muted: Color::hex(0x253448),
+        secondary: Color::hex(0x28394c),
+        secondary_foreground: Color::hex(0xdce9f5),
+        border: Color::hex(0x344559),
+        border_strong: Color::hex(0x63809b),
+        radius: 6.0,
+        ..Theme::dark()
+            .with_accent(Color::hex(0x81caff))
+            .with_font_size(14)
+    };
+    (light, dark)
+}
+
+pub fn run(initial: Option<PathBuf>) -> Result<()> {
+    let (light, dark) = editor_themes();
+    let mut studio = Studio::new();
     let pixels =
         image::load_from_memory(include_bytes!("../assets/sportcam-builder.png"))?.into_rgba8();
     let icon = cpui::Bitmap::from_rgba(pixels.width(), pixels.height(), pixels.into_raw())
@@ -134,10 +159,9 @@ pub fn run(initial: Option<PathBuf>) -> Result<()> {
         .icon(icon)
         .size(1360, 850)
         .min_size(860, 560)
-        .appearance(Appearance::Dark)
-        .theme(theme)
+        .appearance(studio.preferences.theme.into())
+        .themes(light, dark)
         .fonts(sportcam_builder::canvas::base_fonts());
-    let mut studio = Studio::new();
     if let Some(path) = initial {
         studio.perform(Action::Open(path));
     }
@@ -604,7 +628,33 @@ impl Studio {
                             }
                         }
                     });
-                    ui.spacer();
+                }
+                ui.spacer();
+                let (next, icon, label) = match self.preferences.theme {
+                    InterfaceTheme::Dark => (
+                        InterfaceTheme::Light,
+                        IconName::Sun,
+                        "Switch to light theme",
+                    ),
+                    InterfaceTheme::Light => {
+                        (InterfaceTheme::Dark, IconName::Moon, "Switch to dark theme")
+                    }
+                };
+                if ui
+                    .button(label)
+                    .ghost()
+                    .icon(icon)
+                    .icon_only()
+                    .tooltip(label)
+                    .clicked()
+                {
+                    self.preferences.theme = next;
+                    ui.set_appearance(next.into());
+                    if let Err(e) = self.preferences.save() {
+                        self.fail(e.context("Could not save the interface theme"));
+                    }
+                }
+                if has_project {
                     let close = ui.button("Close project").ghost().icon(IconName::LogOut);
                     let close = if compact {
                         close.icon_only().tooltip("Close project")
@@ -1100,6 +1150,42 @@ impl App for Studio {
 mod tests {
     use super::*;
     use cpui_test::{Harness, Role, Setup};
+
+    #[test]
+    fn toolbar_toggles_theme_in_one_click_and_saves_the_user_preference() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let prefs_file = dir.path().join("settings.json");
+        let mut studio = Studio::new();
+        // Settings from older versions have no theme.
+        studio.preferences = serde_json::from_str(r#"{"undo_limit":32}"#)?;
+        studio.preferences.file = Some(prefs_file.clone());
+        assert_eq!(studio.preferences.theme, InterfaceTheme::Dark);
+        let mut h = Harness::with(Setup::new().size(860, 560), studio);
+        let (light, dark) = editor_themes();
+        h.ctx.set_themes(light, dark);
+        h.ctx.set_appearance(cpui::Appearance::Dark);
+        h.settle();
+        h.click(Role::Button, "Switch to light theme");
+        h.settle();
+        assert_eq!(h.ctx.theme().background, light.background);
+        let saved: Preferences = serde_json::from_slice(&fs::read(&prefs_file)?)?;
+        assert_eq!(saved.theme, InterfaceTheme::Light);
+        assert_eq!(saved.undo_limit, 32);
+
+        h.get(Role::Button, "Switch to dark theme");
+        let db = dir.path().join("Camera.sqlite");
+        h.app.replace(Project::create(&db, "Camera", 320, 240)?);
+        h.settle();
+        let before = fs::read(&db)?;
+        h.click(Role::Button, "Switch to dark theme");
+        h.settle();
+        assert_eq!(h.ctx.theme().background, dark.background);
+        let saved: Preferences = serde_json::from_slice(&fs::read(&prefs_file)?)?;
+        assert_eq!(saved.theme, InterfaceTheme::Dark);
+        assert!(!h.app.dirty());
+        assert_eq!(fs::read(db)?, before);
+        Ok(())
+    }
 
     #[test]
     fn narrow_workspace_shares_one_dock_and_keeps_selection_on_resize() -> Result<()> {

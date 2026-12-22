@@ -30,6 +30,7 @@ pub struct ToolboxWidget {
 
 #[derive(Default)]
 pub struct Canvas {
+    light_workspace: bool,
     preview: Option<Preview>,
     last_fit: Option<f32>,
     fonts: ProjectFonts,
@@ -393,6 +394,7 @@ impl Canvas {
         screen: usize,
         selected: &mut Option<Vec<usize>>,
     ) -> bool {
+        self.light_workspace = !ui.theme().is_dark();
         self.drop_outline = None;
         let Some(current) = project.screens.get(screen) else {
             return false;
@@ -662,8 +664,13 @@ impl Canvas {
             opacity: 1.0,
             time: self.time,
         };
-        painter.rect_filled(viewport, 0.0, Color::hex(0x101923));
-        let grid = Stroke::new(1.0, Color::hex(0x1d2a38));
+        let (background, grid_color) = if self.light_workspace {
+            (0xe5ecf2, 0xcbd7e2)
+        } else {
+            (0x101923, 0x1d2a38)
+        };
+        painter.rect_filled(viewport, 0.0, Color::hex(background));
+        let grid = Stroke::new(1.0, Color::hex(grid_color));
         // Anchor the work surface to the screen origin as the view is panned.
         let pitch = 24.0;
         let mut x = viewport.x + (display.x - viewport.x).rem_euclid(pitch);
