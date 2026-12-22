@@ -21,24 +21,55 @@ jobs:
           $version = ($metadata.packages | Where-Object name -eq 'sportcam-builder').version
           if ("v$version" -cne $env:GITHUB_REF_NAME) { throw "Tag does not match Cargo.toml" }
       - name: Test editor
-        run: cargo test --locked --release
+        run: cargo test --locked --release --features split-editor
       - name: Build Windows x64
-        run: cargo build --locked --release --target x86_64-pc-windows-msvc
-      - name: Package and smoke-test
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+        run: cargo build --locked --release --features split-editor --target x86_64-pc-windows-msvc
+      - name: Build Windows installer
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          $package = "sportcam-builder-$env:GITHUB_REF_NAME-windows-x64.zip"
-          New-Item -Type Directory package,dist | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/release/sportcam-builder.exe,README.md,assets/CPUI-LICENSE.txt package
-          $sample = Join-Path $env:RUNNER_TEMP 'release-smoke.sqlite'
-          foreach ($arguments in @(@('new',$sample,'Camera','320','240'), @('inspect',$sample))) {
-            $process = Start-Process -FilePath package/sportcam-builder.exe -ArgumentList $arguments -Wait -PassThru -NoNewWindow
-            if ($process.ExitCode -ne 0) { throw "Smoke test failed: $($arguments[0])" }
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'NSIS/makensis.exe'
+          if (!(Test-Path $compiler)) {
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'NSIS installation failed' }
           }
-          Compress-Archive -Path package/* -DestinationPath "dist/$package"
-          $hash = (Get-FileHash "dist/$package" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $package`n" | Set-Content dist/SHA256SUMS.txt -Encoding ascii -NoNewline
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $dist = New-Item -Type Directory dist
+          $setup = Join-Path $dist.FullName "Sportcam-Builder-$version-windows-x64-setup.exe"
+          $app = (Resolve-Path target/x86_64-pc-windows-msvc/release/sportcam-builder.exe).Path
+          $editor = Join-Path (Split-Path $app) 'sportcam-editor.exe'
+          & $compiler /INPUTCHARSET UTF8 /V3 "/DVERSION=$version" "/DAPP_EXE=$app" "/DEDITOR_EXE=$editor" "/DSETUP_FILE=$setup" packaging/windows.nsi
+          if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
+          $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $(Split-Path $setup -Leaf)`n" | Set-Content dist/SHA256SUMS.txt -Encoding ascii -NoNewline
+      - name: Test installation and uninstall
+        shell: pwsh
+        run: |
+          function Run-Checked($program, $arguments) {
+            $process = Start-Process -FilePath $program -ArgumentList $arguments -Wait -PassThru
+            if ($process.ExitCode -ne 0) { throw "$program failed with exit code $($process.ExitCode)" }
+          }
+          $setup = (Get-Item dist/*-setup.exe).FullName
+          $dir = Join-Path $env:RUNNER_TEMP 'Customer Apps\Sportcam Builder'
+          $app = Join-Path $dir 'sportcam-builder.exe'
+          $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Sportcam Builder.lnk'
+          $key = 'HKCU:/Software/Microsoft/Windows/CurrentVersion/Uninstall/SportcamBuilder'
+          Run-Checked $setup "/S /D=$dir"
+          Run-Checked $setup '/S'
+          if (!(Test-Path (Join-Path $dir 'sportcam-editor.exe')) -or (Get-ItemProperty $key).InstallLocation -ne $dir) {
+            throw 'Custom installation or reinstall failed'
+          }
+          if (!(Test-Path $shortcut) -or (Get-ItemProperty $key).DisplayVersion -ne $env:GITHUB_REF_NAME.Substring(1)) {
+            throw 'Missing shortcut or incorrect installed version'
+          }
+          $sample = Join-Path $env:RUNNER_TEMP 'release-smoke.sqlite'
+          Run-Checked $app "new `"$sample`" Camera 320 240 9.6"
+          Run-Checked $app "inspect `"$sample`""
+          Run-Checked (Join-Path $dir 'Uninstall.exe') '/S'
+          if ((Test-Path $dir) -or (Test-Path $shortcut) -or (Test-Path $key) -or !(Test-Path $sample)) {
+            throw 'Uninstall verification failed'
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: release-files
@@ -63,5 +94,5 @@ jobs:
           sha256sum -c SHA256SUMS.txt
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Sportcam Builder $GITHUB_REF_NAME" --generate-notes \
-            --notes 'Windows x64：下载下方 ZIP，解压后运行 `sportcam-builder.exe`。SQLite 已内置。可新建单文件工程，也可打开现有的 `.sqlite` 或 `.lvglp` 工程。导出的 C 代码面向联咏 LVGL 7 SDK，固件插件由 SDK 提供。' \
-            *.zip SHA256SUMS.txt
+            --notes 'Windows x64 用户请下载下方的 `*-setup.exe`，双击安装后从开始菜单打开 Sportcam Builder。支持 LVGL 7 和 LVGL 9.6 工程。' \
+            *-setup.exe SHA256SUMS.txt
