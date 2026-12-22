@@ -38,7 +38,7 @@ jobs:
           }
           Compress-Archive -Path package/* -DestinationPath "dist/$package"
           $hash = (Get-FileHash "dist/$package" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $package" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          "$hash  $package`n" | Set-Content dist/SHA256SUMS.txt -Encoding ascii -NoNewline
       - uses: actions/upload-artifact@v4
         with:
           name: release-files
