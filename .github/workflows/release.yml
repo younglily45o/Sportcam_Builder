@@ -120,6 +120,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.windows.outputs.tag }}
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           name: release-files
@@ -129,8 +133,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.windows.outputs.tag }}
         run: |
+          git for-each-ref --format='%(contents)' "refs/tags/$RELEASE_TAG" > "$RUNNER_TEMP/release-notes.md"
+          test -s "$RUNNER_TEMP/release-notes.md"
           cd dist
           sha256sum -c SHA256SUMS.txt
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Sportcam Builder $RELEASE_TAG" --notes-from-tag \
+            --title "Sportcam Builder $RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes.md" \
             *-setup.exe SHA256SUMS.txt
