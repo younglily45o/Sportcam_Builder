@@ -80,7 +80,7 @@ fn main() {
         println!("cargo::rerun-if-changed=assets/sportcam-builder.ico");
         embed_resource::compile_for(
             "assets/sportcam-builder.rc",
-            &["sportcam-builder"],
+            &["sportcam-builder", "sportcam-editor"],
             embed_resource::ParamsIncludeDirs(["assets"]),
         )
         .manifest_required()

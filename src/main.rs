@@ -11,8 +11,26 @@ use sportcam_builder::{
 };
 use std::{env, ffi::OsString, fs, path::Path};
 
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", not(feature = "split-editor")))]
 mod desktop;
+
+#[cfg(feature = "split-editor")]
+fn open_editor(project: Option<&OsString>) -> Result<()> {
+    use std::process::Command;
+    let editor =
+        env::current_exe()?.with_file_name(format!("sportcam-editor{}", env::consts::EXE_SUFFIX));
+    let status = Command::new(&editor)
+        .args(project)
+        .status()
+        .with_context(|| {
+            format!(
+                "Unable to start {}. Reinstall Sportcam Builder to restore the editor.",
+                editor.display()
+            )
+        })?;
+    ensure!(status.success(), "Editor exited with {status}");
+    Ok(())
+}
 
 const HELP: &str = "PROJECT may be a .sqlite file or a .lvglp directory manifest.
 sportcam-builder [PROJECT]
@@ -32,7 +50,9 @@ fn run(args: Vec<OsString>) -> Result<()> {
         return Ok(());
     }
     if args.is_empty() || args.len() == 1 && Project::is_project_path(Path::new(&args[0])) {
-        #[cfg(feature = "desktop")]
+        #[cfg(feature = "split-editor")]
+        return open_editor(args.first());
+        #[cfg(all(feature = "desktop", not(feature = "split-editor")))]
         return desktop::run(args.first().map(std::path::PathBuf::from));
         #[cfg(not(feature = "desktop"))]
         bail!("Desktop support is disabled.\n{HELP}");

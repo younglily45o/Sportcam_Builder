@@ -6,6 +6,7 @@ default-run = "sportcam-builder"
 
 [features]
 default = ["desktop"]
+split-editor = ["desktop"]
 desktop = ["dep:cpui", "dep:cpui-render", "dep:embed-resource", "dep:windows-sys", "dep:ureq", "dep:semver", "dep:open"]
 
 [dependencies]
@@ -42,6 +43,11 @@ strip = true
 [[bin]]
 name = "sportcam-builder"
 path = "src/main.rs"
+
+[[bin]]
+name = "sportcam-editor"
+path = "src/editor.rs"
+required-features = ["split-editor"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs"] }
