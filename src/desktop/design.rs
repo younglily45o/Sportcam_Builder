@@ -153,19 +153,10 @@ impl Studio {
         .icon(picture.clone())
         .disabled(!can_add)
         .tooltip(format_args!(
-            "Select {name}. Drag it onto the canvas to add it."
+            "Select {name}. Double-click to add, or drag onto the canvas."
         ))
         .response();
-        if can_add
-            && ui.drag_source(&button, || ToolboxWidget {
-                class,
-                parent: insertion_parent(
-                    self.selection.as_deref().unwrap_or_default(),
-                    self.as_child,
-                )
-                .to_vec(),
-            })
-        {
+        if can_add && ui.drag_source(&button, || ToolboxWidget { class }) {
             self.selected_tool = Some(class);
             ui.drag_preview(|ui| {
                 ui.button(name).ghost().icon(picture);
@@ -173,6 +164,9 @@ impl Studio {
         }
         if button.clicked() {
             self.selected_tool = Some(class);
+            if can_add && button.double_clicked() {
+                self.widget_action(WidgetAction::Add(class));
+            }
         }
     }
 
@@ -232,6 +226,9 @@ impl Studio {
                 screen: self.screen,
                 editing: !self.canvas.is_running(),
                 movement: None,
+                can_paste: self.clipboard.is_some(),
+                context_row: None,
+                command: None,
             };
             ui.key(&screen.path, |ui| {
                 ui.scroll().fill().children(|ui| {
@@ -246,15 +243,18 @@ impl Studio {
                                     draw_tree(tree, nodes, &mut Vec::new(), false, &mut drag);
                                 }
                             });
-                            drag.row(tree.ui(), &response, &[], name, false);
+                            drag.row(tree.ui(), &response, &[], name, false, false);
                         });
-                    let selection = chosen.filter(|p| !p.is_empty());
+                    let selection = drag.context_row.take().or(chosen).filter(|p| !p.is_empty());
                     if selection != self.selection {
                         self.selection = selection;
                         self.raw = None;
                     }
                 });
             });
+            if let Some(command) = drag.command {
+                self.widget_action(command);
+            }
             if let Some((source, target, placement)) = drag.movement {
                 let screen = &mut self.project.as_mut().unwrap().screens[self.screen].data;
                 match editing::move_layer(screen, &source, &target, placement) {
@@ -520,20 +520,56 @@ impl Studio {
         };
 
         let path = self.selection.as_deref().unwrap_or(&[]);
-        if path.is_empty() && !matches!(command, WidgetAction::Paste) {
+        if path.is_empty()
+            && !matches!(
+                command,
+                WidgetAction::Paste | WidgetAction::PasteInside | WidgetAction::Add(_)
+            )
+        {
             return;
         }
         let parent = insertion_parent(path, self.as_child);
         let result = match command {
+            WidgetAction::Add(class) => {
+                let height = project.manifest["display"]["resolution"]["height"]
+                    .as_u64()
+                    .unwrap_or(240) as u32;
+                editing::add(&mut screen.data, parent, class, height).map(Some)
+            }
             WidgetAction::Copy => {
                 self.clipboard = editing::widget(&screen.data, path).cloned();
                 return;
             }
-            WidgetAction::Paste => {
+            WidgetAction::Cut => editing::cut(&mut screen.data, path).map(|widget| {
+                self.clipboard = Some(widget);
+                let (index, parent) = path.split_last().unwrap();
+                self.open_layers = std::mem::take(&mut self.open_layers)
+                    .into_iter()
+                    .filter_map(|mut branch| {
+                        if branch.starts_with(path) {
+                            return None;
+                        }
+                        if branch.starts_with(parent)
+                            && let Some(i) = branch.get_mut(parent.len())
+                            && *i > *index
+                        {
+                            *i -= 1;
+                        }
+                        Some(branch)
+                    })
+                    .collect();
+                (!parent.is_empty()).then(|| parent.to_vec())
+            }),
+            WidgetAction::Paste | WidgetAction::PasteInside | WidgetAction::PasteSibling => {
                 let Some(copy) = self.clipboard.as_ref() else {
                     return;
                 };
-                editing::paste(&mut screen.data, parent, copy).map(Some)
+                let target = match command {
+                    WidgetAction::PasteInside => path,
+                    WidgetAction::PasteSibling => insertion_parent(path, false),
+                    _ => parent,
+                };
+                editing::paste(&mut screen.data, target, copy).map(Some)
             }
             WidgetAction::Duplicate => editing::duplicate(&mut screen.data, path).map(Some),
             WidgetAction::Remove => editing::remove(&mut screen.data, path).map(|()| None),
@@ -554,8 +590,12 @@ impl Studio {
 }
 
 pub(super) enum WidgetAction {
+    Add(&'static str),
     Copy,
+    Cut,
     Paste,
+    PasteInside,
+    PasteSibling,
     Duplicate,
     Remove,
     Reorder(isize),
@@ -627,6 +667,9 @@ struct LayerSource {
 }
 
 struct LayerTreeDrag {
+    can_paste: bool,
+    context_row: Option<Vec<usize>>,
+    command: Option<WidgetAction>,
     screen: usize,
     editing: bool,
     movement: Option<(Vec<usize>, Vec<usize>, editing::Placement)>,
@@ -640,10 +683,50 @@ impl LayerTreeDrag {
         path: &[usize],
         name: &str,
         locked: bool,
+        parent_locked: bool,
     ) {
         use editing::Placement;
         if !self.editing {
             return;
+        }
+        if response.secondary_clicked() {
+            self.context_row = Some(path.to_vec());
+        }
+        let command = ui.context_menu(response).children(|ui| {
+            if !path.is_empty() {
+                if ui.menu_item("Copy").clicked() {
+                    return Some(WidgetAction::Copy);
+                }
+                if ui.menu_item("Cut").disabled(locked).clicked() {
+                    return Some(WidgetAction::Cut);
+                }
+                ui.menu_separator();
+            }
+            let label = if path.is_empty() {
+                "Paste to screen"
+            } else {
+                "Paste inside"
+            };
+            if ui
+                .menu_item(label)
+                .disabled(!self.can_paste || locked)
+                .clicked()
+            {
+                return Some(WidgetAction::PasteInside);
+            }
+            if !path.is_empty()
+                && ui
+                    .menu_item("Paste as sibling")
+                    .disabled(!self.can_paste || parent_locked)
+                    .clicked()
+            {
+                return Some(WidgetAction::PasteSibling);
+            }
+            None
+        });
+        if let Some(Some(command)) = command {
+            self.context_row = Some(path.to_vec());
+            self.command = Some(command);
         }
         if !path.is_empty() && !locked {
             ui.drag_source(response, || LayerSource {
@@ -728,7 +811,7 @@ fn draw_tree(
             } else {
                 item.show()
             };
-        drag.row(tree.ui(), &response, path, name, locked);
+        drag.row(tree.ui(), &response, path, name, locked, parent_locked);
         path.pop();
     }
 }

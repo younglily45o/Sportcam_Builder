@@ -784,6 +784,8 @@ impl Studio {
             } else if self.page == Page::Design {
                 if pressed('c') {
                     self.widget_action(design::WidgetAction::Copy);
+                } else if pressed('x') {
+                    self.widget_action(design::WidgetAction::Cut);
                 } else if pressed('v') {
                     self.widget_action(design::WidgetAction::Paste);
                 } else if ui.shortcut_pressed(Shortcut::new(cpui::Key::Delete)) {
@@ -1016,6 +1018,100 @@ mod tests {
     }
 
     #[test]
+    fn toolbox_double_click_creates_one_widget_and_reveals_its_layer() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("UI/Camera.lvglp");
+        let mut studio = Studio::new();
+        studio.project = Some(Project::create(&file, "Camera", 320, 240)?);
+        studio.record();
+        let mut h = Harness::with(Setup::new().size(1360, 850), studio);
+        let initial = h.app.current;
+        h.double_click(Role::Button, "Label");
+        assert_eq!(h.app.current, initial + 1);
+        assert_eq!(h.app.selection, Some(vec![0]));
+        h.get(Role::TreeItem, "label_1");
+        h.click(Role::CheckBox, "Add inside selection");
+        h.double_click(Role::Button, "Arc");
+        assert_eq!(h.app.current, initial + 2);
+        assert_eq!(h.app.selection, Some(vec![0, 0]));
+        h.get(Role::TreeItem, "arc_1");
+        h.shortcut(Shortcut::command('s'));
+        assert_eq!(
+            Project::open(&file)?.screens[0].data["widgets"][0]["children"][0]["class"],
+            "lv_arc"
+        );
+        h.shortcut(Shortcut::command('z'));
+        assert!(
+            h.app.project.as_ref().unwrap().screens[0].data["widgets"][0]["children"].is_null()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn toolbox_drop_uses_the_frontmost_visible_widget_and_local_coordinates() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("UI/Camera.lvglp");
+        let mut p = Project::create(&file, "Camera", 320, 240)?;
+        let screen = &mut p.screens[0].data;
+        screen["widgets"] = json!([
+            {"name":"back","widget":"Container","class":"lv_cont","geometry":{"x":70,"y":70,"width":180,"height":110}},
+            {"name":"window","widget":"Window","class":"lv_win","header height":24,"geometry":{"x":80,"y":60,"width":150,"height":120},"children":[
+                {"name":"button","widget":"Button","class":"lv_btn","geometry":{"x":55,"y":20,"width":60,"height":48}}
+            ]},
+            {"name":"locked","locked":true,"geometry":{"x":20,"y":20,"width":30,"height":30}},
+            {"name":"hidden","hidden":true,"geometry":{"x":0,"y":0,"width":320,"height":240}}
+        ]);
+        let mut studio = Studio::new();
+        studio.project = Some(p);
+        studio.selection = Some(vec![0]);
+        studio.as_child = true;
+        studio.record();
+        let mut h = Harness::with(Setup::new().size(1360, 850), studio);
+        let source = h.get(Role::Button, "Label").center();
+        let viewport = h.get(Role::Image, "Screen canvas").rect();
+        let scale = ((viewport.w - 32.) / 320.).min((viewport.h - 32.) / 240.);
+        let at = |x: f32, y: f32| {
+            (
+                viewport.x + viewport.w * 0.5 + (x - 160.) * scale,
+                viewport.y + viewport.h * 0.5 + (y - 120.) * scale,
+            )
+        };
+        let outlined = |h: &Harness<Studio>, x, y| {
+            let (left, top) = at(x, y);
+            let image = h.snapshot();
+            let index = (top.floor() as usize + 1) * image.width as usize + left.round() as usize;
+            image.pixels[index] & 0x00ff_ffff == 0x44edba
+        };
+        let revision = h.app.current;
+        h.press_at(source);
+        h.move_to(at(10., 10.));
+        assert!(outlined(&h, 80., 0.));
+        h.move_to(at(30., 30.));
+        assert!(!outlined(&h, 80., 0.) && !outlined(&h, 35., 20.));
+        h.move_to(at(90., 95.));
+        assert!(outlined(&h, 120., 60.));
+        let target = at(160., 120.);
+        h.move_to(target);
+        assert!(!outlined(&h, 120., 60.) && outlined(&h, 150., 104.));
+        h.move_to(source);
+        assert!(!outlined(&h, 150., 104.));
+        h.move_to(target);
+        assert!(outlined(&h, 150., 104.));
+        assert_eq!(h.app.current, revision);
+        h.release_at(target);
+        assert!(!outlined(&h, 150., 104.));
+        assert_eq!(h.app.selection, Some(vec![1, 0, 0]));
+        h.get(Role::TreeItem, "label_1");
+        h.shortcut(Shortcut::command('s'));
+        let saved = Project::open(&file)?;
+        let geometry =
+            &saved.screens[0].data["widgets"][1]["children"][0]["children"][0]["geometry"];
+        assert!((geometry["x"].as_i64().unwrap() - 25).abs() <= 1);
+        assert!((geometry["y"].as_i64().unwrap() - 16).abs() <= 1);
+        Ok(())
+    }
+
+    #[test]
     fn widget_shortcuts_edit_the_selection_and_leave_text_fields_in_charge() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("Camera/Camera.lvglp");
@@ -1058,6 +1154,55 @@ mod tests {
         h.click(Role::Button, "Run");
         h.shortcut(Shortcut::command('v'));
         assert_eq!(widgets(&h).as_array().unwrap().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn layers_context_menu_copies_and_moves_whole_branches_to_the_clicked_target() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("UI/Camera.lvglp");
+        let mut project = Project::create(&file, "Camera", 320, 240)?;
+        let screen = &mut project.screens[0].data;
+        let root = screen["name"].as_str().unwrap().to_owned();
+        let source = editing::add(screen, &[], "lv_btn", 240)?;
+        editing::add(screen, &source, "lv_label", 240)?;
+        let dest = editing::add(screen, &[], "lv_cont", 240)?;
+        let original = screen["widgets"].clone();
+        let mut studio = Studio::new();
+        studio.project = Some(project);
+        studio.selection = Some(dest);
+        studio.record();
+        let mut h = Harness::with(Setup::new().size(1360, 950), studio);
+        let choose = |h: &mut Harness<Studio>, row: &str, command: &str| {
+            h.secondary_click(Role::TreeItem, row);
+            h.settle();
+            h.click(Role::MenuItem, command);
+            h.settle();
+        };
+        choose(&mut h, "button_1", "Copy");
+        assert_eq!(h.app.selection, Some(vec![0]));
+        choose(&mut h, "container_1", "Paste inside");
+        assert_eq!(h.app.selection, Some(vec![1, 0]));
+        choose(&mut h, "button_1_2", "Paste as sibling");
+        assert_eq!(h.app.selection, Some(vec![1, 1]));
+        h.get(Role::TreeItem, "button_1_3");
+        choose(&mut h, "button_1", "Cut");
+        choose(&mut h, "container_1", "Paste inside");
+        assert_eq!(h.app.selection, Some(vec![0, 2]));
+        h.shortcut(Shortcut::command('s'));
+        let saved = Project::open(&file)?;
+        let branches = &saved.screens[0].data["widgets"][0]["children"];
+        assert_eq!(branches[0]["children"][0]["name"], "label_1_2");
+        assert_eq!(branches[2], original[0]);
+        choose(&mut h, "button_1", "Cut");
+        choose(&mut h, &root, "Paste to screen");
+        assert_eq!(h.app.selection, Some(vec![1]));
+        h.shortcut(Shortcut::command('z'));
+        h.shortcut(Shortcut::command('z'));
+        assert_eq!(
+            h.app.project.as_ref().unwrap().screens[0].data,
+            saved.screens[0].data
+        );
         Ok(())
     }
 

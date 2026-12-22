@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub use crate::widget_catalog::WIDGETS;
 
@@ -29,6 +29,7 @@ fn children_mut<'a>(screen: &'a mut Value, parent: &[usize]) -> Result<&'a mut V
             .context("Missing widgets array");
     }
     let node = widget_mut(screen, parent).context("Parent widget no longer exists")?;
+    ensure!(node.is_object(), "Invalid parent layer");
     if node.get("children").is_none_or(Value::is_null) {
         node["children"] = json!([]);
     }
@@ -71,19 +72,48 @@ fn available_name(used: &mut HashSet<String>, stem: &str) -> String {
     unreachable!()
 }
 
-fn rename(node: &mut Value, used: &mut HashSet<String>) {
+fn rename(node: &mut Value, used: &mut HashSet<String>, text_areas: &mut HashMap<String, String>) {
     let stem = node["name"].as_str().unwrap_or("widget");
-    node["name"] = available_name(used, stem).into();
+    let name = available_name(used, stem);
+    if node["class"] == "lv_textarea" && name != stem {
+        text_areas.insert(stem.to_owned(), name.clone());
+    }
+    node["name"] = name.into();
     if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
         for child in children {
-            rename(child, used);
+            rename(child, used, text_areas);
         }
     }
 }
 
+fn rebind_keyboards(node: &mut Value, text_areas: &HashMap<String, String>) {
+    if node["class"] == "lv_kb"
+        && let Some(name) = node["assign text area"]
+            .as_str()
+            .and_then(|n| text_areas.get(n))
+    {
+        node["assign text area"] = name.clone().into();
+    }
+    if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
+        for child in children {
+            rebind_keyboards(child, text_areas);
+        }
+    }
+}
+
+fn copy_branch(screen: &Value, widget: &Value) -> Value {
+    let mut copy = widget.clone();
+    let mut text_areas = HashMap::new();
+    rename(&mut copy, &mut names(screen), &mut text_areas);
+    if !text_areas.is_empty() {
+        rebind_keyboards(&mut copy, &text_areas);
+    }
+    copy
+}
+
 pub fn paste(screen: &mut Value, parent: &[usize], clipboard: &Value) -> Result<Vec<usize>> {
-    let mut copy = clipboard.clone();
-    rename(&mut copy, &mut names(screen));
+    layer_origin(screen, parent, true)?;
+    let copy = copy_branch(screen, clipboard);
     let children = children_mut(screen, parent)?;
     let mut path = parent.to_vec();
     path.push(children.len());
@@ -92,14 +122,18 @@ pub fn paste(screen: &mut Value, parent: &[usize], clipboard: &Value) -> Result<
 }
 
 pub fn duplicate(screen: &mut Value, path: &[usize]) -> Result<Vec<usize>> {
-    let mut copy = widget(screen, path).context("Select a widget")?.clone();
-    let mut reserved = names(screen);
-    rename(&mut copy, &mut reserved);
+    let copy = copy_branch(screen, widget(screen, path).context("Select a widget")?);
     let (&i, parent) = path.split_last().context("Empty selection")?;
     children_mut(screen, parent)?.insert(i + 1, copy);
     let mut next = parent.to_vec();
     next.push(i + 1);
     Ok(next)
+}
+
+pub fn cut(screen: &mut Value, path: &[usize]) -> Result<Value> {
+    let (&index, parent) = path.split_last().context("Select a widget to cut")?;
+    layer_origin(screen, path, false)?;
+    Ok(children_mut(screen, parent)?.remove(index))
 }
 
 pub fn remove(screen: &mut Value, path: &[usize]) -> Result<()> {
@@ -257,6 +291,7 @@ pub fn add(
     class: &str,
     display_height: u32,
 ) -> Result<Vec<usize>> {
+    layer_origin(screen, parent, true)?;
     let (_, kind) = WIDGETS
         .iter()
         .find(|(c, _)| *c == class)
@@ -327,6 +362,21 @@ mod tests {
         );
         assert_eq!(screen["widgets"][0], original["widgets"][0]);
     }
+    #[test]
+    fn paste_rebinds_keyboards_only_to_text_areas_in_the_copied_branch() {
+        let branch = json!({"name":"group","children":[
+            {"class":"lv_kb","name":"internal","assign text area":"entry"},
+            {"class":"lv_kb","name":"external","assign text area":"outside"},
+            {"class":"lv_textarea","name":"entry"}
+        ]});
+        let mut screen = json!({"widgets":[branch,{"class":"lv_textarea","name":"outside"}]});
+        let path = paste(&mut screen, &[], &branch).unwrap();
+        let children = &widget(&screen, &path).unwrap()["children"];
+        assert_eq!(children[0]["assign text area"], children[2]["name"]);
+        assert_eq!(children[1]["assign text area"], "outside");
+        assert_eq!(screen["widgets"][0], branch);
+    }
+
     #[test]
     fn nested_edit_does_not_rename_the_original_or_duplicate_names() {
         let mut s = json!({"widgets":[]});

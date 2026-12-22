@@ -26,7 +26,6 @@ pub const CANVAS_TAG: u32 = 0x4c56474c;
 
 pub struct ToolboxWidget {
     pub class: &'static str,
-    pub parent: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -40,6 +39,7 @@ pub struct Canvas {
     pan: Point,
     language: usize,
     drag: Option<Drag>,
+    drop_outline: Option<Rect>,
     images: HashMap<PathBuf, CachedImage<image::RgbaImage>>,
     thumbnails: HashMap<PathBuf, CachedImage<cpui::Bitmap>>,
 }
@@ -393,6 +393,7 @@ impl Canvas {
         screen: usize,
         selected: &mut Option<Vec<usize>>,
     ) -> bool {
+        self.drop_outline = None;
         let Some(current) = project.screens.get(screen) else {
             return false;
         };
@@ -527,31 +528,46 @@ impl Canvas {
             self.drag.as_ref(),
             self.preview.as_ref(),
         );
+        let hit_at = |pointer: Point| {
+            nodes
+                .iter()
+                .rev()
+                .find(|n| n.rect.intersect(n.clip).contains(pointer.x, pointer.y))
+        };
         if self.preview.is_none()
             && let Some(pointer) = cursor.filter(|p| display.contains(p.x, p.y))
-            && let Some(tool) = ui.drop_target::<ToolboxWidget>(&response).drop()
         {
-            let origin = if tool.parent.is_empty() {
-                display.left_top()
-            } else if let Some(parent) = nodes.iter().find(|n| {
-                n.path == tool.parent
-                    && !n.locked
-                    && n.rect.intersect(n.clip).contains(pointer.x, pointer.y)
-            }) {
-                parent.rect.left_top()
-            } else {
-                return false;
-            };
-            let screen = &mut project.screens[screen].data;
-            if let Ok(path) = crate::editing::add(screen, &tool.parent, tool.class, size.y as u32) {
-                let position = ((pointer - origin) / scale).round();
-                let geometry = &mut crate::editing::widget_mut(screen, &path).unwrap()["geometry"];
-                geometry["x"] = (position.x as i64).into();
-                geometry["y"] = (position.y as i64).into();
-                *selected = Some(path);
-                return true;
+            let mut target = ui.drop_target::<ToolboxWidget>(&response);
+            if target.hovered() {
+                let hit = hit_at(pointer);
+                if !hit.is_some_and(|node| node.locked) {
+                    if let Some(tool) = target.drop() {
+                        let parent = hit.map(|node| node.path.clone()).unwrap_or_default();
+                        let origin = hit.map_or(display.left_top(), |node| {
+                            content_origin(node.widget, node.rect, scale)
+                        });
+                        let mut position = ((pointer - origin) / scale).round();
+                        if hit.is_some_and(|n| n.widget["class"] == "lv_win") {
+                            position.y = position.y.max(0.0);
+                        }
+                        let screen = &mut project.screens[screen].data;
+                        if let Ok(path) =
+                            crate::editing::add(screen, &parent, tool.class, size.y as u32)
+                        {
+                            let geometry =
+                                &mut crate::editing::widget_mut(screen, &path).unwrap()["geometry"];
+                            geometry["x"] = (position.x as i64).into();
+                            geometry["y"] = (position.y as i64).into();
+                            *selected = Some(path);
+                            return true;
+                        }
+                        return false;
+                    }
+                    self.drop_outline = Some(hit.map_or(display.intersect(viewport), |node| {
+                        node.rect.intersect(node.clip)
+                    }));
+                }
             }
-            return false;
         }
         self.time = ui.elapsed().as_secs_f64();
         if nodes.iter().any(|n| n.widget["widget"] == "Spinner") {
@@ -576,10 +592,7 @@ impl Canvas {
             let node = if handle.is_some() {
                 active
             } else {
-                nodes
-                    .iter()
-                    .rev()
-                    .find(|n| n.rect.intersect(n.clip).contains(pointer.x, pointer.y))
+                hit_at(pointer)
             };
             if let Some(drag) = &self.drag {
                 ui.set_cursor(drag.handle.map_or(CursorIcon::Grab, ResizeHandle::cursor));
@@ -803,6 +816,14 @@ impl Canvas {
         );
         if let Some(preview) = self.preview.as_ref() {
             preview.paint_popup(&painter, &nodes, scale, viewport.intersect(display));
+        } else if let Some(rect) = self.drop_outline {
+            let width = 3.0_f32.min(rect.w * 0.5).min(rect.h * 0.5);
+            painter.rect_stroke(
+                rect,
+                0.0,
+                Stroke::new(width, Color::hex(0x44edba)),
+                Edge::Inside,
+            );
         } else if let Some(node) = nodes.iter().find(|n| selected.as_ref() == Some(&n.path)) {
             let p = painter.with_clip_rect(node.clip.expand(1.0));
             let ink = if node.locked {
