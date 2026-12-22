@@ -165,7 +165,11 @@ def main():
         parser.error("--jobs must be positive and --time-ms must fit a 32-bit LVGL tick")
     component = component_path(args.sdk)
     project = args.project.resolve()
-    spec = json.loads(project.read_text(encoding="utf-8-sig"))["display"]
+    if project.suffix.lower() == ".sqlite":
+        info = subprocess.check_output([*builder_command(args.builder), "inspect", str(project)])
+        spec = json.loads(info)["display"]
+    else:
+        spec = json.loads(project.read_text(encoding="utf-8-sig"))["display"]
     width, height = spec["resolution"]["width"], spec["resolution"]["height"]
     depth = spec["color depth"]
     if not all(type(v) is int and v > 0 for v in (width, height)) or depth not in (8, 16, 24, 32):

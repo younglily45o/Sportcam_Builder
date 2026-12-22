@@ -16,15 +16,16 @@ use std::{
 #[cfg(feature = "desktop")]
 mod desktop;
 
-const HELP: &str = "sportcam-builder [PROJECT.lvglp]
-sportcam-builder inspect PROJECT.lvglp
-sportcam-builder copy PROJECT.lvglp NEW_DIR/PROJECT.lvglp
-sportcam-builder new NEW_DIR/PROJECT.lvglp NAME WIDTH HEIGHT
-sportcam-builder export PROJECT.lvglp NEW_OUTPUT_DIR [all|screens|images|fonts|palette|languages]
-sportcam-builder font-bins PROJECT.lvglp NEW_OUTPUT_DIR
-sportcam-builder language-export PROJECT.lvglp OUTPUT.csv
-sportcam-builder language-import PROJECT.lvglp INPUT.csv
-sportcam-builder palette-import PROJECT.lvglp INPUT.xmc";
+const HELP: &str = "PROJECT may be a .sqlite file or a .lvglp directory manifest.
+sportcam-builder [PROJECT]
+sportcam-builder inspect PROJECT
+sportcam-builder copy PROJECT DESTINATION
+sportcam-builder new DESTINATION NAME WIDTH HEIGHT
+sportcam-builder export PROJECT NEW_OUTPUT_DIR [all|screens|images|fonts|palette|languages]
+sportcam-builder font-bins PROJECT NEW_OUTPUT_DIR
+sportcam-builder language-export PROJECT OUTPUT.csv
+sportcam-builder language-import PROJECT INPUT.csv
+sportcam-builder palette-import PROJECT INPUT.xmc";
 
 fn run(args: Vec<OsString>) -> Result<()> {
     let text = args.first().and_then(|s| s.to_str()).unwrap_or_default();
@@ -32,12 +33,7 @@ fn run(args: Vec<OsString>) -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
-    if args.is_empty()
-        || args.len() == 1
-            && Path::new(&args[0])
-                .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("lvglp"))
-    {
+    if args.is_empty() || args.len() == 1 && Project::is_project_path(Path::new(&args[0])) {
         #[cfg(feature = "desktop")]
         return desktop::run(args.first().map(std::path::PathBuf::from));
         #[cfg(not(feature = "desktop"))]

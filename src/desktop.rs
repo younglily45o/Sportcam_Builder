@@ -302,9 +302,8 @@ impl Studio {
             return false;
         };
         let copy = destination.is_some();
-        let result = if let Some(dir) = destination {
-            let name = p.manifest_path.file_name().unwrap_or_default().to_owned();
-            p.save_as(&dir.join(name))
+        let result = if let Some(path) = destination {
+            p.save_as(path)
         } else {
             p.save()
         };
@@ -337,8 +336,8 @@ impl Studio {
             "Use letters, numbers and underscores"
         );
         let p = self.project.as_mut().context("Open a project first")?;
-        let prefix = p
-            .manifest_path
+        let manifest = p.working_manifest();
+        let prefix = manifest
             .file_stem()
             .context("Missing manifest filename")?
             .to_string_lossy();
@@ -351,7 +350,7 @@ impl Studio {
             "A screen already uses this name"
         );
         ensure!(
-            !p.manifest_path.parent().unwrap().join(&path).exists(),
+            !manifest.parent().unwrap().join(&path).exists(),
             "An unregistered screen already uses that filename"
         );
         p.screens.push(Screen {
@@ -368,12 +367,22 @@ impl Studio {
             return;
         }
         let dialog = match operation {
-            Picker::Open => FileDialog::open_file().filter("LVGLBuilder project", &["lvglp"]),
+            Picker::Open => {
+                FileDialog::open_file().filter("Sportcam project", &["sqlite", "lvglp"])
+            }
             Picker::Palette => FileDialog::open_file().filter("XMC palette", &["xmc"]),
             Picker::NewParent => FileDialog::open_folder().title("Choose parent folder"),
             Picker::SaveAs => FileDialog::save_file()
-                .title("Name the new project directory")
-                .file_name("CameraUI-copy"),
+                .title("Save a project copy (.sqlite or .lvglp)")
+                .filter("Sportcam project", &["sqlite", "lvglp"])
+                .file_name(format!(
+                    "{}-copy.sqlite",
+                    self.project
+                        .as_ref()
+                        .and_then(|p| p.manifest_path.file_stem())
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("CameraUI")
+                )),
             Picker::Export(_) => FileDialog::save_file()
                 .title("Name a new C output directory")
                 .file_name("sportcam-ui"),
@@ -402,7 +411,12 @@ impl Studio {
         match operation {
             Picker::Open => self.request(Action::Open(path)),
             Picker::SaveAs => {
-                self.save(Some(&path));
+                let destination = if path.extension().is_none() {
+                    path.with_extension("sqlite")
+                } else {
+                    path
+                };
+                self.save(Some(&destination));
             }
             Picker::Export(scope) => {
                 if let Some(project) = self.project.as_ref() {
@@ -417,7 +431,7 @@ impl Studio {
                 ui.close_dialog("new-project");
                 self.new_dialog = false;
                 self.request(Action::New(
-                    path.join(&name).join(format!("{name}.lvglp")),
+                    path.join(format!("{name}.sqlite")),
                     name,
                     self.new_width,
                     self.new_height,
@@ -878,10 +892,7 @@ impl App for Studio {
             && let Some(path) = ui
                 .dropped_files()
                 .iter()
-                .find(|p| {
-                    p.extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("lvglp"))
-                })
+                .find(|p| Project::is_project_path(p))
                 .cloned()
         {
             self.request(Action::Open(path));
@@ -914,7 +925,7 @@ impl App for Studio {
                             ui.heading("Open an LVGLBuilder project");
                             ui.row().gap(8).children(|ui| {
                                 if ui
-                                    .button("Open .lvglp…")
+                                    .button("Open project…")
                                     .primary()
                                     .icon(IconName::FolderOpen)
                                     .clicked()
@@ -1418,7 +1429,7 @@ mod tests {
     }
 
     #[test]
-    fn cpui_pickers_create_save_as_and_open_native_projects() {
+    fn cpui_pickers_create_edit_and_convert_sqlite_projects() {
         let temp = tempfile::tempdir().unwrap();
         let mut studio = Studio::new();
         studio.preferences = Preferences {
@@ -1433,16 +1444,22 @@ mod tests {
             .unwrap();
         h.ctx.input.file_dialog = Some((id, vec![temp.path().to_owned()]));
         h.frame();
-        let original = temp.path().join("CameraUI/CameraUI.lvglp");
+        let original = temp.path().join("CameraUI.sqlite");
         assert!(original.exists());
+        h.double_click(Role::Button, "Label");
+        h.shortcut(Shortcut::command('s'));
+        assert_eq!(
+            Project::open(&original).unwrap().screens[0].data["widgets"][0]["class"],
+            "lv_label"
+        );
         assert!(h.find(Role::Dialog, "New project").is_none());
         let (id, _) = h.click(Role::Button, "Save as…").file_dialog.unwrap();
-        let copy = temp.path().join("copy");
+        let copy = temp.path().join("copy/CameraUI.lvglp");
         h.ctx.input.file_dialog = Some((id, vec![copy.clone()]));
         h.frame();
         assert_eq!(
             h.app.project.as_ref().unwrap().manifest_path,
-            copy.join("CameraUI.lvglp").canonicalize().unwrap()
+            copy.canonicalize().unwrap()
         );
         let (id, _) = h.shortcut(Shortcut::command('o')).file_dialog.unwrap();
         h.ctx.input.file_dialog = Some((id, vec![original.clone()]));

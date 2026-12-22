@@ -1,4 +1,5 @@
-//! Lossless editing of the LVGLBuilder multi-file project format.
+//! Lossless editing of native LVGLBuilder and SQLite projects.
+mod sqlite;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -50,6 +51,7 @@ pub struct Project {
     pub manifest: Value,
     pub screens: Vec<Screen>,
     pub language: Option<Value>,
+    database: Option<sqlite::Database>,
     root: PathBuf,
     manifest_file: PathBuf,
     originals: BTreeMap<PathBuf, Original>,
@@ -294,7 +296,18 @@ fn project_location(path: &Path, create_parent: bool) -> Result<(PathBuf, PathBu
 }
 
 impl Project {
+    pub fn is_project_path(path: &Path) -> bool {
+        extension_is(path, "lvglp") || extension_is(path, "sqlite")
+    }
+
+    pub fn working_manifest(&self) -> PathBuf {
+        self.root.join(&self.manifest_file)
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
+        if extension_is(path, "sqlite") {
+            return sqlite::open(path).with_context(|| format!("open {}", path.display()));
+        }
         let (root, manifest_file) = project_location(path, false)?;
         let manifest_path = root.join(&manifest_file);
         let doc = read_document(&manifest_path)?;
@@ -332,6 +345,7 @@ impl Project {
             manifest_file,
             originals,
             imports: BTreeMap::new(),
+            database: None,
         })
     }
 
@@ -364,6 +378,18 @@ impl Project {
                     && normal_relative(component)?.as_os_str() == OsStr::new(component),
                 "invalid project or screen name: {component}"
             );
+        }
+        if extension_is(path, "sqlite") {
+            let work = tempfile::tempdir()?;
+            let mut project = Self::create_with_options(
+                &work.path().join(format!("{name}.lvglp")),
+                name,
+                width,
+                height,
+                options,
+            )?;
+            project.save_as(path)?;
+            return Ok(project);
         }
         let screen = format!("{name}.{}.lvglscr", options.screen_name);
         let mut display =
@@ -420,6 +446,7 @@ impl Project {
                 "languages": [{"English":[""]}], "max font type": options.max_font_types, "string id": ["STRING_1"]})),
             originals: BTreeMap::new(),
             imports: BTreeMap::new(),
+            database: None,
         };
         project.save()?;
         Ok(project)
@@ -534,7 +561,11 @@ impl Project {
 
     fn manifest_to_save(&self) -> Result<Value> {
         ensure!(
-            self.manifest_path == self.root.join(&self.manifest_file),
+            self.manifest_path
+                == self
+                    .database
+                    .as_ref()
+                    .map_or_else(|| self.working_manifest(), |db| db.path.clone()),
             "use Save As to change the project path"
         );
         let mut manifest = self.manifest.clone();
@@ -658,8 +689,15 @@ impl Project {
             );
         }
         self.check_originals(&documents)?;
-        writes.sort_by_key(|p| p.target == self.manifest_path);
-        commit(writes)?;
+        writes.sort_by_key(|p| p.target == self.root.join(&self.manifest_file));
+        if self.database.is_some() {
+            sqlite::validate_assets(self, &manifest)?;
+        }
+        if let Some(db) = self.database.as_mut() {
+            db.save(&self.root, writes)?;
+        } else {
+            commit(writes, || Ok(()))?;
+        }
         self.manifest = manifest;
         // Keep baselines for unregistered screens so undo can restore and edit
         // their retained sidecars without treating them as new files.
@@ -668,32 +706,40 @@ impl Project {
         Ok(())
     }
 
-    /// Publish an independent project into a new or empty directory. The
-    /// directory rename is the publication point for all documents and assets.
+    /// Publish a portable database file or a native project in a new or empty directory.
     pub fn save_as(&mut self, path: &Path) -> Result<()> {
-        let file = path.file_name().context("choose a project filename")?;
-        ensure!(extension_is(path, "lvglp"), "expected a .lvglp filename");
-        normal_relative(path_text(Path::new(file))?)?;
-        let destination = std::path::absolute(path)?
-            .parent()
-            .context("missing destination directory")?
-            .to_owned();
+        ensure!(
+            Self::is_project_path(path),
+            "expected a .sqlite or .lvglp filename"
+        );
+        let db_target = extension_is(path, "sqlite");
+        let requested = path.file_name().context("choose a project filename")?;
+        normal_relative(path_text(Path::new(requested))?)?;
+        let file = if db_target {
+            self.manifest_file.as_os_str()
+        } else {
+            requested
+        };
+        let absolute = std::path::absolute(path)?;
+        let destination = if db_target {
+            absolute.as_path()
+        } else {
+            absolute.parent().context("missing directory")?
+        };
         let parent = destination.parent().context("choose a project directory")?;
         fs::create_dir_all(parent)?;
         let parent = parent.canonicalize()?;
-        let destination = parent.join(
-            destination
-                .file_name()
-                .context("choose a project directory")?,
-        );
+        let destination = parent.join(destination.file_name().context("choose a project name")?);
         if entry_exists(&destination)? {
+            ensure!(!db_target, "choose an unused SQLite project filename");
             ensure!(
-                destination.is_dir()
-                    && file_type(&destination)?.is_dir()
-                    && fs::read_dir(&destination)?.next().is_none(),
+                file_type(&destination)?.is_dir() && fs::read_dir(&destination)?.next().is_none(),
                 "Save As needs a new or empty directory: {}",
                 destination.display()
             );
+        }
+        if let Some(db) = &self.database {
+            db.check_source()?;
         }
         let manifest = self.manifest_to_save()?;
         let docs = self.documents(&manifest)?;
@@ -708,9 +754,13 @@ impl Project {
             }
         }
         self.check_originals(&docs)?;
-        let stage = tempfile::Builder::new()
-            .prefix(".lvglbuilder-")
-            .tempdir_in(&parent)?;
+        let stage = if db_target {
+            tempfile::tempdir()?
+        } else {
+            tempfile::Builder::new()
+                .prefix(".lvglbuilder-")
+                .tempdir_in(&parent)?
+        };
         self.copy_assets(&manifest, &docs, stage.path())?;
         for (rel, &value) in &docs {
             let target = stage.path().join(if rel == &self.manifest_file {
@@ -752,20 +802,25 @@ impl Project {
             }
         }
         self.check_originals(&docs)?;
-        let existed = entry_exists(&destination)?;
-        if existed {
-            fs::remove_dir(&destination).with_context(|| {
-                format!("destination must still be empty: {}", destination.display())
-            })?;
-        }
-        if let Err(error) = fs::rename(stage.path(), &destination) {
-            if existed && !entry_exists(&destination)? {
-                fs::create_dir(&destination)?;
+        if db_target {
+            saved.database = Some(sqlite::publish(&destination, &saved, stage)?);
+            saved.manifest_path = destination;
+        } else {
+            let existed = entry_exists(&destination)?;
+            if existed {
+                fs::remove_dir(&destination).with_context(|| {
+                    format!("destination must still be empty: {}", destination.display())
+                })?;
             }
-            return Err(error).context("publish project directory");
+            if let Err(error) = fs::rename(stage.path(), &destination) {
+                if existed && !entry_exists(&destination)? {
+                    fs::create_dir(&destination)?;
+                }
+                return Err(error).context("publish project directory");
+            }
+            saved.root = destination;
+            saved.manifest_path = saved.root.join(&saved.manifest_file);
         }
-        saved.root = destination;
-        saved.manifest_path = saved.root.join(&saved.manifest_file);
         self.imports.retain(|rel, _| !active_imports.contains(rel));
         // Undo can later re-register an unpublished file in the copied project.
         saved.imports = std::mem::take(&mut self.imports);
@@ -806,9 +861,19 @@ impl Project {
         let mut resources = HashSet::new();
         let mut dirs = HashSet::new();
         let entries = fs::read_dir(&self.root)?.collect::<io::Result<Vec<_>>>()?;
+        if self.database.is_some() {
+            // This private workspace contains only entries from the SQLite project.
+            for entry in entries {
+                let rel = PathBuf::from(entry.file_name());
+                if !docs.contains_key(&rel) {
+                    copy_tree(&entry.path(), &stage.join(&rel), stage)?;
+                }
+            }
+            return Ok(());
+        }
         let dedicated = !entries.iter().any(|e| {
             let path = e.path();
-            (extension_is(&path, "lvglp") && path != self.manifest_path)
+            (extension_is(&path, "lvglp") && path != self.working_manifest())
                 || extension_is(&path, "exe")
                 || path.ends_with(".git")
         });
@@ -964,45 +1029,47 @@ impl Pending {
     }
 }
 
-fn commit(writes: Vec<Pending>) -> Result<()> {
+fn commit(writes: Vec<Pending>, finalize: impl FnOnce() -> Result<()>) -> Result<()> {
     // All paths, encodings, copies, and backups are prepared before the first
     // replacement. A failure to publish any later file restores earlier files.
     for item in &writes {
         item.temp.as_file().sync_all()?;
     }
     let mut completed: Vec<(PathBuf, Option<NamedTempFile>)> = Vec::new();
-    for Pending {
-        target,
-        temp,
-        backup,
-    } in writes
-    {
-        let outcome = if backup.is_some() {
-            temp.persist(&target)
-        } else {
-            temp.persist_noclobber(&target)
-        };
-        if let Err(error) = outcome {
-            let mut failures = Vec::new();
-            for (path, backup) in completed.into_iter().rev() {
-                let rollback = match backup {
-                    Some(file) => file.persist(&path).map(|_| ()).map_err(|e| e.error),
-                    None => fs::remove_file(&path),
-                };
-                if let Err(e) = rollback {
-                    failures.push(format!("{}: {e}", path.display()));
-                }
+    let publish = || -> Result<()> {
+        for Pending {
+            target,
+            temp,
+            backup,
+        } in writes
+        {
+            if backup.is_some() {
+                temp.persist(&target)
+            } else {
+                temp.persist_noclobber(&target)
             }
-            ensure!(
-                failures.is_empty(),
-                "save failed at {}: {}; rollback errors: {}",
-                target.display(),
-                error.error,
-                failures.join(", ")
-            );
-            return Err(error.error).with_context(|| format!("save {}", target.display()));
+            .with_context(|| format!("save {}", target.display()))?;
+            completed.push((target, backup));
         }
-        completed.push((target, backup));
+        finalize()
+    };
+    if let Err(error) = publish() {
+        let mut failures = Vec::new();
+        for (path, backup) in completed.into_iter().rev() {
+            let rollback = match backup {
+                Some(file) => file.persist(&path).map(|_| ()).map_err(|e| e.error),
+                None => fs::remove_file(&path),
+            };
+            if let Err(e) = rollback {
+                failures.push(format!("{}: {e}", path.display()));
+            }
+        }
+        ensure!(
+            failures.is_empty(),
+            "{error:#}; rollback errors: {}",
+            failures.join(", ")
+        );
+        return Err(error);
     }
     Ok(())
 }
@@ -1034,6 +1101,86 @@ mod tests {
         fs::write(dir.join("fonts/LICENSE"), b"license")?;
         fs::write(dir.join("language_table/source.xlsx"), b"source sheet")?;
         Ok((temp, dir.join("Camera.lvglp")))
+    }
+
+    #[test]
+    fn portable_database_keeps_native_documents_assets_and_sidecars() -> Result<()> {
+        let (temp, native) = fixture()?;
+        let db = temp.path().join("portable.sqlite");
+        let external = temp.path().join("extra.png");
+        fs::write(&external, b"outside")?;
+        let mut project = Project::open(&native)?;
+        project.manifest["images"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"filename":"../extra.png"}));
+        project.save_as(&db)?;
+        drop(project);
+        fs::rename(native.parent().unwrap(), temp.path().join("moved"))?;
+        fs::remove_file(external)?;
+        let mut project = Project::open(&db)?;
+        assert_eq!(
+            fs::read(project.resource_path("ICONS\\spot_miss.png")?)?,
+            b"png"
+        );
+        let imported = project.manifest["images"][1]["filename"].as_str().unwrap();
+        assert_eq!(fs::read(project.resource_path(imported)?)?, b"outside");
+        project.screens[0].data["name"] = json!("Edited");
+        let new_image = temp.path().join("new-image.png");
+        fs::write(&new_image, b"new asset")?;
+        let asset = project.import_resource(&new_image, "images")?;
+        project.manifest["images"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"filename":asset}));
+        project.save()?;
+        let mut reopened = Project::open(&db)?;
+        assert_eq!(reopened.screens[0].data["name"], "Edited");
+        assert_eq!(fs::read(reopened.resource_path(&asset)?)?, b"new asset");
+        let copy = temp.path().join("restored");
+        reopened.save_as(&copy.join("Old.lvglp"))?;
+        for name in [
+            "Camera.Retired.lvglscr",
+            "icons/new.png",
+            "Camera.lvgllang",
+            "fonts/LICENSE",
+            "language_table/source.xlsx",
+        ] {
+            assert_eq!(
+                fs::read(copy.join(name))?,
+                fs::read(temp.path().join("moved").join(name))?
+            );
+        }
+        assert_eq!(reopened.screens.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn database_save_is_atomic_and_detects_stale_editors() -> Result<()> {
+        let temp = tempdir()?;
+        let path = temp.path().join("Camera.sqlite");
+        let mut project = Project::create(&path, "Camera", 320, 240)?;
+        let mut stale = Project::open(&path)?;
+        let conn = rusqlite::Connection::open(&path)?;
+        conn.execute_batch(
+            "CREATE TRIGGER refuse BEFORE UPDATE ON files WHEN NEW.path LIKE '%.lvglscr'
+            BEGIN SELECT RAISE(ABORT,'failed page write'); END;",
+        )?;
+        project.screens[0].data["name"] = json!("Retried");
+        project.manifest["new field"] = json!(1);
+        assert!(project.save().is_err());
+        let original = Project::open(&path)?;
+        assert!(original.manifest.get("new field").is_none());
+        assert_eq!(original.screens[0].data["name"], "Screen_1");
+        conn.execute_batch("DROP TRIGGER refuse")?;
+        project.save()?;
+        stale.screens[0].data["name"] = json!("Stale");
+        assert!(stale.save().is_err());
+        assert!(stale.save_as(&path).is_err());
+        assert_eq!(Project::open(&path)?.screens[0].data["name"], "Retried");
+        conn.execute("INSERT INTO files VALUES('../escape',x'00')", [])?;
+        assert!(Project::open(&path).is_err());
+        Ok(())
     }
 
     #[test]

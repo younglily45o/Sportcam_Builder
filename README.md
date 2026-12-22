@@ -2,11 +2,11 @@
 
 用于打开、编辑和导出联咏 LVGLBuilder 工程的 Rust 桌面程序。兼容性参考为当前仓库的 Windows LVGLBuilder v2.00.6，其 EXE 的 SHA-256 为 `f8266950b03a4509243ca9856332cd1f3d00dedc0152e0c66b6ebe0c016b9a20`。
 
-实现依据包括该 EXE 的 Qt 元对象、工程 I/O 调用、原版编辑器实际保存的控件数据、相同输入下的 C 导出，以及 Novatek LVGL 7 SDK 的运行结果。桌面窗口、控件树、属性面板、文件选择器和交互画布采用 CPUI 0.4.0，画布通过 CPUI 的软件渲染器绘制。工程主文件使用 `.lvglp`，页面使用 `.lvglscr`，语言表使用 `.lvgllang`。SQLite 属于后续的存储格式工作。
+实现依据包括该 EXE 的 Qt 元对象、工程 I/O 调用、原版编辑器实际保存的控件数据、相同输入下的 C 导出，以及 Novatek LVGL 7 SDK 的运行结果。桌面窗口、控件树、属性面板、文件选择器和交互画布采用 CPUI 0.4.0，画布通过 CPUI 的软件渲染器绘制。桌面新建工程默认保存为单个 `.sqlite` 文件。编辑器也支持原版的 `.lvglp` 目录工程、`.lvglscr` 页面和 `.lvgllang` 语言表。
 
 ## 运行
 
-在本目录下使用稳定版 Rust 工具链，本次构建使用 Rust 1.99.1。Windows 可直接运行编译好的 `sportcam-builder.exe`，点击 **Open** 选择工程主文件，也可以把 `.lvglp` 拖入编辑器。
+在本目录下使用稳定版 Rust 工具链，本次构建使用 Rust 1.99.1。Windows 可直接运行编译好的 `sportcam-builder.exe`，点击 **Open** 选择工程主文件，也可以把 `.sqlite` 或 `.lvglp` 拖入编辑器。
 
 ```sh
 cargo build --locked --release
@@ -46,7 +46,15 @@ cargo build --locked --release --target x86_64-pc-windows-gnu
 
 在 **Resources → Images** 中，单击图片行或缩略图可选中一项，按住 `Shift` 点击另一行可连续选择，按住 `Ctrl` 点击可逐项加选或取消。点击 **Unregister** 批量取消所选图片的工程登记，原图文件保留。一次 `Ctrl+Z` 可撤销整批操作。
 
-**Save** 写回当前工程，**Save as** 使用新建或空的目标目录，保留主清单中的页面顺序和资源引用。单独的工程目录还会保留未注册页面和源素材。为避免把临近工具或其他工程一起复制，混合目录按所属清单和资源进行复制。保存前会检查打开后发生的外部修改。
+**Save** 写回打开的格式。**Save as** 可指定新的 `.sqlite` 文件，或在新建或空目录中指定 `.lvglp` 主文件。两种格式互转时，保留主清单中的页面顺序和资源引用。单独的工程目录还会保留未注册页面和源素材。为避免把临近工具或其他工程一起复制，混合目录按所属清单和资源进行复制。保存前会检查打开后发生的外部修改。
+
+SQLite 工程把清单、页面、语言表和素材按相对路径存入数据库。打开时在系统临时目录展开工作副本，供画布、字体和导出器读取，正常关闭后清理。保存时仅将变化的文档和新导入的资源写入同一个事务。如果另一编辑器已经保存了此文件，会提示冲突。原版 Qt 编辑器使用另存出的 `.lvglp` 目录工程。
+
+```bash
+sportcam-builder copy LVGL_SPORTCAM/UIFlowLVGL.lvglp UIFlowLVGL.sqlite
+sportcam-builder inspect UIFlowLVGL.sqlite
+sportcam-builder copy UIFlowLVGL.sqlite restored/UIFlowLVGL.lvglp
+```
 
 所有 29 种可在 v2.00.6 工具箱中创建的控件，都取自原版新建、拖入控件并保存产生的样本。控件类名、默认尺寸、样式部件和状态来自这些样本，其中键盘和线性仪表使用原版的 `lv_kb` 和 `lv_lmeter`。原文件中的额外 JSON 属性会随工程保留。
 
