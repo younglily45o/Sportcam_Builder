@@ -294,6 +294,7 @@ pub fn add(
     layer_origin(screen, parent, true)?;
     let (_, kind) = WIDGETS
         .iter()
+        .chain(crate::widget_catalog::LVGL96_ONLY)
         .find(|(c, _)| *c == class)
         .context("Unknown widget class")?;
     let stem = kind.to_ascii_lowercase().replace(' ', "_");

@@ -51,6 +51,46 @@ pub const WIDGETS: &[(&str, &str)] = &[
     ("lv_win", "Window"),
 ];
 
+pub const LVGL96_ONLY: &[(&str, &str)] = &[("lv_menu", "Menu"), ("lv_scale", "Scale")];
+
+/// Widgets for which the editor can emit a native LVGL 9.6 object.
+pub fn lvgl96_constructor(class: &str) -> Option<&'static str> {
+    Some(match class {
+        "lv_obj" | "lv_cont" | "lv_page" => "lv_obj",
+        "lv_btn" => "lv_button",
+        "lv_img" => "lv_image",
+        "lv_imgbtn" => "lv_imagebutton",
+        "lv_kb" => "lv_keyboard",
+        "lv_btnmatrix" => "lv_buttonmatrix",
+        "lv_label" => "lv_label",
+        "lv_table" => "lv_table",
+        "lv_bar" => "lv_bar",
+        "lv_slider" => "lv_slider",
+        "lv_switch" => "lv_switch",
+        "lv_checkbox" => "lv_checkbox",
+        "lv_led" => "lv_led",
+        "lv_arc" => "lv_arc",
+        "lv_dropdown" => "lv_dropdown",
+        "lv_roller" => "lv_roller",
+        "lv_textarea" => "lv_textarea",
+        "lv_spinbox" => "lv_spinbox",
+        "lv_spinner" => "lv_spinner",
+        "lv_msgbox" => "lv_msgbox",
+        "lv_list" => "lv_list",
+        "lv_line" => "lv_line",
+        "lv_menu" => "lv_menu",
+        "lv_scale" => "lv_scale",
+        "lv_win" => "lv_win",
+        "lv_canvas" => "lv_canvas",
+        "lv_calendar" => "lv_calendar",
+        "lv_chart" => "lv_chart",
+        "lv_tabview" => "lv_tabview",
+        "lv_tileview" => "lv_tileview",
+
+        _ => return None,
+    })
+}
+
 /// Use the reference screen height if the caller has no display configuration.
 pub fn properties(class: &str) -> Option<Value> {
     properties_for_display(class, 600)
@@ -61,6 +101,14 @@ pub fn properties(class: &str) -> Option<Value> {
 pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value> {
     let (width, height, parts, font_parts, mut values): (u32, u32, &[u8], &[u8], Value) =
         match class {
+            "lv_menu" => (200, 160, &[0], &[], json!({"title":"Menu","click":true})),
+            "lv_scale" => (
+                180,
+                100,
+                &[0, 1, 2],
+                &[],
+                json!({"mode":"Horizontal Bottom","range":{"min":0,"max":100},"ticks":11,"major tick every":5,"show labels":true,"click":false}),
+            ),
             "lv_btn" => (
                 100,
                 35,

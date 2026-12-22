@@ -19,8 +19,40 @@ pub struct Screen {
     pub data: Value,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LvglVersion {
+    #[default]
+    V7,
+    V9_6,
+}
+
+impl LvglVersion {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "7" => Ok(Self::V7),
+            "9.6" => Ok(Self::V9_6),
+            _ => bail!("Unsupported LVGL version {s:?}. Choose 7 or 9.6."),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::V7 => "7",
+            Self::V9_6 => "9.6",
+        }
+    }
+
+    fn from_manifest(manifest: &Value) -> Result<Self> {
+        match manifest["project"].get("lvgl version") {
+            None => Ok(Self::V7),
+            Some(v) => Self::parse(v.as_str().context("Invalid LVGL version")?),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct NewProjectOptions<'a> {
+    pub lvgl_version: LvglVersion,
     pub screen_name: &'a str,
     pub color_depth: u32,
     pub max_font_types: usize,
@@ -31,6 +63,7 @@ pub struct NewProjectOptions<'a> {
 impl Default for NewProjectOptions<'_> {
     fn default() -> Self {
         Self {
+            lvgl_version: LvglVersion::V7,
             screen_name: "Screen_1",
             color_depth: 8,
             max_font_types: 5,
@@ -296,6 +329,10 @@ fn project_location(path: &Path, create_parent: bool) -> Result<(PathBuf, PathBu
 }
 
 impl Project {
+    pub fn lvgl_version(&self) -> Result<LvglVersion> {
+        LvglVersion::from_manifest(&self.manifest)
+    }
+
     pub fn is_project_path(path: &Path) -> bool {
         extension_is(path, "lvglp") || extension_is(path, "sqlite")
     }
@@ -312,6 +349,7 @@ impl Project {
         let manifest_path = root.join(&manifest_file);
         let doc = read_document(&manifest_path)?;
         let manifest = doc.value.clone();
+        LvglVersion::from_manifest(&manifest)?;
         let mut originals = BTreeMap::from([(manifest_file.clone(), doc)]);
         let mut screens = Vec::new();
         for name in screen_names(&manifest)? {
@@ -365,8 +403,9 @@ impl Project {
             "display dimensions must be positive"
         );
         ensure!(
-            matches!(options.color_depth, 8 | 24 | 32),
-            "display color depth must be 8, 24, or 32"
+            matches!(options.color_depth, 8 | 24 | 32)
+                || (options.lvgl_version == LvglVersion::V9_6 && options.color_depth == 16),
+            "unsupported display color depth for this LVGL version"
         );
         ensure!(
             (1..=255).contains(&options.max_font_types),
@@ -394,7 +433,7 @@ impl Project {
         let screen = format!("{name}.{}.lvglscr", options.screen_name);
         let mut display =
             json!({"color depth":options.color_depth,"resolution":{"width":width,"height":height}});
-        if options.color_depth == 8 {
+        if options.color_depth == 8 && options.lvgl_version == LvglVersion::V7 {
             let palette = match options.palette {
                 None => {
                     crate::palette::parse_palette(include_str!("../assets/DemoKit_Palette.xmc"))?
@@ -425,7 +464,7 @@ impl Project {
         let (root, manifest_file) = project_location(path, true)?;
         let manifest = json!({
             "display":display, "fonts": [], "images": [], "language table": format!("{name}.lvgllang"),
-            "project": {"name": name, "version": "2.0.6"}, "screens": [screen],
+            "project": {"name": name, "version": "2.0.6", "lvgl version": options.lvgl_version.as_str()}, "screens": [screen],
         });
         let mut project = Self {
             manifest_path: root.join(&manifest_file),
@@ -560,6 +599,7 @@ impl Project {
     }
 
     fn manifest_to_save(&self) -> Result<Value> {
+        self.lvgl_version()?;
         ensure!(
             self.manifest_path
                 == self
@@ -1479,6 +1519,7 @@ mod tests {
         let temp = tempdir()?;
         let path = temp.path().join("Custom.lvglp");
         let options = NewProjectOptions {
+            lvgl_version: LvglVersion::V7,
             screen_name: "Landing",
             color_depth: 24,
             max_font_types: 3,

@@ -1,11 +1,13 @@
-//! Standalone Novatek LVGL 7 C export. Build all files in a sibling directory
+//! Version-specific standalone C export. Build all files in a sibling directory
 //! before publishing them, so a bad resource cannot leave a partial export.
 mod assets;
 mod extra_widgets;
 mod firmware;
 mod fonts;
 mod strings;
+mod v9;
 mod widgets;
+use crate::project::LvglVersion;
 
 use crate::project::Project;
 use anyhow::{Context, Result, bail, ensure};
@@ -131,12 +133,31 @@ pub fn export_scope(project: &Project, destination: &Path, scope: Scope) -> Resu
         "manifest",
         &mut notes,
     );
+    let version = project.lvgl_version()?;
+    let modern = version == LvglVersion::V9_6;
+    ensure!(
+        !modern || scope != Scope::Palette,
+        "Novatek display palette export requires LVGL 7"
+    );
     let mut images = assets::Images::new();
     if scope.includes(Scope::Images) {
-        images = assets::export(project, &output_folder(dir, "ui/images")?, &mut notes)?;
+        let folder = output_folder(dir, "ui/images")?;
+        images = if modern {
+            v9::images(project, &folder)?
+        } else {
+            assets::export(project, &folder, &mut notes)?
+        };
     } else if scope == Scope::Screens {
         for spec in array(&project.manifest, "images")? {
-            let gif = field(spec, "filename")?.to_lowercase().ends_with(".gif");
+            let filename = field(spec, "filename")?;
+            let gif = if modern {
+                image::ImageReader::open(project.resource_path(filename)?)?
+                    .with_guessed_format()?
+                    .format()
+                    == Some(image::ImageFormat::Gif)
+            } else {
+                filename.to_lowercase().ends_with(".gif")
+            };
             images.insert(field(spec, "name")?.to_owned(), gif);
         }
     }
@@ -161,7 +182,7 @@ pub fn export_scope(project: &Project, destination: &Path, scope: Scope) -> Resu
     } else {
         0
     };
-    let palette = if scope.includes(Scope::Palette) {
+    let palette = if !modern && scope.includes(Scope::Palette) {
         assets::write_palette(project, dir)?
     } else {
         0
@@ -174,35 +195,38 @@ pub fn export_scope(project: &Project, destination: &Path, scope: Scope) -> Resu
     } else {
         fs::write(
             output_folder(dir, "ui/include")?.join("builder_ui.h"),
-            HEADER,
+            if modern { v9::HEADER } else { HEADER },
         )?;
-        match firmware::validate(project) {
-            Ok(()) => {
-                firmware::write_adapter(project, dir, scope)?;
-                #[cfg(v2_plugin_templates)]
-                if scope == Scope::All {
-                    write_plugin_templates(dir)?;
+        if !modern {
+            match firmware::validate(project) {
+                Ok(()) => {
+                    firmware::write_adapter(project, dir, scope)?;
+                    #[cfg(v2_plugin_templates)]
+                    if scope == Scope::All {
+                        write_plugin_templates(dir)?;
+                    }
                 }
-            }
-            Err(error) => {
-                notes.insert(format!("Firmware adapter omitted: {error:#}"));
+                Err(error) => {
+                    notes.insert(format!("Firmware adapter omitted: {error:#}"));
+                }
             }
         }
     }
+    let target = version.as_str();
     let description = match scope {
         Scope::All => format!(
-            "LVGL 7 C export: {} screens, {widget_count} widgets, {} images, {fonts} fonts",
+            "LVGL {target} C export: {} screens, {widget_count} widgets, {} images, {fonts} fonts",
             project.screens.len(),
             images.len()
         ),
         Scope::Screens => format!(
-            "LVGL 7 screen export: {} screens, {widget_count} widgets",
+            "LVGL {target} screen export: {} screens, {widget_count} widgets",
             project.screens.len()
         ),
-        Scope::Images => format!("LVGL 7 image export: {} images", images.len()),
-        Scope::Fonts => format!("LVGL 7 font export: {fonts} fonts"),
+        Scope::Images => format!("LVGL {target} image export: {} images", images.len()),
+        Scope::Fonts => format!("LVGL {target} font export: {fonts} fonts"),
         Scope::Languages => format!(
-            "LVGL 7 language export: {} language columns",
+            "LVGL {target} language export: {} language columns",
             project
                 .language
                 .as_ref()
@@ -216,11 +240,11 @@ pub fn export_scope(project: &Project, destination: &Path, scope: Scope) -> Resu
         notes.len()
     );
     let mut report = format!("{summary}\n\n");
-    if scope != Scope::All && scope != Scope::Palette {
+    if !modern && scope != Scope::All && scope != Scope::Palette {
         report.push_str("Partial export: overlay the generated files onto a complete export of the same project and directory layout, then rebuild. After deleting or renaming screens or resources, use a fresh full export to remove obsolete C files. The aggregate firmware registration files carry current resource IDs. If another resource category also changed, export that category or use All.\n\n");
     }
     if scope != Scope::Palette {
-        report.push_str(INCLUDE_GUIDE);
+        report.push_str(if modern { v9::GUIDE } else { INCLUDE_GUIDE });
     }
     for note in notes {
         writeln!(report, "- {note}")?;
@@ -257,15 +281,24 @@ fn write_screens(
     notes: &mut BTreeSet<String>,
 ) -> Result<usize> {
     let mut factories = String::from("#include \"builder_ui.h\"\n#include <string.h>\n\n");
-    let palette = assets::palette_colors(project)?;
+    let modern = project.lvgl_version()? == LvglVersion::V9_6;
+    let palette = if modern {
+        Default::default()
+    } else {
+        assets::palette_colors(project)?
+    };
     let mut branches = String::new();
     let mut screen_names = BTreeSet::new();
     let mut count = 0;
     for (i, screen) in project.screens.iter().enumerate() {
         let name = field(&screen.data, "name")?;
         ensure!(screen_names.insert(name), "duplicate screen {name:?}");
-        let (code, n) = widgets::screen(&screen.data, i, images, notes, &palette)
-            .with_context(|| format!("export screen {}", screen.path))?;
+        let (code, n) = (if modern {
+            v9::screen(&screen.data, i, images, notes)
+        } else {
+            widgets::screen(&screen.data, i, images, notes, &palette)
+        })
+        .with_context(|| format!("export screen {}", screen.path))?;
         fs::write(dir.join(format!("screen_{i}.c")), code)?;
         count += n;
         writeln!(

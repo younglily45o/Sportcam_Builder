@@ -7,7 +7,7 @@ const BTN_STATES: &str =
     "Released|Pressed|Disabled|Checked Released|Checked Pressed|Checked Disabled";
 const LAYOUTS: &str = "Off|Center|Column Left|Column Mid|Column Right|Row Top|Row Mid|Row Bottom|Pretty Top|Pretty Mid|Pretty Bottom|Grid";
 
-fn color(value: &Value, palette: &assets::Palette) -> Result<String> {
+pub(super) fn color(value: &Value, palette: &assets::Palette) -> Result<String> {
     let raw = value.as_str().context("expected hexadecimal RGB color")?;
     let hex = raw
         .strip_prefix("0x")
@@ -553,7 +553,7 @@ fn props(
     }
 }
 
-fn localized_text(w: &Value, key: &str) -> Result<Option<String>> {
+pub(super) fn localized_text(w: &Value, key: &str) -> Result<Option<String>> {
     let text = w.get(key).and_then(Value::as_str).unwrap_or("");
     if let Some(id) = w["string id"]
         .as_str()

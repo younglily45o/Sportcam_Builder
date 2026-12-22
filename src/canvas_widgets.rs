@@ -28,6 +28,65 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
                 color(&style(w, 64)["Text"]["text_color"], ink),
             );
         }
+        "Menu" => {
+            draw_box(p, r, st, scale, true);
+            txt(
+                p,
+                r.left_top() + point(6.0 * scale, 12.0 * scale),
+                TextAnchor::LeftCenter,
+                string(&w["title"]),
+                scale,
+                ink,
+            );
+        }
+        "Scale" => {
+            let mode = string(&w["mode"]);
+            let count = number(&w["ticks"], 11.0).clamp(2.0, 256.0) as usize;
+            let major = number(&w["major tick every"], 5.0).max(1.0) as usize;
+            for i in 0..count {
+                let t = i as f32 / (count - 1) as f32;
+                let big = i % major == 0;
+                let len = if big { 8.0 } else { 4.0 } * scale;
+                let (a, b) = if mode.starts_with("Round") {
+                    let radius = r.size().min_elem() * 0.4;
+                    (
+                        polar(r.center(), radius, 135.0 + 270.0 * t),
+                        polar(r.center(), radius - len, 135.0 + 270.0 * t),
+                    )
+                } else if mode.starts_with("Vertical") {
+                    let y = r.bottom() - r.h * t;
+                    (
+                        point(r.center().x, y),
+                        point(
+                            r.center().x + if mode == "Vertical Left" { -len } else { len },
+                            y,
+                        ),
+                    )
+                } else {
+                    let x = r.x + r.w * t;
+                    (
+                        point(x, r.center().y),
+                        point(
+                            x,
+                            r.center().y + if mode == "Horizontal Top" { -len } else { len },
+                        ),
+                    )
+                };
+                p.line_segment([a, b], Stroke::new(scale, ink));
+                if big && flag(&w["show labels"]) {
+                    let min = number(&w["range"]["min"], 0.0);
+                    let max = number(&w["range"]["max"], 100.0);
+                    txt(
+                        p,
+                        b,
+                        TextAnchor::Center,
+                        &format!("{:.0}", min + (max - min) * t),
+                        scale,
+                        ink,
+                    );
+                }
+            }
+        }
         "Tile view" => {}
         "Arc" => {
             let rotation = number(&w["rotation"], 0.0);

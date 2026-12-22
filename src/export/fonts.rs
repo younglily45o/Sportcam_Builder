@@ -7,6 +7,7 @@ fn rasterize(
     size: i32,
     bpp: u8,
     chars: &BTreeSet<char>,
+    version: LvglVersion,
     file: &mut impl Write,
 ) -> Result<(usize, bool)> {
     // ab_glyph measures its scale in ascender-to-descender height. Convert the
@@ -108,9 +109,14 @@ fn rasterize(
     }
     let baseline = (-scaled.descent()).ceil() as i32;
     let height = scaled.ascent().ceil() as i32 + baseline;
+    let bitmap_flag = if version == LvglVersion::V9_6 {
+        ".static_bitmap = 1, "
+    } else {
+        ""
+    };
     writeln!(
         file,
-        "static const lv_font_fmt_txt_cmap_t maps[] = {{\n{cmaps}}};\nstatic lv_font_fmt_txt_dsc_t descriptor = {{ .glyph_bitmap = bitmap, .glyph_dsc = glyphs, .cmaps = maps, .cmap_num = sizeof(maps)/sizeof(maps[0]), .bpp = {bpp} }};\nconst lv_font_t BUILDER_FONT = {{ .get_glyph_dsc = lv_font_get_glyph_dsc_fmt_txt, .get_glyph_bitmap = lv_font_get_bitmap_fmt_txt, .line_height = {height}, .base_line = {baseline}, .dsc = &descriptor }};"
+        "static const lv_font_fmt_txt_cmap_t maps[] = {{\n{cmaps}}};\nstatic lv_font_fmt_txt_dsc_t descriptor = {{ .glyph_bitmap = bitmap, .glyph_dsc = glyphs, .cmaps = maps, .cmap_num = sizeof(maps)/sizeof(maps[0]), .bpp = {bpp} }};\nconst lv_font_t BUILDER_FONT = {{ .get_glyph_dsc = lv_font_get_glyph_dsc_fmt_txt, .get_glyph_bitmap = lv_font_get_bitmap_fmt_txt, .line_height = {height}, .base_line = {baseline}, .dsc = &descriptor, {bitmap_flag}}};"
     )?;
     Ok((missing, large))
 }
@@ -185,8 +191,15 @@ pub(super) fn export(project: &Project, dir: &Path, notes: &mut BTreeSet<String>
             } else {
                 bpp
             };
-            let (missing, large) = rasterize(&font, size, native_bpp, &chars, &mut file)
-                .with_context(|| format!("rasterize {key}"))?;
+            let (missing, large) = rasterize(
+                &font,
+                size,
+                native_bpp,
+                &chars,
+                project.lvgl_version()?,
+                &mut file,
+            )
+            .with_context(|| format!("rasterize {key}"))?;
             file.flush()?;
             if large {
                 notes.insert(format!(

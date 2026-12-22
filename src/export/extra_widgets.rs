@@ -33,7 +33,7 @@ pub(super) fn supports(cls: &str) -> bool {
     )
 }
 
-fn token(value: &str, prefix: &str, allowed: &str) -> Result<String> {
+pub(super) fn token(value: &str, prefix: &str, allowed: &str) -> Result<String> {
     let s = value.replace([' ', '-'], "_").to_ascii_uppercase();
     ensure!(
         allowed.split('|').any(|v| s == v),
@@ -41,7 +41,7 @@ fn token(value: &str, prefix: &str, allowed: &str) -> Result<String> {
     );
     Ok(format!("{prefix}{s}"))
 }
-fn scalar(c: &mut String, obj: &str, w: &Value, fields: &[(&str, &str)]) -> Result<()> {
+pub(super) fn scalar(c: &mut String, obj: &str, w: &Value, fields: &[(&str, &str)]) -> Result<()> {
     for &(key, setter) in fields {
         if let Some(v) = w.get(key) {
             ensure!(
@@ -98,7 +98,7 @@ fn date(c: &mut String, obj: &str, w: &Value, key: &str, tag: &str, setter: &str
     }
     Ok(())
 }
-fn range(c: &mut String, obj: &str, w: &Value, key: &str, func: &str) -> Result<()> {
+pub(super) fn range(c: &mut String, obj: &str, w: &Value, key: &str, func: &str) -> Result<()> {
     if let Some(r) = w.get(key) {
         let (a, b) = (number(r, "min")?, number(r, "max")?);
         ensure!(a < b, "Expected increasing {key}");
@@ -115,7 +115,7 @@ fn records<'a>(w: &'a Value, key: &str) -> Result<&'a [Value]> {
     }
 }
 
-fn fields(row: &Value, count: usize) -> Result<Vec<&str>> {
+pub(super) fn fields(row: &Value, count: usize) -> Result<Vec<&str>> {
     let text = row.as_str().context("Expected @-separated entry")?;
     let values: Vec<_> = text
         .strip_suffix('@')
@@ -126,7 +126,7 @@ fn fields(row: &Value, count: usize) -> Result<Vec<&str>> {
     Ok(values)
 }
 
-fn list_source(name: &str, images: &Images) -> Result<String> {
+pub(super) fn list_source(name: &str, images: &Images) -> Result<String> {
     if name.is_empty() || name == "None" {
         return Ok("NULL".into());
     }
@@ -140,7 +140,7 @@ fn list_source(name: &str, images: &Images) -> Result<String> {
         "AUDIO|VIDEO|LIST|OK|CLOSE|POWER|SETTINGS|HOME|DOWNLOAD|DRIVE|REFRESH|MUTE|VOLUME_MID|VOLUME_MAX|IMAGE|EDIT|PREV|PLAY|PAUSE|STOP|NEXT|EJECT|LEFT|RIGHT|PLUS|MINUS|EYE_OPEN|EYE_CLOSE|WARNING|SHUFFLE|UP|DOWN|LOOP|DIRECTORY|UPLOAD|CALL|CUT|COPY|SAVE|CHARGE|PASTE|BELL|KEYBOARD|GPS|FILE|WIFI|BATTERY_FULL|BATTERY_3|BATTERY_2|BATTERY_1|BATTERY_EMPTY|USB|BLUETOOTH|TRASH|BACKSPACE|SD_CARD|NEW_LINE|DUMMY|BULLET",
     )
 }
-fn validate_selection(w: &Value) -> Result<()> {
+pub(super) fn validate_selection(w: &Value) -> Result<()> {
     if w.get("selected").is_some() {
         let i = u16::try_from(number(w, "selected")?).context("Invalid option index")?;
         if let Some(options) = w["options"].as_str() {

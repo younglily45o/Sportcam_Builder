@@ -294,6 +294,7 @@ impl Studio {
                 w,
                 h,
                 NewProjectOptions {
+                    lvgl_version: Default::default(),
                     screen_name: self.first_screen.trim(),
                     color_depth: self.new_depth,
                     max_font_types: self.new_font_slots,

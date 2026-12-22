@@ -5,7 +5,10 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
-use sportcam_builder::{editing, export, language, palette, project::Project};
+use sportcam_builder::{
+    editing, export, language, palette,
+    project::{LvglVersion, NewProjectOptions, Project},
+};
 use std::{env, ffi::OsString, fs, path::Path};
 
 #[cfg(feature = "desktop")]
@@ -15,7 +18,7 @@ const HELP: &str = "PROJECT may be a .sqlite file or a .lvglp directory manifest
 sportcam-builder [PROJECT]
 sportcam-builder inspect PROJECT
 sportcam-builder copy PROJECT DESTINATION
-sportcam-builder new DESTINATION NAME WIDTH HEIGHT
+sportcam-builder new DESTINATION NAME WIDTH HEIGHT [7|9.6]
 sportcam-builder export PROJECT NEW_OUTPUT_DIR [all|screens|images|fonts|palette|languages]
 sportcam-builder font-bins PROJECT NEW_OUTPUT_DIR
 sportcam-builder language-export PROJECT OUTPUT.xlsx|OUTPUT.csv
@@ -42,7 +45,9 @@ fn run(args: Vec<OsString>) -> Result<()> {
         _ => bail!("Unknown command.\n{HELP}"),
     };
     ensure!(
-        args.len() == count || (text == "export" && args.len() == 4),
+        args.len() == count
+            || (text == "new" && args.len() == 6)
+            || (text == "export" && args.len() == 4),
         "Wrong number of arguments.\n{HELP}"
     );
     let path = Path::new(&args[1]);
@@ -50,7 +55,22 @@ fn run(args: Vec<OsString>) -> Result<()> {
         let name = args[2].to_str().context("Expected UTF-8 project name")?;
         let w = args[3].to_str().context("Invalid width")?.parse()?;
         let h = args[4].to_str().context("Invalid height")?.parse()?;
-        Project::create(path, name, w, h)?;
+        let version = args
+            .get(5)
+            .map(|s| LvglVersion::parse(s.to_str().context("Invalid LVGL version")?))
+            .transpose()?
+            .unwrap_or_default();
+        Project::create_with_options(
+            path,
+            name,
+            w,
+            h,
+            NewProjectOptions {
+                lvgl_version: version,
+                color_depth: if version == LvglVersion::V9_6 { 16 } else { 8 },
+                ..Default::default()
+            },
+        )?;
         return Ok(());
     }
     let mut project = Project::open(path)?;
@@ -63,7 +83,7 @@ fn run(args: Vec<OsString>) -> Result<()> {
                 }
             }
             let lang = project.language.as_ref();
-            let output = json!({"project":project.manifest["project"],"display":project.manifest["display"],
+            let output = json!({"lvgl_version":project.lvgl_version()?.as_str(),"project":project.manifest["project"],"display":project.manifest["display"],
               "screens":project.screens.len(),"widgets":widgets,"images":project.manifest["images"].as_array().map(Vec::len),
               "fonts":project.manifest["fonts"].as_array().map(Vec::len),"languages":lang.and_then(|l|l["languages"].as_array()).map(Vec::len),
               "string_ids":lang.and_then(|l|l["string id"].as_array()).map(Vec::len)});
