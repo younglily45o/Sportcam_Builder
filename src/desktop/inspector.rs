@@ -163,20 +163,37 @@ const STYLE_GROUPS: &[(&str, &[&str])] = &[
 ];
 
 pub(super) fn row<R>(ui: &mut Ui<'_>, label: &str, value: impl FnOnce(&mut Ui<'_>) -> R) -> R {
-    ui.row().w_fill().gap(4).items_center().children(|ui| {
-        ui.text(label)
-            .w(Sizing::Percent(0.43))
-            .truncate()
-            .tooltip(label);
-        value(ui)
-    })
+    ui.row()
+        .w_fill()
+        .px(5)
+        .gap(4)
+        .items_center()
+        .children(|ui| {
+            ui.text(label)
+                .w(Sizing::Percent(0.43))
+                .truncate()
+                .tooltip(label);
+            value(ui)
+        })
 }
 
 pub(super) fn heading(ui: &mut Ui<'_>) {
-    row(ui, "Property", |ui| {
-        ui.text("Value").font_semibold();
-    });
-    ui.separator();
+    let theme = ui.theme();
+    ui.row()
+        .w_fill()
+        .items_center()
+        .bg(theme.muted)
+        .rounded_sm()
+        .px(5)
+        .py(4)
+        .gap(4)
+        .children(|ui| {
+            ui.text("Property")
+                .w(Sizing::Percent(0.43))
+                .text_sm()
+                .font_semibold();
+            ui.text("Value").text_sm().font_semibold();
+        });
 }
 
 fn scalar(ui: &mut Ui<'_>, key: &str, v: &mut Value) -> bool {

@@ -415,6 +415,12 @@ impl Canvas {
                 let running = self.preview.is_some();
                 if ui
                     .button(if running { "Stop" } else { "Run" })
+                    .icon(if running {
+                        cpui::IconName::Stop
+                    } else {
+                        cpui::IconName::Play
+                    })
+                    .outline()
                     .small()
                     .tooltip("Try controls in this screen")
                     .clicked()
@@ -656,7 +662,20 @@ impl Canvas {
             opacity: 1.0,
             time: self.time,
         };
-        painter.rect_filled(viewport, 0.0, Color::hex(0x1f242c));
+        painter.rect_filled(viewport, 0.0, Color::hex(0x101923));
+        let grid = Stroke::new(1.0, Color::hex(0x1d2a38));
+        // Anchor the work surface to the screen origin as the view is panned.
+        let pitch = 24.0;
+        let mut x = viewport.x + (display.x - viewport.x).rem_euclid(pitch);
+        while x < viewport.right() {
+            painter.line_segment([point(x, viewport.y), point(x, viewport.bottom())], grid);
+            x += pitch;
+        }
+        let mut y = viewport.y + (display.y - viewport.y).rem_euclid(pitch);
+        while y < viewport.bottom() {
+            painter.line_segment([point(viewport.x, y), point(viewport.right(), y)], grid);
+            y += pitch;
+        }
         painter.rect_filled(display, 0.0, color(&current.data["screen color"], BLACK));
         let lang = Language::new(project.language.as_ref(), self.language);
         let sources: HashMap<_, _> = items(&project.manifest["images"])
@@ -811,7 +830,7 @@ impl Canvas {
         painter.rect_stroke(
             display,
             0.0,
-            Stroke::new(1.0_f32, Color::hex(0x6f6f6f)),
+            Stroke::new(1.0_f32, Color::hex(0x577087)),
             Edge::Outside,
         );
         if let Some(preview) = self.preview.as_ref() {
@@ -829,7 +848,7 @@ impl Canvas {
             let ink = if node.locked {
                 Color::hex(0xf4bb68)
             } else {
-                Color::hex(0x3adacc)
+                Color::hex(0x81caff)
             };
             p.rect_stroke(node.rect, 0.0, Stroke::new(1.5_f32, ink), Edge::Inside);
             if !node.locked {

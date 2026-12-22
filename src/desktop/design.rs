@@ -3,14 +3,31 @@ use cpui::{Bitmap, IconName, Response, TreeUi, Ui};
 use serde_json::Value;
 use sportcam_builder::{canvas::ToolboxWidget, editing};
 
+#[derive(Clone, Copy, PartialEq)]
+enum SidePanel {
+    Widgets,
+    Layers,
+    Inspector,
+}
+
 impl Studio {
     pub(super) fn design(&mut self, ui: &mut Ui<'_>) {
         if self.project.is_none() {
             return;
         }
-        let mut widths = ui.local("design-pane-widths", || (190., 300., 325.));
+        let mut widths = ui.local("design-pane-widths", || (204., 308., 325.));
         if self.preview {
             self.design_canvas(ui);
+        } else if ui.available_width() < 204. + 308. + 520. {
+            // Below the width needed by both docks and the canvas, share one dock.
+            let mut width = ui.local("compact-dock-width", || 260.);
+            ui.resizable(&mut width)
+                .min(224)
+                .max(380)
+                .min_rest(440)
+                .first(|ui| self.compact_dock(ui))
+                .second(|ui| self.design_canvas(ui));
+            ui.local_mut("compact-dock-width", || width, |saved| *saved = width);
         } else {
             ui.resizable(&mut widths.0)
                 .min(175)
@@ -30,23 +47,53 @@ impl Studio {
                                 .min(110)
                                 .min_rest(210)
                                 .first(|ui| self.scene_tree(ui))
-                                .second(|ui| {
-                                    ui.scroll()
-                                        .fill()
-                                        .p(10)
-                                        .gap(6)
-                                        .children(|ui| self.inspector(ui));
-                                });
+                                .second(|ui| self.inspector_panel(ui));
                         });
                 });
         }
         ui.local_mut("design-pane-widths", || widths, |kept| *kept = widths);
     }
 
+    fn inspector_panel(&mut self, ui: &mut Ui<'_>) {
+        let surface = ui.theme().surface;
+        ui.scroll()
+            .fill()
+            .p(12)
+            .bg(surface)
+            .gap(6)
+            .children(|ui| self.inspector(ui));
+    }
+
+    fn compact_dock(&mut self, ui: &mut Ui<'_>) {
+        let mut panel = ui.local("compact-dock-tab", || SidePanel::Widgets);
+        let surface = ui.theme().surface;
+        ui.column().fill().bg(surface).children(|ui| {
+            ui.row().w_fill().p(8).children(|ui| {
+                ui.segmented(&mut panel)
+                    .small()
+                    .aria_label("Design panels")
+                    .children(|tabs| {
+                        tabs.item(SidePanel::Widgets, "Widgets");
+                        tabs.item(SidePanel::Layers, "Layers");
+                        tabs.item(SidePanel::Inspector, "Inspector");
+                    });
+            });
+            ui.separator();
+            match panel {
+                SidePanel::Widgets => ui.key("tools", |ui| self.toolbox(ui)),
+                SidePanel::Layers => ui.key("scene", |ui| self.scene_tree(ui)),
+                SidePanel::Inspector => ui.key("inspector", |ui| self.inspector_panel(ui)),
+            }
+        });
+        ui.local_mut("compact-dock-tab", || panel, |saved| *saved = panel);
+    }
+
     fn toolbox(&mut self, ui: &mut Ui<'_>) {
-        ui.column().fill().p(8).gap(6).children(|ui| {
-            ui.heading("Widget box");
+        let surface = ui.theme().surface;
+        ui.column().fill().bg(surface).p(10).gap(8).children(|ui| {
+            super::panel_heading(ui, IconName::Modules, "Widget box");
             ui.text_input(&mut self.widget_filter)
+                .icon(IconName::Search)
                 .placeholder("Filter widgets")
                 .aria_label("Filter widgets");
             let query = self.widget_filter.trim().to_lowercase();
@@ -171,9 +218,10 @@ impl Studio {
     }
 
     fn scene_tree(&mut self, ui: &mut Ui<'_>) {
-        ui.column().fill().p(8).gap(4).children(|ui| {
+        let surface = ui.theme().surface;
+        ui.column().fill().bg(surface).p(10).gap(5).children(|ui| {
             ui.row().w_fill().gap(4).children(|ui| {
-                ui.heading("Screens");
+                super::panel_heading(ui, IconName::Monitor, "Screens");
                 ui.spacer();
                 let add = ui
                     .button("Add screen")
@@ -214,7 +262,7 @@ impl Studio {
                 self.clear_selection();
             }
             ui.separator();
-            ui.heading("Layers");
+            super::panel_heading(ui, IconName::ListTree, "Layers");
             let Some(screen) = self
                 .project
                 .as_ref()
@@ -283,35 +331,51 @@ impl Studio {
     }
 
     fn design_canvas(&mut self, ui: &mut Ui<'_>) {
-        ui.column().fill().p(6).gap(6).children(|ui| {
-            ui.flow().w_fill().gap(4).children(|ui| {
+        ui.column().fill().p(8).gap(6).children(|ui| {
+            ui.row().w_fill().items_center().gap(4).children(|ui| {
+                if let Some(screen) = self
+                    .project
+                    .as_ref()
+                    .and_then(|p| p.screens.get(self.screen))
+                {
+                    ui.heading(screen.data["name"].as_str().unwrap_or("Screen"))
+                        .text_size(15)
+                        .w_fill()
+                        .truncate();
+                }
                 if ui
                     .button(if self.preview {
                         "Back to design"
                     } else {
                         "Canvas only"
                     })
+                    .icon(IconName::Expand)
+                    .ghost()
                     .small()
                     .clicked()
                 {
                     self.preview = !self.preview;
                 }
                 if !self.preview && !self.canvas.is_running() {
-                    for (label, hint, action, enabled) in [
+                    ui.vertical_separator();
+                    for (label, icon, hint, action, enabled) in [
                         (
                             "Copy",
+                            IconName::Copy,
                             "Ctrl+C",
                             WidgetAction::Copy,
                             self.selection.is_some(),
                         ),
                         (
                             "Paste",
+                            IconName::Clipboard,
                             "Ctrl+V",
                             WidgetAction::Paste,
                             self.clipboard.is_some(),
                         ),
                         (
                             "Delete",
+                            IconName::Trash,
                             "Delete",
                             WidgetAction::Remove,
                             self.selection.is_some(),
@@ -319,8 +383,11 @@ impl Studio {
                     ] {
                         if ui
                             .button(label)
+                            .icon(icon)
+                            .icon_only()
+                            .ghost()
                             .small()
-                            .tooltip(hint)
+                            .tooltip(format_args!("{label} ({hint})"))
                             .disabled(!enabled)
                             .clicked()
                         {
@@ -328,8 +395,13 @@ impl Studio {
                         }
                     }
                 }
+                ui.vertical_separator();
                 if ui
                     .button("Undo")
+                    .icon(IconName::Undo)
+                    .icon_only()
+                    .tooltip("Undo (Ctrl+Z)")
+                    .ghost()
                     .small()
                     .disabled(self.current == 0)
                     .clicked()
@@ -338,6 +410,10 @@ impl Studio {
                 }
                 if ui
                     .button("Redo")
+                    .icon(IconName::Redo)
+                    .icon_only()
+                    .tooltip("Redo (Ctrl+Y)")
+                    .ghost()
                     .small()
                     .disabled(self.current + 1 >= self.history.len())
                     .clicked()
@@ -387,8 +463,8 @@ impl Studio {
                         .small()
                         .aria_label("Inspector view")
                         .children(|tabs| {
-                            tabs.item(false, "Properties");
-                            tabs.item(true, "Styles");
+                            tabs.item(false, "Properties").icon(IconName::Settings);
+                            tabs.item(true, "Styles").icon(IconName::Brush);
                         });
                     if self.show_styles {
                         edited |= inspector::styles(
@@ -401,7 +477,7 @@ impl Studio {
                         return;
                     }
                 } else {
-                    ui.heading("Screen properties");
+                    super::panel_heading(ui, IconName::Settings, "Screen properties");
                 }
                 inspector::heading(ui);
                 for key in [

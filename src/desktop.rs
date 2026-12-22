@@ -457,20 +457,88 @@ impl Studio {
         }
     }
 
+    fn welcome(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        ui.column()
+            .fill()
+            .items_center()
+            .justify_center()
+            .p(24)
+            .children(|ui| {
+                ui.column()
+                    .w(458)
+                    .p(26)
+                    .gap(16)
+                    .bg(theme.surface)
+                    .bordered()
+                    .rounded_lg()
+                    .children(|ui| {
+                        ui.icon(IconName::FolderOpen)
+                            .size(32)
+                            .text_color(theme.accent);
+                        ui.heading("Open an LVGLBuilder project").text_size(23);
+                        ui.row().gap(8).children(|ui| {
+                            if ui
+                                .button("Open project…")
+                                .primary()
+                                .icon(IconName::FolderOpen)
+                                .clicked()
+                            {
+                                self.pick(ui, Picker::Open);
+                            }
+                            if ui
+                                .button("Create project…")
+                                .outline()
+                                .icon(IconName::FilePlus)
+                                .clicked()
+                            {
+                                self.new_dialog = true;
+                            }
+                        });
+                        if !self.preferences.recent.is_empty() {
+                            ui.separator();
+                            ui.text("Recent projects").font_semibold().muted();
+                            let mut chosen = None;
+                            for path in self.preferences.recent.iter().take(4) {
+                                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                                if ui.key(path, |ui| {
+                                    ui.button(&name)
+                                        .ghost()
+                                        .icon(IconName::File)
+                                        .tooltip(path.display())
+                                        .clicked()
+                                }) {
+                                    chosen = Some(path.clone());
+                                }
+                            }
+                            if let Some(path) = chosen {
+                                self.request(Action::Open(path));
+                            }
+                        }
+                    });
+            });
+    }
+
     fn toolbar(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
         let has_project = self.project.is_some();
+        let compact = ui.available_width() < 980.;
         ui.row()
             .w_fill()
-            .px(12)
-            .py(6)
+            .px(14)
+            .py(8)
             .gap(5)
+            .items_center()
             .bg(theme.surface)
             .children(|ui| {
-                ui.icon(IconName::Layers).size(20).text_color(theme.accent);
-                ui.heading("Sportcam Builder").text_size(18);
+                ui.row().p(5).bg(theme.accent).rounded_md().children(|ui| {
+                    ui.icon(IconName::Camera)
+                        .size(19)
+                        .text_color(theme.accent_foreground);
+                });
+                ui.heading("Sportcam Builder").text_size(17);
                 ui.vertical_separator();
-                if ui.button("New").ghost().clicked() {
+                if ui.button("New").ghost().icon(IconName::FilePlus).clicked() {
                     self.new_dialog = true;
                 }
                 if ui
@@ -483,9 +551,15 @@ impl Studio {
                 }
                 let recent = ui
                     .button("Recent")
+                    .icon(IconName::History)
                     .ghost()
-                    .disabled(self.preferences.recent.is_empty())
-                    .response();
+                    .disabled(self.preferences.recent.is_empty());
+                let recent = if compact {
+                    recent.icon_only().tooltip("Recent projects")
+                } else {
+                    recent
+                }
+                .response();
                 let choice = ui
                     .dropdown_menu(&recent)
                     .children(|ui| {
@@ -511,7 +585,11 @@ impl Studio {
                     if ui.button("Save as…").ghost().clicked() {
                         self.save_after_edit = Some(true);
                     }
-                    let trigger = ui.button("Export C…").outline().response();
+                    let trigger = ui
+                        .button("Export C…")
+                        .outline()
+                        .icon(IconName::Code)
+                        .response();
                     ui.dropdown_menu(&trigger).children(|ui| {
                         for (label, scope) in [
                             ("Full project", export::Scope::All),
@@ -527,35 +605,52 @@ impl Studio {
                         }
                     });
                     ui.spacer();
-                    if ui.button("Close project").ghost().clicked() {
+                    let close = ui.button("Close project").ghost().icon(IconName::LogOut);
+                    let close = if compact {
+                        close.icon_only().tooltip("Close project")
+                    } else {
+                        close
+                    };
+                    if close.clicked() {
                         self.request(Action::Close);
                     }
                 }
             });
         let dirty = self.dirty();
         if let Some(p) = &self.project {
-            ui.row().w_fill().px(12).py(5).gap(8).children(|ui| {
-                ui.segmented(&mut self.page)
-                    .small()
-                    .aria_label("Workspace")
-                    .children(|tabs| {
-                        tabs.item(Page::Design, "Design");
-                        tabs.item(Page::Resources, "Resources");
-                        tabs.item(Page::Languages, "Languages");
-                        tabs.item(Page::Settings, "Display & project");
-                    });
-                ui.spacer();
-                ui.text(
-                    p.manifest_path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy(),
-                )
-                .muted();
-                if dirty {
-                    ui.text("Modified").text_color(theme.warning);
-                }
-            });
+            ui.row()
+                .w_fill()
+                .px(14)
+                .py(6)
+                .items_center()
+                .gap(8)
+                .children(|ui| {
+                    ui.segmented(&mut self.page)
+                        .aria_label("Workspace")
+                        .children(|tabs| {
+                            tabs.item(Page::Design, "Design").icon(IconName::PenTool);
+                            tabs.item(Page::Resources, "Resources")
+                                .icon(IconName::Image);
+                            tabs.item(Page::Languages, "Languages")
+                                .icon(IconName::Globe);
+                            tabs.item(Page::Settings, "Display & project")
+                                .icon(IconName::Settings);
+                        });
+                    ui.spacer();
+                    ui.icon(IconName::File)
+                        .size(14)
+                        .text_color(theme.muted_foreground);
+                    ui.text(
+                        p.manifest_path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy(),
+                    )
+                    .muted();
+                    if dirty {
+                        ui.text("Modified").text_color(theme.warning);
+                    }
+                });
         }
     }
 
@@ -810,6 +905,14 @@ impl Studio {
     }
 }
 
+fn panel_heading(ui: &mut Ui<'_>, icon: IconName, title: &str) {
+    let accent = ui.theme().accent;
+    ui.row().items_center().gap(7).children(|ui| {
+        ui.icon(icon).size(16).text_color(accent);
+        ui.heading(title).text_size(15);
+    });
+}
+
 fn dialog_buttons(ui: &mut Ui<'_>, accept: &str) -> (bool, bool) {
     ui.row().gap(8).children(|ui| {
         (
@@ -921,22 +1024,7 @@ impl App for Studio {
                             Page::Settings => self.settings(ui),
                         }
                     } else {
-                        ui.column().fill().p(32).gap(12).children(|ui| {
-                            ui.heading("Open an LVGLBuilder project");
-                            ui.row().gap(8).children(|ui| {
-                                if ui
-                                    .button("Open project…")
-                                    .primary()
-                                    .icon(IconName::FolderOpen)
-                                    .clicked()
-                                {
-                                    self.pick(ui, Picker::Open);
-                                }
-                                if ui.button("Create project…").outline().clicked() {
-                                    self.new_dialog = true;
-                                }
-                            });
-                        });
+                        self.welcome(ui);
                     }
                 });
                 if !self.status.is_empty() {
@@ -946,7 +1034,20 @@ impl App for Studio {
                         .bg(theme.surface)
                         .px(12)
                         .py(4)
+                        .gap(6)
+                        .items_center()
                         .children(|ui| {
+                            ui.icon(if self.error {
+                                IconName::Warning
+                            } else {
+                                IconName::Info
+                            })
+                            .size(13)
+                            .text_color(if self.error {
+                                theme.danger
+                            } else {
+                                theme.accent
+                            });
                             ui.text(&self.status).text_sm().text_color(if self.error {
                                 theme.danger
                             } else {
@@ -999,6 +1100,32 @@ impl App for Studio {
 mod tests {
     use super::*;
     use cpui_test::{Harness, Role, Setup};
+
+    #[test]
+    fn narrow_workspace_shares_one_dock_and_keeps_selection_on_resize() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut project =
+            Project::create(&dir.path().join("Camera/Camera.lvglp"), "Camera", 320, 240)?;
+        editing::add(&mut project.screens[0].data, &[], "lv_label", 240)?;
+        let mut studio = Studio::new();
+        studio.project = Some(project);
+        let mut h = Harness::with(Setup::new().size(860, 560), studio);
+        h.settle();
+        h.get(Role::Button, "Label");
+        assert!(h.get(Role::Image, "Screen canvas").rect().w > 500.);
+        h.click(Role::RadioButton, "Layers");
+        h.click(Role::TreeItem, "label_1");
+        h.click(Role::RadioButton, "Inspector");
+        h.get(Role::ComboBox, "Long mode");
+        h.resize(1360, 850);
+        h.settle();
+        assert!(h.find(Role::RadioGroup, "Design panels").is_none());
+        h.get(Role::TreeItem, "label_1");
+        h.get(Role::Button, "Label");
+        h.get(Role::ComboBox, "Long mode");
+        assert_eq!(h.app.selection, Some(vec![0]));
+        Ok(())
+    }
 
     #[test]
     fn widget_box_retains_collapsed_groups_after_filtering() -> Result<()> {

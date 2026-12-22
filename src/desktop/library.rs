@@ -73,7 +73,7 @@ impl Studio {
         let p = self.project.as_mut().unwrap();
         ui.column().fill().p(16).gap(8).children(|ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.heading("Project resources");
+                super::panel_heading(ui, IconName::Image, "Project resources");
                 let previous = self.asset_kind;
                 ui.segmented(&mut self.asset_kind)
                     .aria_label("Resource type")
@@ -374,7 +374,7 @@ impl Studio {
         let mut msg = None;
         let p = self.project.as_mut().unwrap();
         ui.column().fill().p(16).gap(8).children(|ui| {
-            ui.heading("Language table");
+            super::panel_heading(ui, IconName::Globe, "Language table");
             let Some(table) = p.language.as_mut() else {
                 ui.text("This project has no language table.");
                 return;
@@ -650,7 +650,7 @@ impl Studio {
         let mut edited = false;
         let mut err = None;
         ui.scroll().fill().p(16).gap(10).children(|ui| {
-            ui.heading("Display & project");
+            super::panel_heading(ui, IconName::Monitor, "Display & project");
             let old = (
                 self.preferences.autosave_minutes,
                 self.preferences.undo_limit,
