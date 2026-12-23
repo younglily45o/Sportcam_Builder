@@ -37,8 +37,9 @@ sportcam-builder [PROJECT]
 sportcam-builder inspect PROJECT
 sportcam-builder copy PROJECT DESTINATION
 sportcam-builder new DESTINATION NAME WIDTH HEIGHT [7|9.6]
-sportcam-builder export PROJECT NEW_OUTPUT_DIR [all|screens|images|fonts|palette|languages]
-sportcam-builder font-bins PROJECT NEW_OUTPUT_DIR
+sportcam-builder export PROJECT OUTPUT_DIR [all|screens|images|fonts|palette|languages]
+sportcam-builder export PROJECT OUTPUT_DIR UIFlowLVGL
+sportcam-builder font-bins PROJECT OUTPUT_DIR
 sportcam-builder language-export PROJECT OUTPUT.xlsx|OUTPUT.csv
 sportcam-builder language-import PROJECT INPUT.xlsx|INPUT.csv
 sportcam-builder palette-import PROJECT INPUT.xmc";
@@ -114,6 +115,14 @@ fn run(args: Vec<OsString>) -> Result<()> {
             "{}",
             sportcam_builder::fontbin::export(&project, Path::new(&args[2]))?
         ),
+        "export"
+            if args
+                .get(3)
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("UIFlowLVGL")) =>
+        {
+            println!("{}", export::uiflow::export(&project, Path::new(&args[2]))?);
+        }
         "export" => {
             let scope = match args.get(3).and_then(|s| s.to_str()).unwrap_or("all") {
                 "all" => export::Scope::All,
@@ -141,8 +150,7 @@ fn run(args: Vec<OsString>) -> Result<()> {
                     .unwrap_or(Path::new(".")),
             )?;
             language::write_file(table, p, out.as_file_mut())?;
-            out.persist_noclobber(p)
-                .context("Choose an unused output filename")?;
+            out.persist(p).context("write exported language table")?;
         }
         "language-import" => {
             let table = project

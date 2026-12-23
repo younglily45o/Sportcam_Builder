@@ -251,7 +251,8 @@ fn scalar(ui: &mut Ui<'_>, key: &str, v: &mut Value) -> bool {
                     .and_then(|hex| u32::from_str_radix(hex, 16).ok())
             {
                 let mut color = Color::hex(rgb);
-                if ui.color_picker(&mut color).aria_label(key).changed() {
+                let tr = translator(ui);
+                if ui.color_picker(&mut color).aria_label(tr(key)).changed() {
                     let byte = |c: f32| (c.clamp(0., 1.) * 255.).round() as u8;
                     *s = format!(
                         "0x{:02x}{:02x}{:02x}",
@@ -276,6 +277,10 @@ fn scalar(ui: &mut Ui<'_>, key: &str, v: &mut Value) -> bool {
 }
 
 pub(super) fn editor(ui: &mut Ui<'_>, key: &str, v: &mut Value) -> bool {
+    edit_field(ui, key, v, false)
+}
+
+fn edit_field(ui: &mut Ui<'_>, key: &str, v: &mut Value, modern_widget: bool) -> bool {
     let tr = translator(ui);
     ui.key(key, |ui| match v {
         Value::Object(map) => {
@@ -306,9 +311,10 @@ pub(super) fn editor(ui: &mut Ui<'_>, key: &str, v: &mut Value) -> bool {
                     }
                     if ui.button(tr("Add entry")).small().clicked() {
                         items.push(
-                            items
-                                .last()
-                                .cloned()
+                            modern_widget
+                                .then(|| sportcam_builder::widget_catalog::entry_default(key))
+                                .flatten()
+                                .or_else(|| items.last().cloned())
                                 .unwrap_or(Value::String(String::new())),
                         );
                         changed = true;
@@ -401,6 +407,10 @@ pub(super) fn properties(
                         .changed()
                 }) {
                     node[key] = count.into();
+                    if modern && let Some(cells) = node.get_mut("cells").and_then(Value::as_array_mut) {
+                        let coordinate = if key == "row count" { "row" } else { "column" };
+                        cells.retain(|c| c[coordinate].as_i64().is_some_and(|n| (0..count).contains(&n)));
+                    }
                     changed = true;
                 }
             }
@@ -520,11 +530,36 @@ pub(super) fn properties(
                 }
             }
         }
+        let modern_options = if modern {
+            sportcam_builder::widget_catalog::lvgl96_options(&class)
+        } else {
+            Value::Null
+        };
+        if let Some(defaults) = modern_options.as_object() {
+            for (key, default) in defaults {
+                let mut value = node.get(key).unwrap_or(default).clone();
+                let edited = match (key.as_str(), &mut value) {
+                    ("released left" | "released right", Value::String(name)) => {
+                        let names = images.as_array().into_iter().flatten().filter_map(|image| image["name"].as_str());
+                        select_string(ui, key, name, std::iter::once("default").chain(names))
+                    }
+                    (_, Value::String(name)) if options(&class, key).is_some() => {
+                        select_enum(ui, key, name, options(&class, key).unwrap())
+                    }
+                    _ => edit_field(ui, key, &mut value, true),
+                };
+                if edited {
+                    node[key] = value;
+                    changed = true;
+                }
+            }
+        }
         let Some(fields) = node.as_object_mut() else {
             return;
         };
         for (k, v) in fields {
-            if extra.contains(&k.as_str())
+            if modern_options.get(k).is_some() || extra.contains(&k.as_str())
+                || (modern && matches!((class.as_str(),k.as_str()),("lv_animimg","frames"|"duration ms"|"play count")|("lv_span","spans"|"indent"|"max lines"|"overflow"|"content height")|("lv_lottie","animation file"|"animation json")))
                 || (class == "lv_table" && matches!(k.as_str(), "row count" | "column count"))
             {
                 continue;
@@ -564,6 +599,7 @@ pub(super) fn properties(
                             fonts.iter().map(String::as_str),
                         )
                     }
+                    ("lv_chart","add series",Value::Array(series)) if modern => chart_series_editor(ui,series),
                     ("lv_scale", "mode", Value::String(s)) => select_enum(ui, "Mode", s, "Horizontal Top|Horizontal Bottom|Vertical Left|Vertical Right|Round Inner|Round Outer"),
                     ("lv_label", "long mode", Value::String(s)) => select_enum(
                         ui,
@@ -589,7 +625,7 @@ pub(super) fn properties(
                     (class, key, Value::String(s)) if options(class, key).is_some() => {
                         select_enum(ui, key, s, options(class, key).unwrap())
                     }
-                    (_, _, value) => editor(ui, k, value),
+                    (_, _, value) => edit_field(ui, k, value, modern),
                 };
             }
         }
@@ -606,8 +642,51 @@ pub(super) fn properties(
     changed
 }
 
+fn chart_series_editor(ui: &mut Ui<'_>, series: &mut Vec<Value>) -> bool {
+    let tr = translator(ui);
+    let mut changed = false;
+    ui.collapsible(format!("{} ({})", tr("Chart series"), series.len()))
+        .children(|ui| {
+            let mut remove = None;
+            for (index, item) in series.iter_mut().enumerate() {
+                ui.key(index, |ui| {
+                    if let Some((axis, color, values)) =
+                        sportcam_builder::widget_catalog::chart_series(item)
+                    {
+                        let mut axis = axis.to_owned();
+                        let mut color = Value::from(color);
+                        let mut values = Value::from(values);
+                        let edited = select_enum(ui, "Y axis", &mut axis, "Primary|Secondary");
+                        let edited = editor(ui, "Series color", &mut color) || edited;
+                        let edited = editor(ui, "Values (comma-separated)", &mut values) || edited;
+                        if edited {
+                            *item = json!({"axis":axis,"color":color,"values":values});
+                            changed = true;
+                        }
+                    } else {
+                        changed |= editor(ui, "Series", item);
+                    }
+                    if ui.button(tr("Remove entry")).small().clicked() {
+                        remove = Some(index);
+                    }
+                });
+            }
+            if let Some(index) = remove {
+                series.remove(index);
+                changed = true;
+            }
+            if ui.button(tr("Add series")).small().clicked() {
+                series.push(json!({"axis":"Primary","color":"0x2196f3","values":"10,20,30"}));
+                changed = true;
+            }
+        });
+    changed
+}
+
 fn options(class: &str, key: &str) -> Option<&'static str> {
     Some(match (class, key) {
+        (_, "orientation") => "Auto|Horizontal|Vertical",
+        ("lv_calendar", "calendar header") => "None|Arrow|Dropdown",
         (_, "text align") => "Left|Center|Right|Auto",
         (_, "layout") => {
             "Off|Center|Column Left|Column Mid|Column Right|Row Top|Row Mid|Row Bottom|Pretty Top|Pretty Mid|Pretty Bottom|Grid"
@@ -635,6 +714,7 @@ fn options(class: &str, key: &str) -> Option<&'static str> {
 
 pub(super) fn styles(
     ui: &mut Ui<'_>,
+    modern: bool,
     node: &mut Value,
     index: &mut usize,
     fonts: &Value,
@@ -643,6 +723,7 @@ pub(super) fn styles(
     let tr = translator(ui);
     let class = node["class"].as_str().unwrap_or_default().to_owned();
     let extra: &[u8] = match class.as_str() {
+        "lv_chart" if modern => &[4],
         "lv_checkbox" => &[64],
         "lv_msgbox" => &[64, 65],
         "lv_arc" => &[2],
@@ -684,7 +765,12 @@ pub(super) fn styles(
     let mut parts = Vec::new();
     for s in styles.iter() {
         if !parts.iter().any(|(p, _)| p == &s["part"]) {
-            parts.push((s["part"].clone(), part_name(&class, &s["part"])));
+            let label = match (modern, class.as_str(), s["part"].as_u64()) {
+                (true, "lv_chart", Some(4)) => "LV_PART_INDICATOR".to_owned(),
+                (true, "lv_chart", Some(2)) => "LV_PART_ITEMS".to_owned(),
+                _ => part_name(&class, &s["part"]),
+            };
+            parts.push((s["part"].clone(), label));
         }
     }
     row(ui, "Part", |ui| {
@@ -733,10 +819,29 @@ pub(super) fn styles(
         .iter()
         .map(|(name, _)| name.to_string())
         .collect();
+    let special_group = if modern {
+        match class.as_str() {
+            "lv_arc" | "lv_spinner" => Some((
+                "Arc",
+                &["arc_color", "arc_width", "arc_opa", "arc_rounded"][..],
+            )),
+            "lv_scale" => Some(("Ticks", &["length"][..])),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some((name, _)) = special_group {
+        groups.push(name.into());
+    }
     groups.extend(
         style
             .iter()
-            .filter(|(g, v)| v.is_object() && !STYLE_GROUPS.iter().any(|(name, _)| name == g))
+            .filter(|(g, v)| {
+                v.is_object()
+                    && !STYLE_GROUPS.iter().any(|(name, _)| name == g)
+                    && special_group.is_none_or(|(name, _)| name != *g)
+            })
             .map(|(g, _)| g.clone()),
     );
     for group in groups {
@@ -746,6 +851,9 @@ pub(super) fn styles(
             .into_iter()
             .flat_map(|(_, keys)| keys.iter().map(|k| k.to_string()))
             .collect();
+        if let Some((_, props)) = special_group.filter(|(name, _)| name == &group) {
+            keys.extend(props.iter().map(|s| s.to_string()));
+        }
         if let Some(existing) = style.get(&group) {
             let Some(fields) = existing.as_object() else {
                 continue;
@@ -916,7 +1024,9 @@ fn style_editor(
                 "Strikethrough",
                 "Underline + strikethrough",
             ],
-            "clip_corner" | "border_post" | "line_rounded" | "pattern_repeat" => &["Off", "On"],
+            "clip_corner" | "border_post" | "line_rounded" | "arc_rounded" | "pattern_repeat" => {
+                &["Off", "On"]
+            }
             k if k.ends_with("_blend_mode") => &["Normal", "Additive", "Subtractive"],
             _ => &[],
         };
@@ -1036,4 +1146,206 @@ fn part_name(class: &str, part: &Value) -> String {
         other => other.trim_start_matches("lv_"),
     };
     format!("{}_PART_{name}", class.to_uppercase())
+}
+
+pub(super) fn media_properties(
+    ui: &mut Ui,
+    node: &mut Value,
+    images: &Value,
+    fonts: &Value,
+) -> anyhow::Result<bool> {
+    let tr = translator(ui);
+    let animation = match node["class"].as_str() {
+        Some("lv_lottie") => {
+            let filename = node["animation file"].as_str().unwrap_or("");
+            if !filename.is_empty() {
+                ui.text(filename).selectable();
+            }
+            let files =
+                super::library::panel_files(ui, "lottie-json", "Import Lottie JSON…", || {
+                    cpui::FileDialog::open_file().filter("Lottie JSON", &["json"])
+                })?;
+            if let Some(path) = files.first() {
+                let data = std::fs::read_to_string(path)?;
+                sportcam_builder::widget_catalog::validate_lottie(&data)?;
+                node["animation file"] = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+                    .into();
+                node["animation json"] = data.into();
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        Some("lv_animimg") => true,
+        Some("lv_span") => false,
+        _ => return Ok(false),
+    };
+    let mut changed = false;
+    if animation {
+        for (key, label, min) in [
+            ("duration ms", "Duration (ms)", 1),
+            ("play count", "Play count (0 = loop)", 0),
+        ] {
+            let mut n = node[key].as_i64().unwrap_or(min);
+            if row(ui, label, |ui| {
+                ui.number_input(&mut n, min..=i32::MAX as i64)
+                    .small()
+                    .w_fill()
+                    .aria_label(tr(label))
+                    .changed()
+            }) {
+                node[key] = n.into();
+                changed = true;
+            }
+        }
+    }
+    if !animation {
+        for (key, label, min, default) in [
+            ("indent", "First line indent", 0, 0),
+            ("max lines", "Maximum lines", -1, -1),
+        ] {
+            let mut value = node[key].as_i64().unwrap_or(default);
+            if row(ui, label, |ui| {
+                ui.number_input(&mut value, min..=32767)
+                    .small()
+                    .w_fill()
+                    .aria_label(tr(label))
+                    .changed()
+            }) {
+                node[key] = value.into();
+                changed = true;
+            }
+        }
+        let mut overflow = node["overflow"].as_str().unwrap_or("Clip").to_owned();
+        if select_enum(ui, "Overflow", &mut overflow, "Clip|Ellipsis") {
+            node["overflow"] = overflow.into();
+            changed = true;
+        }
+        let mut automatic = node["content height"].as_bool().unwrap_or(false);
+        if ui.checkbox(&mut automatic, tr("Content height")).changed() {
+            node["content height"] = automatic.into();
+            changed = true;
+        }
+    }
+    let key = if animation { "frames" } else { "spans" };
+    let Some(rows) = node[key].as_array_mut() else {
+        anyhow::bail!("Invalid {key} list")
+    };
+    let names: Vec<_> = images
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|im| im["name"].as_str())
+        .collect();
+    anyhow::ensure!(
+        rows.iter().all(|v| if animation {
+            v.is_string()
+        } else {
+            v.is_object()
+        }),
+        "Invalid {key} entry"
+    );
+    let count = rows.len();
+    let mut action = None;
+    for (i, item) in rows.iter_mut().enumerate() {
+        ui.key((key, i), |ui| {
+            ui.row().items_center().gap(4).children(|ui| {
+                ui.text(format!(
+                    "{} {}",
+                    tr(if animation { "Frame" } else { "Text run" }),
+                    i + 1
+                ));
+                for (label, enabled, offset) in
+                    [("↑", i > 0, -1), ("↓", i + 1 < count, 1), ("×", true, 0)]
+                {
+                    let operation = tr(match offset {
+                        -1 => "Move up",
+                        1 => "Move down",
+                        _ => "Remove entry",
+                    });
+                    if ui
+                        .button(label)
+                        .small()
+                        .disabled(!enabled)
+                        .aria_label(format!("{operation} {}", i + 1))
+                        .tooltip(operation)
+                        .clicked()
+                    {
+                        action = Some((i, offset));
+                    }
+                }
+            });
+            if animation {
+                if let Value::String(name) = item {
+                    changed |= select_string(ui, "Image", name, names.iter().copied());
+                }
+            } else {
+                changed |= editor(ui, "text", &mut item["text"]);
+                let mut decor = item["text_decor"].as_str().unwrap_or("None").to_owned();
+                if select_enum(
+                    ui,
+                    "Text decoration",
+                    &mut decor,
+                    "None|Underline|Strikethrough",
+                ) {
+                    item["text_decor"] = decor.into();
+                    changed = true;
+                }
+                for (key, label, default) in [
+                    ("text_color", "Text color", "0xffffff"),
+                    ("text_font", "Text font", "montserrat 16 4bpp"),
+                ] {
+                    row(ui, label, |ui| {
+                        if let Some(value) = item.get_mut(key) {
+                            changed |= if key == "text_font" {
+                                style_editor(ui, key, value, fonts, images)
+                            } else {
+                                scalar(ui, key, value)
+                            };
+                            if ui.button(tr("Reset")).small().clicked() {
+                                item.as_object_mut().unwrap().remove(key);
+                                changed = true;
+                            }
+                        } else if ui.button(tr("Inherited")).small().clicked() {
+                            item[key] = default.into();
+                            changed = true;
+                        }
+                    });
+                }
+            }
+        });
+    }
+    if let Some((i, offset)) = action {
+        if offset == 0 {
+            rows.remove(i);
+        } else {
+            rows.swap(i, (i as isize + offset) as usize);
+        }
+        changed = true;
+    }
+    if ui
+        .button(tr(if animation {
+            "Add frame"
+        } else {
+            "Add text run"
+        }))
+        .small()
+        .disabled(animation && (names.is_empty() || rows.len() >= 127))
+        .clicked()
+    {
+        rows.push(if animation {
+            json!(names[0])
+        } else {
+            json!({"text":"Text"})
+        });
+        changed = true;
+    }
+    if animation && names.is_empty() {
+        ui.text(tr("Import images in Resources to add frames."))
+            .muted();
+    }
+    Ok(changed)
 }

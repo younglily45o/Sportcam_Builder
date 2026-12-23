@@ -39,7 +39,12 @@ struct FontLayer {
 }
 
 impl ProjectFonts {
-    pub fn prepare(&mut self, ui: &mut Ui, project: &Project) {
+    pub fn prepare(
+        &mut self,
+        ui: &mut Ui,
+        project: &Project,
+        rotation: &mut super::RotationSurface,
+    ) {
         let mut sources: Vec<_> = items(&project.manifest["fonts"])
             .iter()
             .filter_map(|f| {
@@ -84,6 +89,8 @@ impl ProjectFonts {
                 ui.request_repaint();
             }
         }
+        rotation.fonts = main;
+        rotation.renderer = None;
         self.extra = sets
             .into_iter()
             .map(|fonts| FontLayer {

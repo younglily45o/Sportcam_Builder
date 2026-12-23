@@ -51,7 +51,13 @@ pub const WIDGETS: &[(&str, &str)] = &[
     ("lv_win", "Window"),
 ];
 
-pub const LVGL96_ONLY: &[(&str, &str)] = &[("lv_menu", "Menu"), ("lv_scale", "Scale")];
+pub const LVGL96_ONLY: &[(&str, &str)] = &[
+    ("lv_animimg", "Animation Image"),
+    ("lv_lottie", "Lottie"),
+    ("lv_menu", "Menu"),
+    ("lv_scale", "Scale"),
+    ("lv_span", "Span"),
+];
 
 /// Widgets for which the editor can emit a native LVGL 9.6 object.
 pub fn lvgl96_constructor(class: &str) -> Option<&'static str> {
@@ -78,6 +84,9 @@ pub fn lvgl96_constructor(class: &str) -> Option<&'static str> {
         "lv_msgbox" => "lv_msgbox",
         "lv_list" => "lv_list",
         "lv_line" => "lv_line",
+        "lv_animimg" => "lv_animimg",
+        "lv_lottie" => "lv_lottie",
+        "lv_span" => "lv_spangroup",
         "lv_menu" => "lv_menu",
         "lv_scale" => "lv_scale",
         "lv_win" => "lv_win",
@@ -87,6 +96,66 @@ pub fn lvgl96_constructor(class: &str) -> Option<&'static str> {
         "lv_tabview" => "lv_tabview",
         "lv_tileview" => "lv_tileview",
 
+        _ => return None,
+    })
+}
+
+/// Optional LVGL 9.6 properties. Inspecting an older project must not materialize defaults.
+pub fn lvgl96_options(class: &str) -> Value {
+    match class {
+        "lv_arc" => json!({"use value":false,"range":{"min":0,"max":100},"value":0}),
+        "lv_bar" | "lv_slider" => json!({"orientation":"Auto","start value":0}),
+        "lv_calendar" => json!({"calendar header":"None"}),
+        "lv_canvas" => json!({"rectangles":[]}),
+        "lv_chart" => {
+            json!({"point count":0,"secondary y range":{"min":0,"max":100}})
+        }
+        "lv_dropdown" => json!({"button label":""}),
+        "lv_imgbtn" => {
+            json!({"released left":"default","released right":"default","press transition ms":0,"pressed width growth":0})
+        }
+        "lv_kb" => json!({"popovers":false}),
+        "lv_textarea" => {
+            json!({"accepted characters":"","password show ms":1500,"cursor click":true})
+        }
+        "lv_led" => json!({"led color":"0xff0000"}),
+        "lv_menu" => json!({"menu entries":[]}),
+        "lv_msgbox" => json!({"title":"","close button":false}),
+        "lv_roller" => json!({"infinite":false}),
+        "lv_switch" => json!({"disabled":false}),
+        "lv_table" => json!({"cells":[]}),
+        "lv_tileview" => json!({"tiles":[]}),
+        "lv_win" => json!({"toolbar":[]}),
+        _ => Value::Null,
+    }
+}
+
+/// Native projects store chart series as id@color@csv@. New 9.6 series can also name their Y axis.
+pub fn chart_series(row: &Value) -> Option<(&str, &str, &str)> {
+    if let Some(record) = row.as_str() {
+        let mut parts = record.strip_suffix('@').unwrap_or(record).splitn(3, '@');
+        let color = parts.nth(1)?;
+        return Some(("Primary", color, parts.next()?));
+    }
+    Some((
+        row["axis"].as_str()?,
+        row["color"].as_str()?,
+        row["values"].as_str()?,
+    ))
+}
+
+pub fn entry_default(key: &str) -> Option<Value> {
+    Some(match key {
+        "cells" => json!({"row":0,"column":0,"text":"Text"}),
+        "tiles" => json!({"x":0,"y":0,"directions":"All"}),
+        "menu entries" => json!({"text":"Item","detail":""}),
+        "toolbar" => json!({"icon":"LEFT","width":40,"before title":false}),
+        "rectangles" => {
+            json!({"x":0,"y":0,"width":20,"height":20,"radius":0,"fill color":"0xff0000","border color":"0x000000","border width":0,"outline color":"0x000000","outline width":0,"outline pad":0,"outline opacity":255})
+        }
+        "items" => json!({"name":"Item","img":"","heading":false}),
+        "points" => json!({"x":0,"y":0}),
+        "add series" => json!("1@0x2196f3@10,20,30@"),
         _ => return None,
     })
 }
@@ -101,6 +170,21 @@ pub fn properties(class: &str) -> Option<Value> {
 pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value> {
     let (width, height, parts, font_parts, mut values): (u32, u32, &[u8], &[u8], Value) =
         match class {
+            "lv_animimg" => (
+                96,
+                96,
+                &[0],
+                &[],
+                json!({"frames":[],"duration ms":1000,"play count":0}),
+            ),
+            "lv_lottie" => (
+                120,
+                120,
+                &[0],
+                &[],
+                json!({"animation json":"","animation file":""}),
+            ),
+            "lv_span" => (180, 64, &[0], &[], json!({"spans":[{"text":"Text"}]})),
             "lv_menu" => (200, 160, &[0], &[], json!({"title":"Menu","click":true})),
             "lv_scale" => (
                 180,
@@ -592,4 +676,30 @@ mod tests {
         assert_eq!(properties("lv_kb").unwrap()["mode"], "Text Lower");
         assert_eq!(properties("lv_lmeter").unwrap()["scale"]["lines"], 18);
     }
+}
+
+/// Both project formats embed the original JSON. External image paths would
+/// cease to resolve when the document is loaded from firmware memory.
+pub fn validate_lottie(data: &str) -> anyhow::Result<()> {
+    let v: Value = serde_json::from_str(data)?;
+    anyhow::ensure!(
+        v["layers"].is_array()
+            && v["w"].as_u64().is_some_and(|n| n > 0)
+            && v["h"].as_u64().is_some_and(|n| n > 0)
+            && v["fr"].as_f64().is_some_and(|n| n > 0.)
+            && v["ip"]
+                .as_f64()
+                .zip(v["op"].as_f64())
+                .is_some_and(|(a, b)| b > a),
+        "Invalid Lottie dimensions, timeline or layers"
+    );
+    for asset in v["assets"].as_array().into_iter().flatten() {
+        if let Some(path) = asset["p"].as_str() {
+            anyhow::ensure!(
+                path.starts_with("data:"),
+                "Embed the image asset {path} in the Lottie JSON before importing"
+            );
+        }
+    }
+    Ok(())
 }

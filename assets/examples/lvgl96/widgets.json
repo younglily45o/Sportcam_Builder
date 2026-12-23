@@ -1,0 +1,1071 @@
+{
+  "lv_arc": {
+    "source": "arc/set_angles",
+    "nodes": [
+      {
+        "widget": "lv_arc",
+        "rect": [28, 60, 120, 120],
+        "properties": {
+          "range": {
+            "min": 100,
+            "max": 200
+          },
+          "value": 145,
+          "use value": true
+        },
+        "children": [
+          {
+            "widget": "lv_label",
+            "rect": [28, 50, 64, 20],
+            "properties": {
+              "text": "value",
+              "align": "Center",
+            "long mode": "Break"
+            },
+            "style": {
+              "Text": {
+                "text_color": "0x20242a"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "widget": "lv_arc",
+        "rect": [172, 60, 120, 120],
+        "properties": {
+          "set angle": [
+            "210@330@"
+          ]
+        },
+        "children": [
+          {
+            "widget": "lv_label",
+            "rect": [28, 50, 64, 20],
+            "properties": {
+              "text": "angles",
+              "align": "Center",
+            "long mode": "Break"
+            },
+            "style": {
+              "Text": {
+                "text_color": "0x20242a"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "lv_bar": {
+    "source": "bar/value_range",
+    "nodes": [
+      {
+        "widget": "lv_bar",
+        "rect": [16, 90, 288, 20],
+        "properties": {
+          "range": {
+            "min": 0,
+            "max": 100
+          },
+          "value": 30
+        },
+        "children": [
+          {
+            "widget": "lv_label",
+            "rect": [95, 0, 98, 20],
+            "properties": {
+              "text": "0..100",
+              "align": "Center",
+            "long mode": "Break"
+            },
+            "style": {
+              "Text": {
+                "text_color": "0x013992"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "widget": "lv_bar",
+        "rect": [16, 128, 288, 20],
+        "properties": {
+          "range": {
+            "min": -20,
+            "max": 80
+          },
+          "value": 35
+        },
+        "children": [
+          {
+            "widget": "lv_label",
+            "rect": [95, 0, 98, 20],
+            "properties": {
+              "text": "-20..80",
+              "align": "Center",
+            "long mode": "Break"
+            },
+            "style": {
+              "Text": {
+                "text_color": "0x013992"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "lv_btn": {
+    "source": "button/basic",
+    "nodes": [
+      {
+        "widget": "lv_btn",
+        "rect": [105, 60, 110, 40],
+        "children": [
+          {
+            "widget": "lv_label",
+            "rect": [0, 0, 110, 22],
+            "properties": {
+              "text": "Click me",
+              "align": "Center",
+            "long mode": "Break"
+            },
+            "style": {
+              "Text": {
+                "text_color": "0xffffff"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "widget": "lv_btn",
+        "rect": [80, 120, 160, 48],
+        "children": [
+          {
+            "widget": "lv_label",
+            "rect": [0, 0, 160, 22],
+            "properties": {
+              "text": "Wide button",
+              "align": "Center",
+            "long mode": "Break"
+            },
+            "style": {
+              "Text": {
+                "text_color": "0xffffff"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "lv_btnmatrix": {
+    "source": "buttonmatrix/map",
+    "nodes": [
+      {
+        "widget": "lv_btnmatrix",
+        "rect": [16, 20, 288, 200],
+        "properties": {
+          "button's text": "1,2,3,\n,4,5,6,\n,7,8,9"
+        }
+      }
+    ]
+  },
+  "lv_calendar": {
+    "source": "calendar/basic",
+    "nodes": [
+      {
+        "widget": "lv_calendar",
+        "rect": [10, 5, 300, 230],
+        "properties": {
+          "current date": "2026-05-15",
+          "shown date": "2026-05-01",
+          "calendar header": "Arrow"
+        }
+      }
+    ]
+  },
+  "lv_canvas": {
+    "source": "canvas/rectangle",
+    "nodes": [
+      {
+        "widget": "lv_canvas",
+        "rect": [135, 95, 50, 50],
+        "properties": {
+          "fill color": "0xcccccc",
+          "rectangles": [
+            {
+              "x": 10,
+              "y": 10,
+              "width": 31,
+              "height": 21,
+              "radius": 5,
+              "fill color": "0xf44336",
+              "border color": "0x2196f3",
+              "border width": 3,
+              "outline color": "0x4caf50",
+              "outline width": 2,
+              "outline pad": 2,
+              "outline opacity": 128
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "lv_chart": {
+    "source": "chart/series",
+    "nodes": [
+      {
+        "widget": "lv_chart",
+        "rect": [16, 30, 288, 180],
+        "properties": {
+          "point count": 8,
+          "secondary y range": {
+            "min": 0,
+            "max": 2000
+          },
+          "add series": [
+            {"axis": "Primary", "color": "0xef4444", "values": "22,28,35,50,65,70,60,45"},
+            {"axis": "Secondary", "color": "0x6366f1", "values": "980,1100,1400,1600,1750,1850,1900,1700"}
+          ]
+        }
+      }
+    ]
+  },
+  "lv_checkbox": {
+    "source": "checkbox/text",
+    "nodes": [
+      {
+        "widget": "lv_checkbox",
+        "rect": [38, 45, 245, 45],
+        "properties": {
+          "text": "Enable"
+        }
+      },
+      {
+        "widget": "lv_checkbox",
+        "rect": [38, 97, 245, 45],
+        "properties": {
+          "text": "Send anonymous usage data"
+        }
+      },
+      {
+        "widget": "lv_checkbox",
+        "rect": [38, 149, 245, 45],
+        "properties": {
+          "text": "I agree to the terms\nand the privacy policy"
+        }
+      }
+    ]
+  },
+  "lv_dropdown": {
+    "source": "dropdown/text",
+    "nodes": [
+      {
+        "widget": "lv_dropdown",
+        "rect": [12, 98, 110, 42],
+        "properties": {
+          "options": "Cut\nCopy\nPaste"
+        }
+      },
+      {
+        "widget": "lv_dropdown",
+        "rect": [196, 98, 110, 42],
+        "properties": {
+          "options": "Cut\nCopy\nPaste",
+          "button label": "Menu"
+        }
+      }
+    ]
+  },
+  "lv_img": {
+    "source": "image/src",
+    "nodes": [
+      {
+        "widget": "lv_img",
+        "rect": [136, 96, 48, 48],
+        "properties": {
+          "source": "img_example_lvgl_logo"
+        }
+      }
+    ]
+  },
+  "lv_imgbtn": {
+    "source": "imagebutton/transition",
+    "nodes": [
+      {
+        "widget": "lv_imgbtn",
+        "rect": [110, 95, 100, 50],
+        "properties": {
+          "source released": "imgbtn_mid",
+          "released left": "imgbtn_left",
+          "released right": "imgbtn_right",
+          "press transition ms": 200,
+          "pressed width growth": 20
+        },
+        "children": [
+          {
+            "widget": "lv_label",
+            "rect": [12, 10, 76, 24],
+            "properties": {
+              "text": "Button",
+              "align": "Center",
+            "long mode": "Break"
+            },
+            "style": {
+              "Text": {
+                "text_color": "0xffffff"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "lv_kb": {
+    "source": "keyboard/textarea",
+    "nodes": [
+      {
+        "widget": "lv_textarea",
+        "rect": [16, 10, 288, 43],
+        "properties": {
+          "name": "textarea",
+          "one line mode": true,
+          "placeholder": "Type here...",
+          "text": ""
+        }
+      },
+      {
+        "widget": "lv_kb",
+        "rect": [0, 96, 320, 144],
+        "properties": {
+          "assign text area": "textarea"
+        }
+      }
+    ]
+  },
+  "lv_label": {
+    "source": "label/set_text_newline",
+    "nodes": [
+      {
+        "widget": "lv_label",
+        "rect": [25, 48, 270, 85],
+        "properties": {
+          "text": "First line\nSecond line\n\nFourth line",
+          "align": "Center",
+            "long mode": "Break"
+        },
+        "style": {
+          "Text": {
+            "text_color": "0x20242a"
+          }
+        }
+      },
+      {
+        "widget": "lv_label",
+        "rect": [12, 153, 296, 28],
+        "properties": {
+          "text": "Just a normal single line text.",
+          "align": "Center",
+            "long mode": "Break"
+        },
+        "style": {
+          "Text": {
+            "text_color": "0x20242a"
+          }
+        }
+      }
+    ]
+  },
+  "lv_led": {
+    "source": "led/brightness",
+    "nodes": [
+      {
+        "widget": "lv_led",
+        "rect": [140, 44, 40, 40],
+        "properties": {
+          "led color": "0xff8000",
+          "brightness": 60
+        }
+      },
+      {
+        "widget": "lv_led",
+        "rect": [140, 100, 40, 40],
+        "properties": {
+          "led color": "0xff8000",
+          "brightness": 150
+        }
+      },
+      {
+        "widget": "lv_led",
+        "rect": [140, 156, 40, 40],
+        "properties": {
+          "led color": "0xff8000",
+          "brightness": 255
+        }
+      }
+    ]
+  },
+  "lv_line": {
+    "source": "line/points",
+    "nodes": [
+      {
+        "widget": "lv_line",
+        "rect": [38, 85, 244, 75],
+        "properties": {
+          "points": [
+            {
+              "x": 5,
+              "y": 5
+            },
+            {
+              "x": 70,
+              "y": 70
+            },
+            {
+              "x": 120,
+              "y": 10
+            },
+            {
+              "x": 180,
+              "y": 60
+            },
+            {
+              "x": 240,
+              "y": 10
+            }
+          ]
+        },
+        "style": {
+          "Line": {
+            "line_width": 8,
+            "line_color": "0x2196f3",
+            "line_rounded": true
+          }
+        }
+      }
+    ]
+  },
+  "lv_list": {
+    "source": "list/sections",
+    "nodes": [
+      {
+        "widget": "lv_list",
+        "rect": [70, 10, 180, 220],
+        "properties": {
+          "items": [
+            {
+              "name": "File",
+              "img": "",
+              "heading": true
+            },
+            {
+              "name": "New",
+              "img": "FILE"
+            },
+            {
+              "name": "Open",
+              "img": "DIRECTORY"
+            },
+            {
+              "name": "Save",
+              "img": "SAVE"
+            },
+            {
+              "name": "Delete",
+              "img": "CLOSE"
+            },
+            {
+              "name": "Edit",
+              "img": "EDIT"
+            },
+            {
+              "name": "Connectivity",
+              "img": "",
+              "heading": true
+            },
+            {
+              "name": "Bluetooth",
+              "img": "BLUETOOTH"
+            },
+            {
+              "name": "Navigation",
+              "img": "GPS"
+            },
+            {
+              "name": "USB",
+              "img": "USB"
+            },
+            {
+              "name": "Battery",
+              "img": "BATTERY_FULL"
+            },
+            {
+              "name": "Exit",
+              "img": "",
+              "heading": true
+            },
+            {
+              "name": "Apply",
+              "img": "OK"
+            },
+            {
+              "name": "Close",
+              "img": "CLOSE"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "lv_menu": {
+    "source": "menu/sub_page",
+    "nodes": [
+      {
+        "widget": "lv_menu",
+        "rect": [0, 0, 320, 240],
+        "properties": {
+          "title": "",
+          "menu entries": [
+            {
+              "text": "Item 1",
+              "detail": ""
+            },
+            {
+              "text": "Item 2",
+              "detail": ""
+            },
+            {
+              "text": "Item 3 (Click me!)",
+              "detail": "Hello, I am hiding here"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "lv_msgbox": {
+    "source": "msgbox/modal",
+    "nodes": [
+      {
+        "widget": "lv_msgbox",
+        "rect": [25, 38, 270, 164],
+        "properties": {
+          "title": "Hello",
+          "close button": true,
+          "button's text": "Apply,Cancel",
+          "content": "This is a message box with two buttons."
+        }
+      }
+    ]
+  },
+  "lv_roller": {
+    "source": "roller/options",
+    "nodes": [
+      {
+        "widget": "lv_roller",
+        "rect": [20, 75, 120, 90],
+        "properties": {
+          "options": "Mon\nTue\nWed\nThu\nFri\nSat\nSun",
+          "selected": 0,
+          "infinite": false
+        }
+      },
+      {
+        "widget": "lv_roller",
+        "rect": [180, 75, 120, 90],
+        "properties": {
+          "options": "Mon\nTue\nWed\nThu\nFri\nSat\nSun",
+          "selected": 2,
+          "infinite": true
+        }
+      }
+    ]
+  },
+  "lv_scale": {
+    "source": "scale/range",
+    "nodes": [
+      {
+        "widget": "lv_scale",
+        "rect": [30, 45, 260, 60],
+        "properties": {
+          "range": {
+            "min": 0,
+            "max": 100
+          },
+          "major tick every": 2
+        }
+      },
+      {
+        "widget": "lv_scale",
+        "rect": [30, 136, 260, 60],
+        "properties": {
+          "range": {
+            "min": -50,
+            "max": 50
+          },
+          "major tick every": 2
+        }
+      }
+    ]
+  },
+  "lv_slider": {
+    "source": "slider/value_range_orientation",
+    "nodes": [
+      {
+        "widget": "lv_slider",
+        "rect": [16, 30, 288, 20],
+        "properties": {
+          "range": {
+            "min": -20,
+            "max": 80
+          },
+          "value": 35
+        },
+        "children": [
+          {
+            "widget": "lv_label",
+            "rect": [69, 0, 150, 20],
+            "properties": {
+              "text": "Horizontal",
+              "align": "Center",
+            "long mode": "Break"
+            },
+            "style": {
+              "Text": {
+                "text_color": "0x013992"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "widget": "lv_slider",
+        "rect": [150, 76, 20, 130],
+        "properties": {
+          "orientation": "Vertical",
+          "value": 60
+        },
+        "children": [
+          {
+            "widget": "lv_label",
+            "rect": [0, 35, 20, 60],
+            "properties": {
+              "text": "V\ne\nr",
+              "align": "Center",
+            "long mode": "Break"
+            },
+            "style": {
+              "Text": {
+                "text_color": "0x013992"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "lv_spinbox": {
+    "source": "spinbox/value",
+    "nodes": [
+      {
+        "widget": "lv_label",
+        "rect": [7, 60, 306, 30],
+        "properties": {
+          "text": "Use the arrows to change the value",
+          "align": "Center",
+            "long mode": "Break"
+        },
+        "style": {
+          "Text": {
+            "text_color": "0x20242a"
+          }
+        }
+      },
+      {
+        "widget": "lv_spinbox",
+        "rect": [80, 102, 160, 36],
+        "properties": {
+          "range": {
+            "min": 0,
+            "max": 100
+          },
+          "digits": 3,
+          "step": 3,
+          "value": 25
+        }
+      }
+    ]
+  },
+  "lv_spinner": {
+    "source": "spinner/basic",
+    "nodes": [
+      {
+        "widget": "lv_spinner",
+        "rect": [40, 80, 80, 80],
+        "properties": {
+          "spin time(ms)": 1500,
+          "arc length": 270
+        }
+      },
+      {
+        "widget": "lv_spinner",
+        "rect": [200, 80, 80, 80],
+        "properties": {
+          "spin time(ms)": 600,
+          "arc length": 180
+        }
+      }
+    ]
+  },
+  "lv_switch": {
+    "source": "switch/state",
+    "nodes": [
+      {
+        "widget": "lv_switch",
+        "rect": [134, 30, 52, 28],
+        "properties": {
+          "state": false,
+          "disabled": false
+        }
+      },
+      {
+        "widget": "lv_switch",
+        "rect": [134, 78, 52, 28],
+        "properties": {
+          "state": true,
+          "disabled": false
+        }
+      },
+      {
+        "widget": "lv_switch",
+        "rect": [134, 126, 52, 28],
+        "properties": {
+          "state": false,
+          "disabled": true
+        }
+      },
+      {
+        "widget": "lv_switch",
+        "rect": [134, 174, 52, 28],
+        "properties": {
+          "state": true,
+          "disabled": true
+        }
+      }
+    ]
+  },
+  "lv_table": {
+    "source": "table/rows_columns",
+    "nodes": [
+      {
+        "widget": "lv_table",
+        "rect": [35, 12, 250, 216],
+        "properties": {
+          "row count": 10,
+          "column count": 2,
+          "cells": [
+            {
+              "row": 0,
+              "column": 0,
+              "text": "A"
+            },
+            {
+              "row": 0,
+              "column": 1,
+              "text": "B"
+            },
+            {
+              "row": 2,
+              "column": 1,
+              "text": "middle"
+            },
+            {
+              "row": 8,
+              "column": 0,
+              "text": "8th"
+            },
+            {
+              "row": 9,
+              "column": 0,
+              "text": "last row"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "lv_tabview": {
+    "source": "tabview/basic",
+    "nodes": [
+      {
+        "widget": "lv_tabview",
+        "rect": [0, 0, 320, 240],
+        "properties": {
+          "add tabs": [
+            "1@Tab 1@",
+            "2@Tab 2@",
+            "3@Tab 3@"
+          ],
+          "current tab": 0
+        },
+        "children": [
+          {
+            "widget": "lv_page",
+            "rect": [0, 0, 320, 195],
+            "properties": {
+              "index": 1
+            },
+            "children": [
+              {
+                "widget": "lv_label",
+                "rect": [60, 80, 200, 28],
+                "properties": {
+                  "text": "First tab",
+                  "align": "Center",
+            "long mode": "Break"
+                },
+                "style": {
+                  "Text": {
+                    "text_color": "0x20242a"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "widget": "lv_page",
+            "rect": [0, 0, 320, 195],
+            "properties": {
+              "index": 2
+            },
+            "children": [
+              {
+                "widget": "lv_label",
+                "rect": [60, 80, 200, 28],
+                "properties": {
+                  "text": "Second tab",
+                  "align": "Center",
+            "long mode": "Break"
+                },
+                "style": {
+                  "Text": {
+                    "text_color": "0x20242a"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "widget": "lv_page",
+            "rect": [0, 0, 320, 195],
+            "properties": {
+              "index": 3
+            },
+            "children": [
+              {
+                "widget": "lv_label",
+                "rect": [60, 80, 200, 28],
+                "properties": {
+                  "text": "Third tab",
+                  "align": "Center",
+            "long mode": "Break"
+                },
+                "style": {
+                  "Text": {
+                    "text_color": "0x20242a"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "lv_textarea": {
+    "source": "textarea/placeholder",
+    "nodes": [
+      {
+        "widget": "lv_textarea",
+        "rect": [64, 65, 192, 42],
+        "properties": {
+          "one line mode": true,
+          "placeholder": "Search...",
+          "text": ""
+        }
+      },
+      {
+        "widget": "lv_textarea",
+        "rect": [64, 129, 192, 42],
+        "properties": {
+          "one line mode": true,
+          "placeholder": "Search…",
+          "text": "Hello world!"
+        }
+      }
+    ]
+  },
+  "lv_tileview": {
+    "source": "tileview/l_shape",
+    "nodes": [
+      {
+        "widget": "lv_tileview",
+        "rect": [0, 0, 320, 240],
+        "properties": {
+          "tile columns": 2,
+          "tile rows": 2,
+          "tiles": [
+            {
+              "x": 0,
+              "y": 0,
+              "directions": "Bottom"
+            },
+            {
+              "x": 0,
+              "y": 1,
+              "directions": "Top|Right"
+            },
+            {
+              "x": 1,
+              "y": 1,
+              "directions": "Left"
+            }
+          ]
+        },
+        "children": [
+          {
+            "widget": "lv_label",
+            "rect": [80, 100, 160, 30],
+            "properties": {
+              "text": "Scroll down",
+              "align": "Center",
+            "long mode": "Break"
+            },
+            "style": {
+              "Text": {
+                "text_color": "0x20242a"
+              }
+            }
+          },
+          {
+            "widget": "lv_btn",
+            "rect": [75, 338, 170, 44],
+            "children": [
+              {
+                "widget": "lv_label",
+                "rect": [0, 0, 166, 24],
+                "properties": {
+                  "text": "Scroll up or right",
+                  "align": "Center",
+            "long mode": "Break"
+                },
+                "style": {
+                  "Text": {
+                    "text_color": "0xffffff"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "widget": "lv_list",
+            "rect": [320, 240, 320, 240],
+            "properties": {
+              "items": [
+                {
+                  "img": "",
+                  "name": "One"
+                },
+                {
+                  "img": "",
+                  "name": "Two"
+                },
+                {
+                  "img": "",
+                  "name": "Three"
+                },
+                {
+                  "img": "",
+                  "name": "Four"
+                },
+                {
+                  "img": "",
+                  "name": "Five"
+                },
+                {
+                  "img": "",
+                  "name": "Six"
+                },
+                {
+                  "img": "",
+                  "name": "Seven"
+                },
+                {
+                  "img": "",
+                  "name": "Eight"
+                },
+                {
+                  "img": "",
+                  "name": "Nine"
+                },
+                {
+                  "img": "",
+                  "name": "Ten"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "lv_win": {
+    "source": "win/toolbar",
+    "nodes": [
+      {
+        "widget": "lv_win",
+        "rect": [0, 0, 320, 240],
+        "properties": {
+          "title": "A title",
+          "toolbar": [
+            {
+              "icon": "LEFT",
+              "width": 40,
+              "before title": true
+            },
+            {
+              "icon": "RIGHT",
+              "width": 40,
+              "before title": false
+            },
+            {
+              "icon": "CLOSE",
+              "width": 60,
+              "before title": false
+            }
+          ]
+        },
+        "children": [
+          {
+            "widget": "lv_label",
+            "rect": [8, 4, 155, 280],
+            "properties": {
+              "text": "This is\na pretty\nlong text\nto see how\nthe window\nbecomes\nscrollable.\n\n\nSome more\ntext to be\nsure it\noverflows. :)",
+              "align": "Center",
+            "long mode": "Break"
+            },
+            "style": {
+              "Text": {
+                "text_color": "0x20242a"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

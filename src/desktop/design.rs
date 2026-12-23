@@ -1,4 +1,4 @@
-use super::{Page, Studio, inspector};
+use super::{OfficialExample, Page, Studio, inspector};
 use cpui::{Bitmap, IconName, Response, TreeUi, Ui};
 use serde_json::Value;
 use sportcam_builder::interface_language::translator;
@@ -162,15 +162,9 @@ impl Studio {
                         }
                     }
                 }
-                let newer = [
-                    ("Animation Image", "lv_animimg"),
-                    ("Lottie", "lv_lottie"),
-                    ("Menu", "lv_menu"),
-                    ("Scale", "lv_scale"),
-                    ("Span", "lv_span"),
-                ];
-                let mut matches = newer
+                let mut matches = sportcam_builder::widget_catalog::LVGL96_ONLY
                     .iter()
+                    .map(|&(class, name)| (name, class))
                     .filter(|(_, class)| {
                         !modern
                             || sportcam_builder::widget_catalog::lvgl96_constructor(class).is_none()
@@ -214,6 +208,9 @@ impl Studio {
     fn tool_button(&mut self, ui: &mut Ui<'_>, class: &'static str, name: &str, can_add: bool) {
         let tr = translator(ui);
         let picture: cpui::IconSource = match class {
+            "lv_animimg" => widget_icon("lv_img").into(),
+            "lv_lottie" => IconName::Play.into(),
+            "lv_span" => widget_icon("lv_label").into(),
             "lv_menu" => widget_icon("lv_list").into(),
             "lv_scale" => widget_icon("lv_lmeter").into(),
             "lv_canvas" => IconName::Brush.into(),
@@ -264,7 +261,7 @@ impl Studio {
                     .small()
                     .response();
                 if add.clicked() {
-                    self.new_screen = Some(String::new());
+                    self.new_screen = Some((String::new(), false, OfficialExample::Animation));
                 }
                 let remove = ui
                     .button(tr("Unregister selected screen"))
@@ -457,6 +454,7 @@ impl Studio {
             });
             let Some(p) = &mut self.project else { return };
             let previous = self.selection.clone();
+            self.canvas.editing = self.preferences.canvas;
             if self.screen < p.screens.len()
                 && self.canvas.show(ui, p, self.screen, &mut self.selection)
             {
@@ -487,6 +485,7 @@ impl Studio {
             self.selection = None;
         }
         let mut edited = false;
+        let mut import_error = None;
 
         let node = match self.selection.as_deref() {
             Some(path) => editing::widget_mut(&mut screen.data, path),
@@ -505,6 +504,7 @@ impl Studio {
                     if self.show_styles {
                         edited |= inspector::styles(
                             ui,
+                            modern,
                             node,
                             &mut self.style_index,
                             &project.manifest["fonts"],
@@ -556,6 +556,17 @@ impl Studio {
                         .and_then(|l| l["max font type"].as_u64())
                         .unwrap_or(0)
                         .min(1024);
+                    if modern {
+                        match inspector::media_properties(
+                            ui,
+                            node,
+                            &project.manifest["images"],
+                            &project.manifest["fonts"],
+                        ) {
+                            Ok(changed) => edited |= changed,
+                            Err(error) => import_error = Some(error),
+                        }
+                    }
                     edited |= inspector::properties(
                         ui,
                         node,
@@ -564,7 +575,8 @@ impl Studio {
                         &project.manifest["images"],
                     );
                 }
-                let canvas_buffer = node["class"] == "lv_canvas";
+                let canvas_buffer =
+                    matches!(node["class"].as_str(), Some("lv_canvas" | "lv_lottie"));
                 if let Some(g) = node.get_mut("geometry").and_then(Value::as_object_mut) {
                     ui.collapsible(tr("Geometry"))
                         .default_open(true)
@@ -602,6 +614,9 @@ impl Studio {
                     ));
                 }
             });
+        }
+        if let Some(error) = import_error {
+            self.fail(error);
         }
         if self.selection.is_some() && !self.canvas.is_running() {
             ui.flow().w_fill().gap(4).children(|ui| {

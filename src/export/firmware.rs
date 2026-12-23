@@ -28,7 +28,7 @@ fn widgets<'a>(value: &'a Value, out: &mut Vec<&'a Value>) -> Result<()> {
     Ok(())
 }
 
-fn all_widgets(screen: &Value) -> Result<Vec<&Value>> {
+pub(super) fn all_widgets(screen: &Value) -> Result<Vec<&Value>> {
     let mut out = Vec::new();
     for w in array(screen, "widgets")? {
         widgets(w, &mut out)?;
@@ -36,7 +36,7 @@ fn all_widgets(screen: &Value) -> Result<Vec<&Value>> {
     Ok(out)
 }
 
-fn handle(screen: &str, widget: &str) -> String {
+pub(super) fn handle(screen: &str, widget: &str) -> String {
     format!(
         "{}_scr_{}",
         widget.to_ascii_lowercase(),
@@ -44,7 +44,7 @@ fn handle(screen: &str, widget: &str) -> String {
     )
 }
 
-fn portable_component(s: &str) -> bool {
+pub(super) fn portable_component(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     identifier(s)
         && !matches!(lower.as_str(), "con" | "prn" | "aux" | "nul")
@@ -53,7 +53,7 @@ fn portable_component(s: &str) -> bool {
             && lower.as_bytes()[3].is_ascii_digit())
 }
 
-fn font_key(spec: &Value) -> Result<String> {
+pub(super) fn font_key(spec: &Value) -> Result<String> {
     Ok(format!(
         "{} {} {}bpp{}",
         field(spec, "name")?,
@@ -67,8 +67,7 @@ fn font_key(spec: &Value) -> Result<String> {
     ))
 }
 
-pub(super) fn validate(p: &Project) -> Result<()> {
-    let project = field(&p.manifest["project"], "name")?;
+pub(super) fn validate(p: &Project, project: &str, modern: bool) -> Result<()> {
     ensure!(
         portable_component(project),
         "invalid firmware project identifier {project:?}"
@@ -77,7 +76,13 @@ pub(super) fn validate(p: &Project) -> Result<()> {
     let mut paths = BTreeSet::from([project.to_ascii_lowercase()]);
     let mut callbacks = BTreeSet::new();
     for screen in &p.screens {
-        let s = field(&screen.data, "name")?;
+        let raw = field(&screen.data, "name")?;
+        let symbol = if modern {
+            uiflow::screen_symbol(raw)
+        } else {
+            raw.to_owned()
+        };
+        let s = symbol.as_str();
         ensure!(
             portable_component(s)
                 && paths.insert(s.to_ascii_lowercase())
@@ -148,7 +153,7 @@ pub(super) fn validate(p: &Project) -> Result<()> {
     Ok(())
 }
 
-fn event_callback(widget: &Value) -> Option<&str> {
+pub(super) fn event_callback(widget: &Value) -> Option<&str> {
     widget["event callback"].as_str().filter(|v| !v.is_empty())
 }
 
@@ -333,13 +338,41 @@ pub(super) fn write_adapter(p: &Project, dir: &Path, scope: Scope) -> Result<()>
         writeln!(creation, "    if (!{name}) {name} = {name}_create();")?;
     }
 
+    resource_tables(p, project, &firmware, scope, false, &mut h, &mut c)?;
+    writeln!(
+        c,
+        "void {project}(void) {{\n    static bool registered;\n    if (!registered) {{\n#if defined(LV_IMG_USE_RAW_DATA) && LV_IMG_USE_RAW_DATA && defined(LV_USE_PNG) && LV_USE_PNG\n        lv_png_init();\n#endif\n#if defined(LV_IMG_USE_RAW_DATA) && LV_IMG_USE_RAW_DATA && defined(LV_USE_SJPG) && LV_USE_SJPG\n        lv_split_jpeg_init();\n#endif\n        lv_plugin_init();\n        if (lv_plugin_install_resource(&lv_plugin_{project}_res) != LV_PLUG_SUCCESS) return;\n        registered = true;\n    }}\n{creation}}}"
+    )?;
+    writeln!(
+        h,
+        "extern lv_plugin_res_t lv_plugin_{project}_res;\nvoid {project}(void);\n#ifdef __cplusplus\n}}\n#endif\n#endif"
+    )?;
+    fs::write(folder.join(format!("{project}.h")), h)?;
+    fs::write(folder.join(format!("{project}.c")), c)?;
+    Ok(())
+}
+
+pub(super) fn resource_tables(
+    p: &Project,
+    project: &str,
+    firmware: &Path,
+    scope: Scope,
+    modern: bool,
+    h: &mut String,
+    c: &mut String,
+) -> Result<()> {
+    let image_declare = if modern {
+        "LV_IMAGE_DECLARE"
+    } else {
+        "LV_IMG_DECLARE"
+    };
     let images = array(&p.manifest, "images")?;
     let mut image_table = String::from("    {NULL},\n");
     for (i, img) in images.iter().enumerate() {
         let symbol = resource_symbol(field(img, "name")?);
         writeln!(
             h,
-            "LV_IMG_DECLARE({symbol});\n#define LV_PLUGIN_IMG_ID_{} {}",
+            "{image_declare}({symbol});\n#define LV_PLUGIN_IMG_ID_{} {}",
             symbol.to_ascii_uppercase(),
             i + 1
         )?;
@@ -378,12 +411,21 @@ pub(super) fn write_adapter(p: &Project, dir: &Path, scope: Scope) -> Result<()>
         let key = font_key(f)?;
         let name = resource_symbol(&key);
         let id = i + 3;
+        let font = if modern {
+            name.clone()
+        } else {
+            format!("builder_font_{i}")
+        };
+        writeln!(h, "extern const lv_font_t {font};")?;
+        if !modern {
+            writeln!(h, "#define {name} {font}")?;
+        }
         writeln!(
             h,
-            "extern const lv_font_t builder_font_{i};\n#define {name} builder_font_{i}\n#define LV_PLUGIN_FONT_ID_{} {id}",
+            "#define LV_PLUGIN_FONT_ID_{} {id}",
             name.to_ascii_uppercase()
         )?;
-        writeln!(font_table, "    {{ &builder_font_{i} }},")?;
+        writeln!(font_table, "    {{ &{font} }},")?;
         font_ids.insert(key, id);
     }
     writeln!(
@@ -442,10 +484,17 @@ pub(super) fn write_adapter(p: &Project, dir: &Path, scope: Scope) -> Result<()>
             );
             for value in strings.as_array().context("invalid language table")? {
                 let text = value.as_str().context("expected translation")?;
-                let (encoded, size) = plugin_translation(text)?;
+                let (encoded, size) = if modern {
+                    (literal(text)?, text.len())
+                } else {
+                    plugin_translation(text)?
+                };
                 writeln!(data, "    {{ {encoded}, {size} }},")?;
             }
             data.push_str("};\n");
+            if modern {
+                data = format!("#ifdef BUILDER_NOVATEK_API\n{data}#endif\n");
+            }
             fs::write(language_dir.join(format!("Language_{name}.c")), data)?;
         }
         let list = font_rows.get(i).and_then(Value::as_array);
@@ -485,14 +534,8 @@ pub(super) fn write_adapter(p: &Project, dir: &Path, scope: Scope) -> Result<()>
     }
     writeln!(
         c,
-        "}};\nlv_plugin_res_t lv_plugin_{project}_res = {{ .img_table = lv_plugin_{project}_img_table, .font_table = lv_plugin_{project}_font_table, .language_table = lv_plugin_language_table, .language_font_map = lv_plugin_language_fonts_table, .fixed_language_string_id_table = lv_plugin_fixed_language_string_id_table, .img_table_size = LV_PLUGIN_IMG_TABLE_SIZE, .font_table_size = LV_PLUGIN_FONT_TABLE_SIZE, .language_table_size = LV_PLUGIN_LANGUAGE_TABLE_SIZE, .string_table_size = LV_PLUGIN_STRING_TABLE_SIZE, .language_font_type_size = LV_PLUGIN_LANGUAGE_FONT_TYPE_SIZE }};\nvoid {project}(void) {{\n    static bool registered;\n    if (!registered) {{\n#if defined(LV_IMG_USE_RAW_DATA) && LV_IMG_USE_RAW_DATA && defined(LV_USE_PNG) && LV_USE_PNG\n        lv_png_init();\n#endif\n#if defined(LV_IMG_USE_RAW_DATA) && LV_IMG_USE_RAW_DATA && defined(LV_USE_SJPG) && LV_USE_SJPG\n        lv_split_jpeg_init();\n#endif\n        lv_plugin_init();\n        if (lv_plugin_install_resource(&lv_plugin_{project}_res) != LV_PLUG_SUCCESS) return;\n        registered = true;\n    }}\n{creation}}}"
+        "}};\nlv_plugin_res_t lv_plugin_{project}_res = {{ .img_table = lv_plugin_{project}_img_table, .font_table = lv_plugin_{project}_font_table, .language_table = lv_plugin_language_table, .language_font_map = lv_plugin_language_fonts_table, .fixed_language_string_id_table = lv_plugin_fixed_language_string_id_table, .img_table_size = LV_PLUGIN_IMG_TABLE_SIZE, .font_table_size = LV_PLUGIN_FONT_TABLE_SIZE, .language_table_size = LV_PLUGIN_LANGUAGE_TABLE_SIZE, .string_table_size = LV_PLUGIN_STRING_TABLE_SIZE, .language_font_type_size = LV_PLUGIN_LANGUAGE_FONT_TYPE_SIZE }};",
     )?;
-    writeln!(
-        h,
-        "extern lv_plugin_res_t lv_plugin_{project}_res;\nvoid {project}(void);\n#ifdef __cplusplus\n}}\n#endif\n#endif"
-    )?;
-    fs::write(folder.join(format!("{project}.h")), h)?;
-    fs::write(folder.join(format!("{project}.c")), c)?;
     Ok(())
 }
 

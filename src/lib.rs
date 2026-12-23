@@ -6,6 +6,7 @@ pub mod fontbin;
 #[cfg(feature = "desktop")]
 pub mod interface_language;
 pub mod language;
+pub mod official_examples;
 pub mod palette;
 pub mod project;
 mod publish;

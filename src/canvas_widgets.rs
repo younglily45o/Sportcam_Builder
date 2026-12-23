@@ -7,7 +7,47 @@ const TRACK: Color = Color::hex(0x555555);
 pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> bool {
     let ink = color(&st["Text"]["text_color"], WHITE);
     match string(&w["widget"]) {
-        "Canvas" => p.rect_filled(r, 0.0, color(&w["fill color"], Color::hex(0x306070))),
+        "Canvas" => {
+            let p = p.with_clip_rect(r);
+            p.rect_filled(r, 0.0, color(&w["fill color"], Color::hex(0x306070)));
+            for shape in items(&w["rectangles"]) {
+                let rect = Rect::new(
+                    r.x + number(&shape["x"], 0.) * scale,
+                    r.y + number(&shape["y"], 0.) * scale,
+                    number(&shape["width"], 0.) * scale,
+                    number(&shape["height"], 0.) * scale,
+                );
+                if !rect.is_positive() {
+                    continue;
+                }
+                let radius = number(&shape["radius"], 0.) * scale;
+                p.rect_filled(rect, radius, color(&shape["fill color"], WHITE));
+                for (prefix, edge) in [("border", Edge::Inside), ("outline", Edge::Outside)] {
+                    let width = number(&shape[format!("{prefix} width")], 0.) * scale;
+                    if width > 0. {
+                        let pad = if prefix == "outline" {
+                            number(&shape["outline pad"], 0.) * scale
+                        } else {
+                            0.
+                        };
+                        let opacity = if prefix == "outline" {
+                            alpha(&shape["outline opacity"], 255)
+                        } else {
+                            255
+                        };
+                        p.rect_stroke(
+                            rect.inset(-pad, -pad),
+                            radius + pad,
+                            Stroke::new(
+                                width,
+                                colored(&shape[format!("{prefix} color")], BLACK, opacity),
+                            ),
+                            edge,
+                        );
+                    }
+                }
+            }
+        }
         "Window" => {
             let h = (number(&w["header height"], 32.0) * scale).clamp(0.0, r.h);
             let header = sized_rect(r.left_top(), point(r.w, h));
@@ -19,9 +59,39 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
                 false,
             );
             draw_box(p, header, style(w, 64), scale, true);
+            let mut left = header.x;
+            let mut right = header.right()
+                - items(&w["toolbar"])
+                    .iter()
+                    .filter(|b| b["before title"] != true)
+                    .map(|b| number(&b["width"], 40.) * scale)
+                    .sum::<f32>();
+            for button in items(&w["toolbar"]) {
+                let x = if button["before title"] == true {
+                    &mut left
+                } else {
+                    &mut right
+                };
+                let width = number(&button["width"], 40.) * scale;
+                let symbol = match string(&button["icon"]) {
+                    "LEFT" => "‹",
+                    "RIGHT" => "›",
+                    "CLOSE" => "×",
+                    s => s,
+                };
+                txt(
+                    &p.with_clip_rect(header),
+                    point(*x + width / 2., header.center().y),
+                    TextAnchor::Center,
+                    symbol,
+                    scale,
+                    ink,
+                );
+                *x += width;
+            }
             txt(
                 &p.with_clip_rect(header),
-                header.left_center() + point(5.0 * scale, 0.0),
+                point(left + 5.0 * scale, header.center().y),
                 TextAnchor::LeftCenter,
                 string(&w["title"]),
                 scale,
@@ -30,14 +100,48 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
         }
         "Menu" => {
             draw_box(p, r, st, scale, true);
-            txt(
-                p,
-                r.left_top() + point(6.0 * scale, 12.0 * scale),
-                TextAnchor::LeftCenter,
-                string(&w["title"]),
-                scale,
-                ink,
-            );
+            let p = p.with_clip_rect(r);
+            let entries = items(&w["menu entries"]);
+            if let Some(i) = w["_preview_subpage"]
+                .as_u64()
+                .and_then(|n| entries.get(n as usize))
+            {
+                txt(
+                    &p,
+                    r.left_top() + point(10., 14.) * scale,
+                    TextAnchor::LeftCenter,
+                    "‹",
+                    scale,
+                    ink,
+                );
+                txt(
+                    &p,
+                    r.left_top() + point(8., 48.) * scale,
+                    TextAnchor::LeftCenter,
+                    string(&i["detail"]),
+                    scale,
+                    ink,
+                );
+            } else {
+                txt(
+                    &p,
+                    r.left_top() + point(6., 12.) * scale,
+                    TextAnchor::LeftCenter,
+                    string(&w["title"]),
+                    scale,
+                    ink,
+                );
+                for (i, entry) in entries.iter().enumerate() {
+                    txt(
+                        &p,
+                        r.left_top() + point(8., 40. + i as f32 * 28.) * scale,
+                        TextAnchor::LeftCenter,
+                        string(&entry["text"]),
+                        scale,
+                        ink,
+                    );
+                }
+            }
         }
         "Scale" => {
             let mode = string(&w["mode"]);
@@ -46,7 +150,10 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
             for i in 0..count {
                 let t = i as f32 / (count - 1) as f32;
                 let big = i % major == 0;
-                let len = if big { 8.0 } else { 4.0 } * scale;
+                let len = number(
+                    &style(w, if big { 2 } else { 1 })["Ticks"]["length"],
+                    if big { 8.0 } else { 4.0 },
+                ) * scale;
                 let (a, b) = if mode.starts_with("Round") {
                     let radius = r.size().min_elem() * 0.4;
                     (
@@ -94,17 +201,35 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
                 ("set bg angle", 0, (135.0, 45.0), TRACK),
                 ("set angle", 1, (135.0, 135.0), ACCENT),
             ] {
-                let (start, end) = angle_pair(w, key, default);
+                let (mut start, mut end) = angle_pair(w, key, default);
+                if part == 1 && w["use value"] == true {
+                    let (a, b) = angle_pair(w, "set bg angle", (135., 45.));
+                    let lo = number(&w["range"]["min"], 0.);
+                    let hi = number(&w["range"]["max"], 100.);
+                    start = a;
+                    let span = if (b - a).abs() >= 360. {
+                        360.
+                    } else {
+                        (b - a).rem_euclid(360.)
+                    };
+                    end = a + span
+                        * ((number(&w["value"], lo) - lo) / (hi - lo).max(1.)).clamp(0., 1.);
+                }
                 let raw = end - start;
                 let sweep = if raw.abs() >= 360.0 {
                     360.0
                 } else {
                     raw.rem_euclid(360.0)
                 };
+                let arc = &style(w, part)["Arc"];
                 let line = &style(w, part)["Line"];
                 let stroke = Stroke::new(
-                    number(&line["line_width"], 5.0) * scale,
-                    colored(&line["line_color"], fallback, alpha(&line["line_opa"], 255)),
+                    number(arc.get("arc_width").unwrap_or(&line["line_width"]), 5.0) * scale,
+                    colored(
+                        arc.get("arc_color").unwrap_or(&line["line_color"]),
+                        fallback,
+                        alpha(arc.get("arc_opa").unwrap_or(&line["line_opa"]), 255),
+                    ),
                 );
                 let radius = (r.size().min_elem() - stroke.width).max(0.0) * 0.5;
                 draw_arc(p, r.center(), radius, start + rotation, sweep, stroke);
@@ -124,7 +249,13 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
             } else {
                 (number(&w["brightness"], 255.0) / 255.0).clamp(0.15, 1.0)
             };
-            let bulb = BLACK.mix(color(&st["Background"]["bg_color"], ACCENT), brightness);
+            let bulb = BLACK.mix(
+                color(
+                    w.get("led color").unwrap_or(&st["Background"]["bg_color"]),
+                    ACCENT,
+                ),
+                brightness,
+            );
             p.circle_filled(r.center(), r.size().min_elem() * 0.5, bulb);
         }
         "Color picker" => color_picker(p, r, w, scale),
@@ -144,6 +275,30 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
                     let last = (((hi - start) / step).floor() as u64).min(count - 1);
                     (first..=last).map(move |i| start + i as f32 * step)
                 };
+                for cell in items(&w["cells"]) {
+                    let (row, col) = (
+                        cell["row"].as_u64().unwrap_or(rows),
+                        cell["column"].as_u64().unwrap_or(cols),
+                    );
+                    if row >= rows || col >= cols {
+                        continue;
+                    }
+                    let (width, height) = (r.w / cols as f32, r.h / rows as f32);
+                    let area = Rect::new(
+                        r.x + col as f32 * width,
+                        r.y + row as f32 * height,
+                        width,
+                        height,
+                    );
+                    txt(
+                        &p.with_clip_rect(area),
+                        area.left_center() + point(4. * scale, 0.),
+                        TextAnchor::LeftCenter,
+                        string(&cell["text"]),
+                        scale,
+                        ink,
+                    );
+                }
                 for y in visible_lines(r.y, r.h, rows, p.clip.y, p.clip.bottom()) {
                     p.line_segment([point(r.x, y), point(r.right(), y)], stroke);
                 }
@@ -163,6 +318,9 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
                             break;
                         }
                         let title = record_text(item);
+                        if item["heading"] == true {
+                            p.rect_filled(row, 0., TRACK);
+                        }
                         if w["_preview_row"].as_u64() == Some(i as u64) {
                             p.rect_filled(row, 0.0, ACCENT);
                         }
@@ -286,6 +444,11 @@ pub(super) fn drag_arc(w: &mut Value, r: Rect, at: Point) {
     } else {
         0.
     };
+    if w["use value"] == true && span > 0. {
+        let lo = number(&w["range"]["min"], 0.);
+        let hi = number(&w["range"]["max"], 100.);
+        w["value"] = ((lo + (hi - lo) * pos / span).round() as i64).into();
+    }
     let end = (start + pos).round().rem_euclid(360.) as i32;
     w["set angle"] = serde_json::json!([format!("{}@{}@", start.round() as i32, end)]);
 }
@@ -465,15 +628,19 @@ fn chart(p: &Painter, r: Rect, w: &Value, scale: f32) {
             p.line_segment([start, end], Stroke::new(scale * 0.75, TRACK));
         }
     }
-    let lo = number(&w["y range"]["min"], 0.0);
-    let hi = number(&w["y range"]["max"], 100.0);
     for series in items(&w["add series"]) {
-        let mut fields = string(series).split('@');
-        let Some(rgb) = fields.nth(1) else { continue };
+        let Some((axis, rgb, values)) = crate::widget_catalog::chart_series(series) else {
+            continue;
+        };
+        let range = if axis == "Secondary" {
+            &w["secondary y range"]
+        } else {
+            &w["y range"]
+        };
+        let lo = number(&range["min"], 0.);
+        let hi = number(&range["max"], 100.);
         let ink = color(&Value::from(rgb), ACCENT);
-        let data: Vec<f32> = fields
-            .next()
-            .unwrap_or("")
+        let data: Vec<f32> = values
             .split(',')
             .filter_map(|s| s.trim().parse::<f32>().ok().filter(|f| f.is_finite()))
             .collect();
@@ -482,7 +649,13 @@ fn chart(p: &Painter, r: Rect, w: &Value, scale: f32) {
             .enumerate()
             .map(|(i, y)| {
                 r.lerp_inside(point(
-                    i as f32 / data.len().saturating_sub(1).max(1) as f32,
+                    i as f32
+                        / w["point count"]
+                            .as_u64()
+                            .filter(|n| *n > 0)
+                            .unwrap_or(data.len() as u64)
+                            .saturating_sub(1)
+                            .max(1) as f32,
                     1.0 - (*y - lo) / (hi - lo).max(1.0),
                 ))
             })

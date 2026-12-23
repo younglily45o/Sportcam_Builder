@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use sportcam_builder::{
     canvas::Canvas,
     editing, export,
+    official_examples::OfficialExample,
     project::{LvglVersion, NewProjectOptions, Project, Screen},
 };
 use std::{
@@ -86,11 +87,11 @@ impl ProjectFormat {
     }
 }
 
-#[derive(Clone, Copy)]
 enum Picker {
     Open,
     SaveAs(ProjectFormat),
     Export(export::Scope),
+    UIFlowOutput,
     NewParent,
     Palette,
 }
@@ -129,7 +130,7 @@ pub struct Studio {
     new_height: u32,
     clipboard: Option<Value>,
     style_index: usize,
-    new_screen: Option<String>,
+    new_screen: Option<(String, bool, OfficialExample)>,
     lang_entry: String,
     widget_filter: String,
     toolbox_open: [bool; 3],
@@ -412,7 +413,7 @@ impl Studio {
             }
         }
     }
-    fn new_page(&mut self, name: &str) -> Result<()> {
+    fn new_page(&mut self, name: &str, example: Option<OfficialExample>) -> Result<()> {
         ensure!(
             !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
             "Use letters, numbers and underscores"
@@ -435,10 +436,11 @@ impl Studio {
             !manifest.parent().unwrap().join(&path).exists(),
             "An unregistered screen already uses that filename"
         );
-        p.screens.push(Screen {
-            path,
-            data: json!({"name":name,"event callback":"","screen color":"0xffffff","widgets":[]}),
-        });
+        let mut screen = Screen::blank(path, name, &p.manifest["display"])?;
+        if let Some(example) = example {
+            example.populate(p, &mut screen.data)?;
+        }
+        p.screens.push(screen);
         self.screen = p.screens.len() - 1;
         self.clear_selection();
         self.record();
@@ -449,7 +451,7 @@ impl Studio {
         if self.picker.is_some() {
             return;
         }
-        let dialog = match operation {
+        let dialog = match &operation {
             Picker::Open => {
                 FileDialog::open_file().filter(tr("Sportcam project"), &["sqlite", "lvglp"])
             }
@@ -467,9 +469,8 @@ impl Studio {
                         .unwrap_or("CameraUI"),
                     format.extension()
                 )),
-            Picker::Export(_) => FileDialog::save_file()
-                .title(tr("Name a new C output directory"))
-                .file_name("sportcam-ui"),
+            Picker::UIFlowOutput | Picker::Export(_) => FileDialog::open_folder()
+                .title(tr("Choose C output folder (replace matching files)")),
         };
         self.picker = Some(operation);
         ui.show_file_dialog("studio-file-picker", dialog);
@@ -511,6 +512,14 @@ impl Studio {
                     return;
                 }
                 self.save(Some(&path));
+            }
+            Picker::UIFlowOutput => {
+                if let Some(project) = self.project.as_ref() {
+                    match export::uiflow::export(project, &path) {
+                        Ok(msg) => self.tell(msg),
+                        Err(err) => self.fail(err),
+                    }
+                }
             }
             Picker::Export(scope) => {
                 if let Some(project) = self.project.as_ref() {
@@ -707,9 +716,22 @@ impl Studio {
                             {
                                 continue;
                             }
+                            let label = if scope == export::Scope::All
+                                && self.project.as_ref().is_some_and(|p| {
+                                    p.lvgl_version().ok() == Some(LvglVersion::V9_6)
+                                }) {
+                                "Generic LVGL (full project)"
+                            } else {
+                                label
+                            };
                             if ui.menu_item(tr(label)).clicked() {
                                 self.export_after_edit = Some(scope);
                             }
+                        }
+                        if self.project.as_ref().is_some_and(export::uiflow::available)
+                            && ui.menu_item("UIFlowLVGL…").clicked()
+                        {
+                            self.pick(ui, Picker::UIFlowOutput);
                         }
                     });
                 }
@@ -854,8 +876,10 @@ impl Studio {
                             return Some(format);
                         }
                     }
-                    ui.text(tr("For .lvglp, save the file in a new or empty folder."))
-                        .muted();
+                    ui.text(tr(
+                        "Matching project files in the selected folder will be replaced.",
+                    ))
+                    .muted();
                     if ui.button(tr("Cancel")).ghost().clicked() {
                         self.choosing_save_format = false;
                     }
@@ -874,13 +898,39 @@ impl Studio {
         if self.new_dialog {
             self.new_project_dialog(ui);
         }
-        if let Some(name) = &mut self.new_screen {
+        if let Some((name, from_example, example)) = &mut self.new_screen {
+            let modern = self.project.as_ref().and_then(|p| p.lvgl_version().ok())
+                == Some(LvglVersion::V9_6);
             let key = "add-screen";
             ui.open_dialog(key);
             let add = ui
                 .dialog(key)
                 .title(tr("Add screen"))
                 .children(|ui| {
+                    if modern {
+                        ui.segmented(from_example)
+                            .aria_label(tr("Page source"))
+                            .children(|tabs| {
+                                tabs.item(false, tr("Blank page"));
+                                tabs.item(true, tr("Create from official example"));
+                            });
+                        if *from_example {
+                            let choices = OfficialExample::ALL.map(|item| {
+                                let (class, _) = item.source().split_once('/').unwrap_or_default();
+                                (item, format!("{} · lv_{class}", tr(item.label())))
+                            });
+                            ui.combobox(example, &choices)
+                                .w_fill()
+                                .aria_label(tr("Official example"));
+                            let (widget, demo) =
+                                example.source().split_once('/').unwrap_or_default();
+                            ui.text(format!("lv_example_{widget}_{demo}"))
+                                .text_sm()
+                                .muted()
+                                .selectable();
+                        }
+                    }
+                    ui.text(tr("Screen name"));
                     ui.text_input(name)
                         .aria_label(tr("Screen name"))
                         .autofocus();
@@ -889,7 +939,8 @@ impl Studio {
                 .unwrap_or_default();
             if add.0 {
                 let name = name.trim().to_owned();
-                match self.new_page(&name) {
+                let template = (modern && *from_example).then_some(*example);
+                match self.new_page(&name, template) {
                     Ok(()) => {
                         self.new_screen = None;
                         ui.close_dialog(key);
@@ -1418,6 +1469,28 @@ mod tests {
     }
 
     #[test]
+    fn canvas_settings_default_on_for_existing_preferences_and_save_independently() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("settings.json");
+        let mut studio = Studio::new();
+        studio.preferences = serde_json::from_str(r#"{"undo_limit":32}"#)?;
+        assert!(studio.preferences.canvas.limit_resize && studio.preferences.canvas.snap_alignment);
+        studio.preferences.file = Some(file.clone());
+        let mut h = Harness::with(Setup::new().size(1000, 950), studio);
+        h.click(Role::Button, "Settings");
+        h.click(Role::CheckBox, "Keep resizing within the canvas");
+        let saved: Preferences = serde_json::from_slice(&fs::read(&file)?)?;
+        assert!(!saved.canvas.limit_resize && saved.canvas.snap_alignment);
+        h.click(
+            Role::CheckBox,
+            "Snap to alignment guides when moving or resizing",
+        );
+        let saved: Preferences = serde_json::from_slice(&fs::read(file)?)?;
+        assert!(!saved.canvas.limit_resize && !saved.canvas.snap_alignment);
+        Ok(())
+    }
+
+    #[test]
     fn settings_language_switches_live_and_about_works_without_a_project() -> Result<()> {
         use sportcam_builder::interface_language::InterfaceLanguage;
         let dir = tempfile::tempdir()?;
@@ -1936,6 +2009,213 @@ mod tests {
     }
 
     #[test]
+    fn example_dialog_creates_editable_pages_and_undoes_resource_registration() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut studio = Studio::new();
+        let path = tmp.path().join("Camera.sqlite");
+        studio.project = Some(Project::create_with_options(
+            &path,
+            "Camera",
+            320,
+            240,
+            NewProjectOptions {
+                lvgl_version: LvglVersion::V9_6,
+                color_depth: 16,
+                ..Default::default()
+            },
+        )?);
+        studio.record();
+        let mut h = Harness::with(Setup::new().size(1440, 1050), studio);
+        h.click(Role::Button, "Add screen");
+        h.click(Role::RadioButton, "Create from official example");
+        h.get(Role::ComboBox, "Official example");
+        h.click(Role::TextInput, "Screen name");
+        h.type_text("Frames");
+        h.click(Role::Button, "Add screen");
+        h.settle();
+        assert!(h.app.new_screen.is_none());
+        assert_eq!(h.app.screen, 1);
+        assert_eq!(
+            h.app.project.as_ref().unwrap().screens[1].data["widgets"][0]["frames"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        h.app.undo(false);
+        let project = h.app.project.as_ref().unwrap();
+        assert_eq!(project.screens.len(), 1);
+        assert_eq!(project.manifest["images"], json!([]));
+        h.app.undo(true);
+        h.app
+            .new_page("Frames2", Some(OfficialExample::Animation))?;
+        assert!(
+            h.app
+                .new_page("Frames", Some(OfficialExample::Lottie))
+                .is_err()
+        );
+        h.app.new_page("Approve", Some(OfficialExample::Lottie))?;
+        h.app.new_page("Styled", Some(OfficialExample::Span))?;
+        h.app.new_page("Blank", None)?;
+        let project = h.app.project.as_mut().unwrap();
+        assert_eq!(project.screens[5].data["widgets"], json!([]));
+        assert_eq!(project.manifest["images"].as_array().unwrap().len(), 3);
+        project.screens[4].data["widgets"][0]["spans"][0]["text"] = "Edited ".into();
+        project.save()?;
+        let mut reopened = Project::open(&path)?;
+        let copy = tmp.path().join("native");
+        fs::create_dir(&copy)?;
+        let native = copy.join("Copy.lvglp");
+        reopened.save_as(&native)?;
+        let reopened = Project::open(&native)?;
+        assert_eq!(
+            reopened.screens[4].data["widgets"][0]["spans"][0]["text"],
+            "Edited "
+        );
+        let out = tmp.path().join("export");
+        export::export(&reopened, &out)?;
+        for (i, needle) in [
+            (1, "lv_animimg_set_src"),
+            (3, "lv_lottie_set_src_data"),
+            (4, "LV_TEXT_DECOR_STRIKETHROUGH"),
+            (4, "Edited "),
+            (4, "LV_SPAN_OVERFLOW_ELLIPSIS"),
+        ] {
+            assert!(
+                fs::read_to_string(out.join(format!("ui/screens/screen_{i}.c")))?.contains(needle)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn find_and_insert_the_table_example_by_its_lvgl_name() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut studio = Studio::new();
+        studio.project = Some(Project::create_with_options(
+            &dir.path().join("Camera.sqlite"),
+            "Camera",
+            320,
+            240,
+            NewProjectOptions {
+                lvgl_version: LvglVersion::V9_6,
+                color_depth: 16,
+                ..Default::default()
+            },
+        )?);
+        studio.record();
+        let mut h = Harness::with(Setup::new().size(1440, 1050), studio);
+        h.click(Role::Button, "Add screen");
+        h.click(Role::RadioButton, "Create from official example");
+        h.click(Role::ComboBox, "Official example");
+        h.type_text("lv_table");
+        h.settle();
+        h.click(Role::ListBoxOption, "Table · lv_table");
+        h.click(Role::TextInput, "Screen name");
+        h.type_text("TableDemo");
+        h.click(Role::Button, "Add screen");
+        h.settle();
+        let p = h.app.project.as_ref().unwrap();
+        assert_eq!(
+            p.screens[1].data["widgets"][0]["cells"][4]["text"],
+            "last row"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn official_page_templates_require_a_modern_project() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut studio = Studio::new();
+        studio.project = Some(Project::create(
+            &tmp.path().join("Old.lvglp"),
+            "Old",
+            320,
+            240,
+        )?);
+        let mut h = Harness::with(Setup::new().size(1440, 1050), studio);
+        h.click(Role::Button, "Add screen");
+        assert!(
+            h.find(Role::RadioButton, "Create from official example")
+                .is_none()
+        );
+        assert!(
+            h.app
+                .new_page("OldExample", Some(OfficialExample::Animation))
+                .is_err()
+        );
+        assert_eq!(h.app.project.as_ref().unwrap().screens.len(), 1);
+        h.app.new_page("Blank", None)?;
+        Ok(())
+    }
+
+    #[test]
+    fn media_widgets_edit_and_embed_lottie_through_the_inspector() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("Camera.sqlite");
+        let mut project = Project::create_with_options(
+            &path,
+            "Camera",
+            160,
+            100,
+            NewProjectOptions {
+                lvgl_version: LvglVersion::V9_6,
+                color_depth: 16,
+                ..Default::default()
+            },
+        )?;
+        let image = temp.path().join("frame.png");
+        image::RgbaImage::new(2, 2).save(&image)?;
+        let filename = project.import_resource(&image, "images")?;
+        project.manifest["images"] =
+            json!([{"name":"first","filename":filename},{"name":"second","filename":filename}]);
+        let mut studio = Studio::new();
+        studio.project = Some(project);
+        studio.record();
+        let mut h = Harness::with(Setup::new().size(1440, 1200), studio);
+        h.double_click(Role::Button, "Animation Image");
+        h.click(Role::Button, "Add frame");
+        h.click(Role::ComboBox, "Image");
+        h.settle();
+        h.click(Role::ListBoxOption, "second");
+        h.click(Role::Button, "Add frame");
+        h.click(Role::Button, "Move down 1");
+        h.double_click(Role::Button, "Span");
+        h.click(Role::Button, "Add text run");
+        h.double_click(Role::Button, "Lottie");
+        let data = r#"{"v":"5.7","w":16,"h":16,"fr":24,"ip":0,"op":24,"layers":[]}"#;
+        let file = temp.path().join("logo.json");
+        fs::write(&file, data)?;
+        let (id, _) = h
+            .click(Role::Button, "Import Lottie JSON…")
+            .file_dialog
+            .unwrap();
+        h.ctx.input.file_dialog = Some((id, vec![file.clone()]));
+        h.frame();
+        h.shortcut(Shortcut::command('s'));
+        fs::remove_file(file)?;
+        let mut loaded = Project::open(&path)?;
+        let widgets = &loaded.screens[0].data["widgets"];
+        assert_eq!(widgets[0]["frames"], json!(["first", "second"]));
+        assert_eq!(widgets[1]["spans"].as_array().unwrap().len(), 2);
+        assert_eq!(widgets[2]["animation json"], data);
+        let directory = temp.path().join("copy/Camera.lvglp");
+        loaded.save_as(&directory)?;
+        let loaded = Project::open(&directory)?;
+        assert_eq!(loaded.screens[0].data["widgets"][2]["animation json"], data);
+        let out = temp.path().join("export");
+        export::export(&loaded, &out)?;
+        let c = fs::read_to_string(out.join("ui/screens/screen_0.c"))?;
+        for api in [
+            "lv_animimg_start",
+            "lv_lottie_set_src_data",
+            "lv_spangroup_add_span",
+        ] {
+            assert!(c.contains(api));
+        }
+        Ok(())
+    }
+    #[test]
     fn cpui_pickers_create_edit_and_convert_sqlite_projects() {
         let temp = tempfile::tempdir().unwrap();
         let mut studio = Studio::new();
@@ -2015,6 +2295,36 @@ mod tests {
             original.canonicalize().unwrap()
         );
         assert!(!h.app.dirty());
+    }
+
+    #[test]
+    fn uiflow_exports_to_one_folder() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut studio = Studio::new();
+        studio.project = Some(Project::create_with_options(
+            &temp.path().join("Camera.sqlite"),
+            "Camera",
+            720,
+            540,
+            NewProjectOptions {
+                lvgl_version: LvglVersion::V9_6,
+                color_depth: 32,
+                ..Default::default()
+            },
+        )?);
+        let mut h = Harness::with(Setup::new().size(1360, 850), studio);
+        h.click(Role::Button, "Export C…");
+        h.get(Role::MenuItem, "Generic LVGL (full project)");
+        let (id, _) = h.click(Role::MenuItem, "UIFlowLVGL…").file_dialog.unwrap();
+        let out = temp.path().join("output");
+        h.ctx.input.file_dialog = Some((id, vec![out.clone()]));
+        h.frame();
+        assert!(
+            out.join("firmware/UIFlowLVGL/UIFlowLVGL.c").is_file(),
+            "{}",
+            h.app.status
+        );
+        Ok(())
     }
 
     #[test]

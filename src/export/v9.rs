@@ -4,9 +4,9 @@ use super::*;
 mod containers;
 use std::io::{BufWriter, Write as IoWrite};
 pub(super) const HEADER: &str = include_str!("v9.h");
-pub(super) const GUIDE: &str = "Compile the C files under ui/ recursively with LVGL 9.6.x. Add ui/include and the directory containing lvgl.h to the include path. Enable the exported widgets in lv_conf.h. Set the display resolution and color format when initializing the display. Call builder_screen_create(name, language, hooks), check its return value and pass it to lv_screen_load. Event callbacks receive lv_event_t *. Partial exports overlay a full export of the same project and LVGL version.\n\n";
+pub(super) const GUIDE: &str = "Compile the C files under ui/ recursively with LVGL 9.6.x. Add ui/include and the directory containing lvgl.h to the include path. Enable the exported widgets in lv_conf.h. Animation Image requires LV_USE_ANIMIMG, Span requires LV_USE_SPAN, and Lottie requires LV_USE_LOTTIE with LV_USE_THORVG, LV_USE_VECTOR_GRAPHIC, LV_USE_MATRIX, LV_USE_FLOAT and an internal or external ThorVG backend. Each Lottie instance uses an ARGB8888 draw buffer. Set the display resolution and color format when initializing the display. Call builder_screen_create(name, language, hooks), check its return value and pass it to lv_screen_load. Event callbacks receive lv_event_t *. Partial exports overlay a full export of the same project and LVGL version.\n\n";
 
-pub(super) fn images(project: &Project, dir: &Path) -> Result<assets::Images> {
+pub(super) fn images(project: &Project, dir: &Path, uiflow: bool) -> Result<assets::Images> {
     let mut f = BufWriter::new(fs::File::create(dir.join("images.c"))?);
     writeln!(f, "#include \"builder_ui.h\"\n#include <string.h>")?;
     let mut images = assets::Images::new();
@@ -31,6 +31,11 @@ pub(super) fn images(project: &Project, dir: &Path) -> Result<assets::Images> {
         for p in pixels.chunks_exact_mut(4) {
             p.swap(0, 2);
         }
+        let frame = if uiflow {
+            firmware::resource_symbol(name)
+        } else {
+            format!("frame_{i}")
+        };
         for (suffix, format, stride, data) in std::iter::once(("frame", "ARGB8888", w * 4, pixels))
             .chain(if gif {
                 Some(("gif", "RAW", 0, fs::read(&path)?))
@@ -43,17 +48,27 @@ pub(super) fn images(project: &Project, dir: &Path) -> Result<assets::Images> {
                 "static const LV_ATTRIBUTE_MEM_ALIGN uint8_t data_{i}_{suffix}[] ="
             )?;
             assets::bytes(&mut f, &data)?;
+            let (storage, symbol) = if suffix == "frame" {
+                (if uiflow { "" } else { "static " }, frame.clone())
+            } else {
+                ("static ", format!("gif_{i}"))
+            };
+            let flags = if uiflow {
+                ".flags = LV_IMAGE_FLAGS_USER1, "
+            } else {
+                ""
+            };
             writeln!(
                 f,
-                ";\nstatic const lv_image_dsc_t {suffix}_{i} = {{ .header = {{ .magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_{format}, .w = {w}, .h = {h}, .stride = {stride} }}, .data_size = sizeof(data_{i}_{suffix})-1, .data = data_{i}_{suffix} }};"
+                ";\n{storage}const lv_image_dsc_t {symbol} = {{ .header = {{ .magic = LV_IMAGE_HEADER_MAGIC, {flags}.cf = LV_COLOR_FORMAT_{format}, .w = {w}, .h = {h}, .stride = {stride} }}, .data_size = sizeof(data_{i}_{suffix})-1, .data = data_{i}_{suffix} }};"
             )?;
         }
         let key = literal(name)?;
-        writeln!(frames, "    if (!strcmp(name, {key})) return &frame_{i};")?;
+        writeln!(frames, "    if (!strcmp(name, {key})) return &{frame};")?;
         writeln!(
             table,
-            "    if (!strcmp(name, {key})) return &{}_{i};",
-            if gif { "gif" } else { "frame" }
+            "    if (!strcmp(name, {key})) return &{};",
+            if gif { format!("gif_{i}") } else { frame }
         )?;
     }
     for (func, body) in [("image", table), ("button_frame", frames)] {
@@ -76,6 +91,9 @@ fn part(class: &str, n: i32) -> Option<&'static str> {
         ("lv_scale", 1) => "ITEMS",
         ("lv_scale", 2) => "INDICATOR",
         ("lv_chart", 2) => "ITEMS",
+        ("lv_chart", 3) => "CURSOR",
+        ("lv_chart", 4) => "INDICATOR",
+        ("lv_tileview", 1) => "SCROLLBAR",
         ("lv_bar" | "lv_slider" | "lv_arc" | "lv_spinner" | "lv_switch", 1)
         | ("lv_checkbox", 64) => "INDICATOR",
         ("lv_slider" | "lv_arc" | "lv_switch", 2) => "KNOB",
@@ -87,7 +105,15 @@ fn part(class: &str, n: i32) -> Option<&'static str> {
         _ => return None,
     })
 }
-fn styles(w: &Value, obj: &str, notes: &mut BTreeSet<String>, c: &mut String) -> Result<()> {
+fn styles(
+    w: &Value,
+    obj: &str,
+    notes: &mut BTreeSet<String>,
+    c: &mut String,
+    page_content: Option<&str>,
+    uiflow: bool,
+) -> Result<()> {
+    let class = field(w, "class")?;
     for style in array(w, "styles")? {
         let part_id = number(style, "part")?;
         let state = usize::try_from(number(style, "state")?)?;
@@ -101,7 +127,35 @@ fn styles(w: &Value, obj: &str, notes: &mut BTreeSet<String>, c: &mut String) ->
                 continue;
             }
             for (key, v) in props.as_object().context("invalid style properties")? {
-                let Some(part) = part(field(w, "class")?, part_id) else {
+                let subobject = match (class, part_id) {
+                    ("lv_page", 64) if page_content.is_some() => Some(("", "MAIN")),
+                    ("lv_win", 64) => Some(("lv_win_get_header", "MAIN")),
+                    ("lv_win", 65) => Some(("lv_win_get_content", "MAIN")),
+                    ("lv_win", 66) => Some(("lv_win_get_content", "SCROLLBAR")),
+                    ("lv_tabview", 64) => Some(("lv_tabview_get_content", "MAIN")),
+                    ("lv_tabview", 65) => Some(("lv_tabview_get_tab_bar", "MAIN")),
+                    ("lv_dropdown", 64) => Some(("lv_dropdown_get_list", "MAIN")),
+                    ("lv_dropdown", 65) => Some(("lv_dropdown_get_list", "SCROLLBAR")),
+                    ("lv_dropdown", 66) => Some(("lv_dropdown_get_list", "SELECTED")),
+                    ("lv_calendar", 3) => Some(("lv_calendar_get_btnmatrix", "ITEMS")),
+                    _ => None,
+                };
+                let target;
+                let obj = if class == "lv_page"
+                    && part_id == 64
+                    && let Some(content) = page_content
+                {
+                    content
+                } else if let Some((getter, _)) = subobject {
+                    target = format!("{getter}({obj})");
+                    &target
+                } else {
+                    obj
+                };
+                let Some(part) = subobject
+                    .map(|(_, part)| part)
+                    .or_else(|| part(class, part_id))
+                else {
                     notes.insert(format!(
                         "Skipped LVGL 7 style part {part_id} on {} ({key})",
                         field(w, "name")?
@@ -110,6 +164,10 @@ fn styles(w: &Value, obj: &str, notes: &mut BTreeSet<String>, c: &mut String) ->
                 };
                 let selector = format!("LV_PART_{part} | LV_STATE_{state}");
                 let setter = match key.as_str() {
+                    "value_font" if uiflow => "text_font",
+                    "value_color" if uiflow => "text_color",
+                    "line_width" if uiflow && class == "lv_spinner" => "arc_width",
+                    "line_color" if uiflow && class == "lv_spinner" => "arc_color",
                     "opa_scale" => "opa",
                     "shadow_ofs_x" => "shadow_offset_x",
                     "shadow_ofs_y" => "shadow_offset_y",
@@ -127,7 +185,8 @@ fn styles(w: &Value, obj: &str, notes: &mut BTreeSet<String>, c: &mut String) ->
                 }
                 let val = match setter {
                     "bg_color" | "bg_grad_color" | "border_color" | "outline_color"
-                    | "shadow_color" | "text_color" | "line_color" | "image_recolor" => rgb(v)?,
+                    | "shadow_color" | "text_color" | "line_color" | "image_recolor"
+                    | "arc_color" => rgb(v)?,
                     "radius" | "opa" | "bg_opa" | "bg_grad_dir" | "bg_main_stop"
                     | "bg_grad_stop" | "border_width" | "border_side" | "border_opa"
                     | "outline_width" | "outline_pad" | "outline_opa" | "shadow_width"
@@ -137,10 +196,11 @@ fn styles(w: &Value, obj: &str, notes: &mut BTreeSet<String>, c: &mut String) ->
                     | "image_opa" | "image_recolor_opa" | "pad_left" | "pad_right" | "pad_top"
                     | "pad_bottom" | "margin_left" | "margin_right" | "margin_top"
                     | "margin_bottom" | "transform_width" | "transform_height"
-                    | "transform_scale" | "transform_rotation" => {
+                    | "transform_scale" | "transform_rotation" | "arc_width" | "arc_opa"
+                    | "anim_duration" | "length" => {
                         v.as_i64().context("invalid numeric style")?.to_string()
                     }
-                    "clip_corner" | "line_rounded" | "border_post" => v
+                    "clip_corner" | "line_rounded" | "arc_rounded" | "border_post" => v
                         .as_bool()
                         .or_else(|| v.as_i64().map(|i| i != 0))
                         .context("invalid style flag")?
@@ -178,6 +238,7 @@ struct Factory<'a> {
     count: usize,
     has_canvas: bool,
     has_drag: bool,
+    uiflow: bool,
     body: String,
     bindings: String,
     areas: std::collections::BTreeMap<String, String>,
@@ -206,7 +267,9 @@ impl Factory<'_> {
         let class = field(w, "class")?;
         let name = field(w, "name")?;
         self.count += 1;
-        self.has_canvas |= class == "lv_canvas";
+        self.has_canvas |= class == "lv_canvas"
+            || (class == "lv_lottie"
+                && w["animation json"].as_str().is_some_and(|s| !s.is_empty()));
         let obj = format!("w{}", self.count);
         let mut ctor = crate::widget_catalog::lvgl96_constructor(class)
             .with_context(|| format!("{name}: unsupported LVGL 9.6 widget {class}"))?;
@@ -232,6 +295,22 @@ impl Factory<'_> {
                 number(g, "height")?
             )?;
         }
+        if self.uiflow && matches!(class, "lv_cont" | "lv_page") {
+            writeln!(
+                c,
+                "    lv_obj_set_style_pad_all({obj}, 0, LV_PART_MAIN);\n    lv_obj_set_style_border_width({obj}, 0, LV_PART_MAIN);"
+            )?;
+        }
+        let content = if self.uiflow && class == "lv_page" {
+            let content = format!("{obj}_content");
+            writeln!(
+                c,
+                "    lv_obj_t *{content} = lv_obj_create({obj});\n    if (!{content}) goto failed;\n    lv_obj_remove_style_all({content});\n    lv_obj_set_size({content}, LV_SIZE_CONTENT, LV_SIZE_CONTENT);\n    lv_obj_set_style_min_width({content}, lv_pct(100), LV_PART_MAIN);\n    lv_obj_set_style_min_height({content}, lv_pct(100), LV_PART_MAIN);\n    lv_obj_set_clickable({content}, false);"
+            )?;
+            Some(content)
+        } else {
+            None
+        };
         for (key, setter) in [
             ("hidden", "hidden"),
             ("click", "clickable"),
@@ -242,7 +321,12 @@ impl Factory<'_> {
                 writeln!(c, "    lv_obj_set_{setter}({obj}, {enabled});")?;
             }
         }
-        if w["drag"] == true {
+        if self.uiflow
+            && !matches!(class, "lv_roller" | "lv_page")
+            && let Some(drag) = w["drag"].as_bool()
+        {
+            writeln!(c, "    lv_obj_set_scrollable({obj}, {drag});")?;
+        } else if !self.uiflow && w["drag"] == true {
             self.has_drag = true;
             writeln!(
                 c,
@@ -263,10 +347,10 @@ impl Factory<'_> {
             self.keyboards.push((obj.clone(), target.into()));
         }
         props(w, &obj, ctor, self.images, self.notes, c)?;
-        styles(w, &obj, self.notes, c)?;
+        styles(w, &obj, self.notes, c, content.as_deref(), self.uiflow)?;
         bind_language_font(w, &obj, c)?;
         self.bind(w, &obj, Some(name))?;
-        self.children(w, &obj)?;
+        self.children(w, content.as_deref().unwrap_or(&obj))?;
         Ok(())
     }
 }
@@ -276,6 +360,7 @@ pub(super) fn screen(
     i: usize,
     images: &assets::Images,
     notes: &mut BTreeSet<String>,
+    uiflow: bool,
 ) -> Result<(String, usize)> {
     let mut f = Factory {
         images,
@@ -284,6 +369,7 @@ pub(super) fn screen(
         count: 0,
         has_canvas: false,
         has_drag: false,
+        uiflow,
         body: format!(
             "lv_obj_t *builder_screen_{i}(const char *language, const builder_hooks_t *hooks) {{\n    (void)language;\n    lv_obj_t *root = hooks && hooks->screen ? hooks->screen() : lv_obj_create(NULL);\n    if (!root) return NULL;\n"
         ),
@@ -297,6 +383,14 @@ pub(super) fn screen(
             "    lv_obj_set_style_bg_color(root, {}, LV_PART_MAIN);",
             rgb(color)?
         )?;
+    }
+    if uiflow
+        && w["screen color"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("0x551f57"))
+    {
+        f.body
+            .push_str("    lv_obj_set_style_bg_opa(root, LV_OPA_TRANSP, LV_PART_MAIN);\n");
     }
     f.bind(w, "root", None)?;
     for widget in array(w, "widgets")? {
@@ -427,6 +521,8 @@ fn props(
         "lv_textarea" => &[
             ("one line mode", "lv_textarea_set_one_line"),
             ("password mode", "lv_textarea_set_password_mode"),
+            ("cursor click", "lv_textarea_set_cursor_click_pos"),
+            ("password show ms", "lv_textarea_set_password_show_time"),
             ("max length", "lv_textarea_set_max_length"),
         ],
         "lv_table" => &[
@@ -436,6 +532,7 @@ fn props(
         "lv_arc" => &[("rotation", "lv_arc_set_rotation")],
         "lv_btnmatrix" => &[("one check", "lv_buttonmatrix_set_one_checked")],
         "lv_line" => &[("inverty", "lv_line_set_y_invert")],
+        "lv_kb" => &[("popovers", "lv_keyboard_set_popovers")],
         "lv_spinner" => &[
             ("arc length", "lv_spinner_set_arc_sweep"),
             ("spin time(ms)", "lv_spinner_set_anim_duration"),
@@ -468,6 +565,10 @@ fn props(
             "    lv_obj_set_scrollbar_mode({obj}, LV_SCROLLBAR_MODE_{mode});"
         )?;
         used.push("scrollbars");
+    }
+    if let Some(chain) = w["scroll propagation"].as_bool() {
+        writeln!(c, "    lv_obj_set_scroll_chain({obj}, {chain});")?;
+        used.push("scroll propagation");
     }
     let content = match class {
         "lv_label" => Some(("text", "lv_label_set_text")),
@@ -536,6 +637,24 @@ fn props(
             used.extend(["source", "offset", "auto size"]);
         }
         "lv_imgbtn" | "lv_btn" => {
+            if class == "lv_imgbtn" {
+                if let Some(ms) = w.get("press transition ms") {
+                    let ms = u32::try_from(ms.as_i64().context("Invalid transition duration")?)?;
+
+                    writeln!(
+                        c,
+                        "    static const lv_style_prop_t {obj}_props[] = {{LV_STYLE_TRANSFORM_WIDTH, LV_STYLE_IMAGE_RECOLOR_OPA, 0}};\n    static lv_style_transition_dsc_t {obj}_tr;\n    lv_style_transition_dsc_init(&{obj}_tr, {obj}_props, lv_anim_path_linear, {ms}, 0, NULL);\n    lv_obj_set_style_transition({obj}, &{obj}_tr, LV_STATE_DEFAULT);\n    lv_obj_set_style_image_recolor_opa({obj}, LV_OPA_30, LV_STATE_PRESSED);\n    lv_obj_set_style_image_recolor({obj}, lv_color_black(), LV_STATE_PRESSED);"
+                    )?;
+                }
+                if w.get("pressed width growth").is_some() {
+                    writeln!(
+                        c,
+                        "    lv_obj_set_style_transform_width({obj}, {}, LV_STATE_PRESSED);",
+                        number(w, "pressed width growth")?
+                    )?;
+                }
+                used.extend(["press transition ms", "pressed width growth"]);
+            }
             for (key, suffix) in [
                 ("source released", "RELEASED"),
                 ("source pressed", "PRESSED"),
@@ -556,6 +675,23 @@ fn props(
                 }
                 used.push(key);
             }
+            if class == "lv_imgbtn" {
+                for (key, side) in [("released left", "left"), ("released right", "right")] {
+                    if let Some(name) = w[key].as_str().filter(|s| !s.is_empty() && *s != "default")
+                    {
+                        ensure!(
+                            images.contains_key(name),
+                            "Unknown image button resource {name}"
+                        );
+                        writeln!(
+                            c,
+                            "    lv_imagebutton_set_src_{side}({obj}, LV_IMAGEBUTTON_STATE_RELEASED, builder_button_frame({}));",
+                            literal(name)?
+                        )?;
+                    }
+                    used.push(key);
+                }
+            }
             if let Some(state) = w["state"].as_str() {
                 for word in state.split_whitespace() {
                     let flag = match word.to_ascii_lowercase().as_str() {
@@ -571,6 +707,19 @@ fn props(
             used.push("state");
         }
         "lv_slider" | "lv_bar" => {
+            if let Some(value) = w["orientation"].as_str() {
+                let mode = token(
+                    value,
+                    if class == "lv_bar" {
+                        "LV_BAR_ORIENTATION_"
+                    } else {
+                        "LV_SLIDER_ORIENTATION_"
+                    },
+                    "AUTO|HORIZONTAL|VERTICAL",
+                )?;
+                writeln!(c, "    {ctor}_set_orientation({obj}, {mode});")?;
+            }
+            used.extend(["orientation", "start value"]);
             range(c, obj, w, "range", &format!("{ctor}_set_range"))?;
             if let Some(mode) = w["type"].as_str() {
                 let mode = token(
@@ -600,6 +749,15 @@ fn props(
                     } else {
                         "OFF"
                     }
+                )?;
+            }
+            if w.get("start value").is_some()
+                && matches!(w["type"].as_str(), Some("Custom" | "Range"))
+            {
+                writeln!(
+                    c,
+                    "    {ctor}_set_start_value({obj}, {}, LV_ANIM_OFF);",
+                    number(w, "start value")?
                 )?;
             }
             used.extend([
@@ -635,7 +793,11 @@ fn props(
                     "    {ctor}_set_options({obj}, {}{});",
                     literal(s)?,
                     if roller {
-                        ", LV_ROLLER_MODE_NORMAL"
+                        if w["infinite"] == true {
+                            ", LV_ROLLER_MODE_INFINITE"
+                        } else {
+                            ", LV_ROLLER_MODE_NORMAL"
+                        }
                     } else {
                         ""
                     }
@@ -649,7 +811,18 @@ fn props(
                     if roller { ", LV_ANIM_OFF" } else { "" }
                 )?;
             }
+            if !roller && let Some(label) = w["button label"].as_str().filter(|s| !s.is_empty()) {
+                writeln!(c, "    lv_dropdown_set_text({obj}, {});", literal(label)?)?;
+            }
+            used.extend(["infinite", "button label"]);
             if roller {
+                if let Some(ms) = w["animation time"].as_u64() {
+                    writeln!(
+                        c,
+                        "    lv_obj_set_style_anim_duration({obj}, {ms}, LV_PART_MAIN);"
+                    )?;
+                }
+                used.push("animation time");
                 scalar(
                     c,
                     obj,
@@ -657,6 +830,21 @@ fn props(
                     &[("visible rows", "lv_roller_set_visible_row_count")],
                 )?;
             } else {
+                if let Some(symbol) = w["arrow"].as_str() {
+                    let symbol = if symbol == "None" {
+                        "NULL".to_string()
+                    } else {
+                        token(symbol, "LV_SYMBOL_", "UP|DOWN|LEFT|RIGHT")?
+                    };
+                    writeln!(c, "    lv_dropdown_set_symbol({obj}, {symbol});")?;
+                }
+                if let Some(h) = w["max height"].as_u64() {
+                    writeln!(
+                        c,
+                        "    lv_obj_set_style_max_height(lv_dropdown_get_list({obj}), {h}, LV_PART_MAIN);"
+                    )?;
+                }
+                used.extend(["arrow", "max height"]);
                 if let Some(dir) = w["dir"].as_str() {
                     writeln!(
                         c,
@@ -675,6 +863,20 @@ fn props(
             used.extend(["options", "selected", "visible rows", "dir", "open"]);
         }
         "lv_table" => {
+            for cell in array(w, "cells")? {
+                let (row, col) = (number(cell, "row")?, number(cell, "column")?);
+                ensure!(
+                    (0..number(w, "row count")?).contains(&row)
+                        && (0..number(w, "column count")?).contains(&col),
+                    "Table cell outside the configured dimensions"
+                );
+                writeln!(
+                    c,
+                    "    lv_table_set_cell_value({obj}, {row}, {col}, {});",
+                    literal(field(cell, "text")?)?
+                )?;
+            }
+            used.push("cells");
             if let Some(n) = w["column count"].as_u64().filter(|n| *n > 0) {
                 let width = u32::try_from(number(&w["geometry"], "width")?)?;
                 writeln!(
@@ -684,6 +886,20 @@ fn props(
             }
         }
         "lv_textarea" => {
+            if let Some(chars) = w["accepted characters"].as_str().filter(|s| !s.is_empty()) {
+                writeln!(
+                    c,
+                    "    lv_textarea_set_accepted_chars({obj}, {});",
+                    literal(chars)?
+                )?;
+            }
+            if let Some(ms) = w["cursor blink time"].as_u64() {
+                writeln!(
+                    c,
+                    "    lv_obj_set_style_anim_duration({obj}, {ms}, LV_PART_CURSOR);"
+                )?;
+            }
+            used.extend(["accepted characters", "cursor blink time"]);
             if let Some(s) = w["placeholder"].as_str() {
                 writeln!(
                     c,
@@ -762,8 +978,17 @@ fn props(
                 }
                 used.push(key);
             }
+            if w["use value"] == true {
+                range(c, obj, w, "range", "lv_arc_set_range")?;
+                scalar(c, obj, w, &[("value", "lv_arc_set_value")])?;
+            }
+            used.extend(["value", "range", "use value"]);
         }
         "lv_led" => {
+            if let Some(value) = w.get("led color") {
+                writeln!(c, "    lv_led_set_color({obj}, {});", rgb(value)?)?;
+            }
+            used.push("led color");
             if w["switch"] == "Off" {
                 writeln!(c, "    lv_led_off({obj});")?;
             }
@@ -786,6 +1011,30 @@ fn props(
             if let Some(i) = w["focus"].as_u64() {
                 writeln!(c, "    lv_buttonmatrix_set_selected_button({obj}, {i});")?;
             }
+            for entry in array(w, "button's ctrl")? {
+                let f = fields(entry, 2)?;
+                let id = f[0].parse::<u16>()?;
+                for flag in f[1].split(['|', ',']) {
+                    let name = flag
+                        .trim()
+                        .strip_prefix("LV_BTNMATRIX_CTRL_")
+                        .unwrap_or(flag.trim());
+                    let ctrl = token(
+                        if name == "CHECK_STATE" {
+                            "CHECKED"
+                        } else {
+                            name
+                        },
+                        "LV_BUTTONMATRIX_CTRL_",
+                        "HIDDEN|NO_REPEAT|DISABLED|CHECKABLE|CHECKED|CLICK_TRIG|POPOVER",
+                    )?;
+                    writeln!(
+                        c,
+                        "    lv_buttonmatrix_set_button_ctrl({obj}, {id}, {ctrl});"
+                    )?;
+                }
+            }
+            used.push("button's ctrl");
             for item in array(w, "button's width")? {
                 let a = fields(item, 2)?;
                 writeln!(
@@ -798,6 +1047,13 @@ fn props(
             used.extend(["button's text", "focus", "button's width"]);
         }
         "lv_msgbox" => {
+            if let Some(title) = w["title"].as_str().filter(|s| !s.is_empty()) {
+                writeln!(c, "    lv_msgbox_add_title({obj}, {});", literal(title)?)?;
+            }
+            if w["close button"] == true {
+                writeln!(c, "    lv_msgbox_add_close_button({obj});")?;
+            }
+            used.extend(["title", "close button"]);
             if let Some(labels) = w["button's text"].as_str() {
                 for s in labels.split(',').filter(|s| !s.is_empty()) {
                     writeln!(
@@ -808,6 +1064,124 @@ fn props(
                 }
             }
             used.push("button's text");
+        }
+        "lv_animimg" => {
+            let frames = array(w, "frames")?;
+            ensure!(
+                frames.len() <= 127,
+                "LVGL 9.6 supports at most 127 animation frames"
+            );
+            let duration = number(w, "duration ms")?;
+            let count = number(w, "play count")?;
+            ensure!(
+                duration > 0 && count >= 0,
+                "Invalid animation duration or play count"
+            );
+            if !frames.is_empty() {
+                writeln!(c, "    static const void *{obj}_frames[{}];", frames.len())?;
+                for (i, frame) in frames.iter().enumerate() {
+                    let name = frame.as_str().context("Expected an image name")?;
+                    ensure!(
+                        images.contains_key(name),
+                        "Unknown animation frame {name:?}"
+                    );
+                    writeln!(
+                        c,
+                        "    {obj}_frames[{i}] = builder_button_frame({});",
+                        literal(name)?
+                    )?;
+                }
+                let repeat = if count == 0 {
+                    "LV_ANIM_REPEAT_INFINITE".into()
+                } else {
+                    count.to_string()
+                };
+                writeln!(
+                    c,
+                    "    lv_animimg_set_src({obj}, {obj}_frames, {});\n    lv_animimg_set_duration({obj}, {duration});\n    lv_animimg_set_repeat_count({obj}, {repeat});\n    lv_animimg_start({obj});",
+                    frames.len()
+                )?;
+            }
+            used.extend(["frames", "duration ms", "play count"]);
+        }
+        "lv_lottie" => {
+            let data = field(w, "animation json")?;
+            if !data.is_empty() {
+                crate::widget_catalog::validate_lottie(data)?;
+                let width = number(&w["geometry"], "width")?;
+                let height = number(&w["geometry"], "height")?;
+                ensure!(
+                    (1..=2047).contains(&width) && (1..=2047).contains(&height),
+                    "Invalid Lottie buffer size"
+                );
+                let mut bytes = Vec::new();
+                assets::bytes(&mut bytes, data.as_bytes())?;
+                writeln!(
+                    c,
+                    "    static const uint8_t {obj}_json[] =\n{};\n    lv_draw_buf_t *{obj}_buf = lv_draw_buf_create({width}, {height}, LV_COLOR_FORMAT_ARGB8888, 0);\n    if (!{obj}_buf) goto failed;\n    if (!lv_obj_add_event_cb({obj}, builder_free_canvas, LV_EVENT_DELETE, {obj}_buf)) {{ lv_draw_buf_destroy({obj}_buf); goto failed; }}\n    lv_lottie_set_draw_buf({obj}, {obj}_buf);\n    lv_lottie_set_src_data({obj}, {obj}_json, sizeof({obj}_json)-1);",
+                    std::str::from_utf8(&bytes)?
+                )?;
+            }
+            used.extend(["animation json", "animation file"]);
+        }
+        "lv_span" => {
+            if w["content height"] == true {
+                writeln!(c, "    lv_obj_set_height({obj}, LV_SIZE_CONTENT);")?;
+            }
+            for (key, setter, min) in [("indent", "indent", 0), ("max lines", "max_lines", -1)] {
+                if w.get(key).is_some() {
+                    let value = number(w, key)?;
+                    ensure!(value >= min, "Invalid span {key}");
+                    writeln!(c, "    lv_spangroup_set_{setter}({obj}, {value});")?;
+                }
+            }
+            if let Some(value) = w.get("overflow") {
+                let mode = match value.as_str() {
+                    Some("Clip") => "CLIP",
+                    Some("Ellipsis") => "ELLIPSIS",
+                    _ => anyhow::bail!("Invalid span overflow: {value}"),
+                };
+                writeln!(
+                    c,
+                    "    lv_spangroup_set_overflow({obj}, LV_SPAN_OVERFLOW_{mode});"
+                )?;
+            }
+            for span in array(w, "spans")? {
+                writeln!(
+                    c,
+                    "    {{\n        lv_span_t *span = lv_spangroup_add_span({obj});\n        if (!span) goto failed;\n        lv_span_set_text_static(span, {});",
+                    literal(field(span, "text")?)?
+                )?;
+                if let Some(color) = span.get("text_color") {
+                    writeln!(
+                        c,
+                        "        lv_style_set_text_color(lv_span_get_style(span), {});",
+                        rgb(color)?
+                    )?;
+                }
+                if let Some(value) = span.get("text_decor") {
+                    let mode = match value.as_str() {
+                        Some("Underline") => "UNDERLINE",
+                        Some("Strikethrough") => "STRIKETHROUGH",
+                        Some("None") => "NONE",
+                        _ => anyhow::bail!("Invalid span decoration: {value}"),
+                    };
+                    writeln!(
+                        c,
+                        "        lv_style_set_text_decor(lv_span_get_style(span), LV_TEXT_DECOR_{mode});"
+                    )?;
+                }
+                if let Some(font) = span.get("text_font") {
+                    writeln!(
+                        c,
+                        "        const lv_font_t *font = builder_font({}, hooks);\n        if (font) lv_style_set_text_font(lv_span_get_style(span), font);",
+                        literal(font.as_str().context("Invalid span font")?)?
+                    )?;
+                }
+                writeln!(c, "    }}")?;
+            }
+            writeln!(c, "    lv_spangroup_refresh({obj});")?;
+            used.extend(["spans", "content height", "indent", "max lines", "overflow"]);
         }
         "lv_line" => {
             let points = array(w, "points")?;
@@ -826,6 +1200,14 @@ fn props(
         }
         "lv_list" => {
             for row in array(w, "items")? {
+                if row["heading"] == true {
+                    writeln!(
+                        c,
+                        "    lv_list_add_text({obj}, {});",
+                        literal(field(row, "name")?)?
+                    )?;
+                    continue;
+                }
                 let src = extra_widgets::list_source(field(row, "img")?, images)?;
                 writeln!(
                     c,

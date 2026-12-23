@@ -8,7 +8,21 @@ pub(super) fn props(w: &Value, obj: &str, c: &mut String) -> Result<&'static [&'
                 "    lv_obj_t *{obj}_page = lv_menu_page_create({obj}, {});\n    if (!{obj}_page) goto failed;\n    lv_menu_set_page({obj}, {obj}_page);",
                 literal(w["title"].as_str().unwrap_or(""))?
             )?;
-            &["title"]
+            for (idx, entry) in array(w, "menu entries")?.iter().enumerate() {
+                writeln!(
+                    c,
+                    "    lv_obj_t *{obj}_row{idx} = lv_menu_cont_create({obj}_page);\n    if (!{obj}_row{idx}) goto failed;\n    lv_label_set_text(lv_label_create({obj}_row{idx}), {});",
+                    literal(field(entry, "text")?)?
+                )?;
+                if let Some(detail) = entry["detail"].as_str().filter(|s| !s.is_empty()) {
+                    writeln!(
+                        c,
+                        "    lv_obj_t *{obj}_sub{idx} = lv_menu_page_create({obj}, NULL);\n    if (!{obj}_sub{idx}) goto failed;\n    lv_label_set_text(lv_label_create({obj}_sub{idx}), {});\n    lv_menu_set_load_page_event({obj}, {obj}_row{idx}, {obj}_sub{idx});",
+                        literal(detail)?
+                    )?;
+                }
+            }
+            &["title", "menu entries"]
         }
         "lv_scale" => {
             let mode = extra_widgets::token(
@@ -36,13 +50,29 @@ pub(super) fn props(w: &Value, obj: &str, c: &mut String) -> Result<&'static [&'
             &["mode", "range", "ticks", "major tick every", "show labels"]
         }
         "lv_win" => {
+            let toolbar = array(w, "toolbar")?;
+            let buttons = |c: &mut String, before: bool| -> Result<()> {
+                for item in toolbar
+                    .iter()
+                    .filter(|item| item["before title"].as_bool().unwrap_or(false) == before)
+                {
+                    let icon =
+                        extra_widgets::list_source(field(item, "icon")?, &Default::default())?;
+                    let width = number(item, "width")?;
+                    ensure!(width > 0, "Invalid toolbar button width");
+                    writeln!(c, "    lv_win_add_button({obj}, {icon}, {width});")?;
+                }
+                Ok(())
+            };
+            buttons(c, true)?;
             if let Some(title) = w["title"].as_str() {
                 writeln!(c, "    lv_win_add_title({obj}, {});", literal(title)?)?;
             }
+            buttons(c, false)?;
             if let Some(h) = w["header height"].as_u64() {
                 writeln!(c, "    lv_obj_set_height(lv_win_get_header({obj}), {h});")?;
             }
-            &["title", "header height"]
+            &["title", "header height", "toolbar"]
         }
         "lv_canvas" => {
             let (wd, ht) = (
@@ -58,7 +88,44 @@ pub(super) fn props(w: &Value, obj: &str, c: &mut String) -> Result<&'static [&'
                 "    lv_draw_buf_t *{obj}_buf = lv_draw_buf_create({wd}, {ht}, LV_COLOR_FORMAT_ARGB8888, 0);\n    if (!{obj}_buf) goto failed;\n    if (!lv_obj_add_event_cb({obj}, builder_free_canvas, LV_EVENT_DELETE, {obj}_buf)) {{ lv_draw_buf_destroy({obj}_buf); goto failed; }}\n    lv_canvas_set_draw_buf({obj}, {obj}_buf);\n    lv_canvas_fill_bg({obj}, {}, LV_OPA_COVER);",
                 rgb(&w["fill color"])?
             )?;
-            &["fill color"]
+            for rect in array(w, "rectangles")? {
+                let (x, y, width, height) = (
+                    number(rect, "x")?,
+                    number(rect, "y")?,
+                    number(rect, "width")?,
+                    number(rect, "height")?,
+                );
+                ensure!(width > 0 && height > 0, "Invalid rectangle dimensions");
+                let (right, bottom) = (
+                    x.checked_add(width - 1).context("Rectangle too wide")?,
+                    y.checked_add(height - 1).context("Rectangle too tall")?,
+                );
+                writeln!(
+                    c,
+                    "    {{ lv_layer_t layer; lv_canvas_init_layer({obj}, &layer);\n        lv_draw_rect_dsc_t r; lv_draw_rect_dsc_init(&r);"
+                )?;
+                for (field, key) in [
+                    ("bg_color", "fill color"),
+                    ("border_color", "border color"),
+                    ("outline_color", "outline color"),
+                ] {
+                    writeln!(c, "        r.{field} = {};", rgb(&rect[key])?)?;
+                }
+                for (field, key) in [
+                    ("radius", "radius"),
+                    ("border_width", "border width"),
+                    ("outline_width", "outline width"),
+                    ("outline_pad", "outline pad"),
+                    ("outline_opa", "outline opacity"),
+                ] {
+                    writeln!(c, "        r.{field} = {};", number(rect, key)?)?;
+                }
+                writeln!(
+                    c,
+                    "        lv_area_t area = {{ {x}, {y}, {right}, {bottom} }};\n        lv_draw_rect(&layer, &r, &area); lv_canvas_finish_layer({obj}, &layer); }}"
+                )?;
+            }
+            &["fill color", "rectangles"]
         }
         "lv_calendar" => {
             for (key, setter) in [
@@ -93,7 +160,13 @@ pub(super) fn props(w: &Value, obj: &str, c: &mut String) -> Result<&'static [&'
                     names.join(", ")
                 )?;
             }
-            &["current date", "shown date", "day names"]
+            match w["calendar header"].as_str() {
+                None | Some("None") => {}
+                Some("Arrow") => writeln!(c, "    lv_calendar_add_header_arrow({obj});")?,
+                Some("Dropdown") => writeln!(c, "    lv_calendar_add_header_dropdown({obj});")?,
+                _ => bail!("Unknown calendar header"),
+            }
+            &["current date", "shown date", "day names", "calendar header"]
         }
         "lv_chart" => {
             if let Some(kind) = w["type"].as_str() {
@@ -122,24 +195,47 @@ pub(super) fn props(w: &Value, obj: &str, c: &mut String) -> Result<&'static [&'
             }
             let mut series = Vec::new();
             for row in array(w, "add series")? {
-                let fields = extra_widgets::fields(row, 3)?;
-                let points = fields[2]
+                let (axis, color, values) =
+                    crate::widget_catalog::chart_series(row).context("Invalid chart series")?;
+                let axis =
+                    extra_widgets::token(axis, "LV_CHART_AXIS_", "PRIMARY|SECONDARY")? + "_Y";
+                let points = values
                     .split(',')
                     .filter(|s| !s.trim().is_empty())
                     .map(|s| s.trim().parse::<i32>())
                     .collect::<std::result::Result<Vec<_>, _>>()?;
-                series.push((rgb(&Value::from(fields[1]))?, points));
+                series.push((axis, rgb(&Value::from(color))?, points));
             }
-            if let Some(n) = series.iter().map(|(_, v)| v.len()).max().filter(|n| *n > 0) {
+            if let Some(range) = w.get("secondary y range") {
+                let (lo, hi) = (number(range, "min")?, number(range, "max")?);
+                ensure!(lo < hi, "Invalid secondary chart range");
+                writeln!(
+                    c,
+                    "    lv_chart_set_axis_range({obj}, LV_CHART_AXIS_SECONDARY_Y, {lo}, {hi});"
+                )?;
+            }
+            if w["point count"].as_u64().is_some_and(|n| n > 0) {
+                let n = number(w, "point count")?;
+                ensure!(
+                    n <= 65535 && series.iter().all(|(_, _, v)| v.len() <= n as usize),
+                    "Invalid chart point count"
+                );
+                writeln!(c, "    lv_chart_set_point_count({obj}, {n});")?;
+            } else if let Some(n) = series
+                .iter()
+                .map(|(_, _, v)| v.len())
+                .max()
+                .filter(|n| *n > 0)
+            {
                 writeln!(
                     c,
                     "    if (lv_chart_get_point_count({obj}) < {n}) lv_chart_set_point_count({obj}, {n});"
                 )?;
             }
-            for (i, (color, points)) in series.iter().enumerate() {
+            for (i, (axis, color, points)) in series.iter().enumerate() {
                 writeln!(
                     c,
-                    "    lv_chart_series_t *{obj}_ser{i} = lv_chart_add_series({obj}, {color}, LV_CHART_AXIS_PRIMARY_Y);\n    if (!{obj}_ser{i}) goto failed;"
+                    "    lv_chart_series_t *{obj}_ser{i} = lv_chart_add_series({obj}, {color}, {axis});\n    if (!{obj}_ser{i}) goto failed;"
                 )?;
                 for (j, val) in points.iter().enumerate() {
                     writeln!(
@@ -154,6 +250,8 @@ pub(super) fn props(w: &Value, obj: &str, c: &mut String) -> Result<&'static [&'
                 "x division lines",
                 "y division lines",
                 "add series",
+                "point count",
+                "secondary y range",
             ]
         }
         "lv_tabview" => {
@@ -170,7 +268,7 @@ pub(super) fn props(w: &Value, obj: &str, c: &mut String) -> Result<&'static [&'
             }
             &["add tabs", "current tab", "tab position"]
         }
-        "lv_tileview" => &["tile columns", "tile rows", "active x", "active y"],
+        "lv_tileview" => &["tile columns", "tile rows", "active x", "active y", "tiles"],
         _ => &[],
     })
 }
@@ -234,9 +332,43 @@ impl Factory<'_> {
                         && height > 0,
                     "invalid tile grid"
                 );
+                let tiles = array(w, "tiles")?;
+                let mut indices = std::collections::BTreeMap::new();
+                if tiles.is_empty() {
+                    writeln!(
+                        self.body,
+                        "    for (unsigned y=0; y<{rows}; ++y) for (unsigned x=0; x<{cols}; ++x) if (!lv_tileview_add_tile({obj}, x, y, LV_DIR_ALL)) goto failed;"
+                    )?;
+                } else {
+                    for (i, t) in tiles.iter().enumerate() {
+                        let (tx, ty) = (number(t, "x")?, number(t, "y")?);
+                        ensure!(
+                            (0..cols).contains(&tx)
+                                && (0..rows).contains(&ty)
+                                && indices.insert((tx, ty), i).is_none(),
+                            "Invalid tile coordinate"
+                        );
+                        let dirs = field(t, "directions")?
+                            .split('|')
+                            .map(|v| {
+                                extra_widgets::token(
+                                    v.trim(),
+                                    "LV_DIR_",
+                                    "TOP|BOTTOM|LEFT|RIGHT|ALL|NONE",
+                                )
+                            })
+                            .collect::<Result<Vec<_>>>()?
+                            .join(" | ");
+                        writeln!(
+                            self.body,
+                            "    if (!lv_tileview_add_tile({obj}, {tx}, {ty}, (lv_dir_t)({dirs}))) goto failed;"
+                        )?;
+                    }
+                    ensure!(indices.contains_key(&(x, y)), "Active tile is absent");
+                }
                 writeln!(
                     self.body,
-                    "    for (unsigned y=0; y<{rows}; ++y) for (unsigned x=0; x<{cols}; ++x) if (!lv_tileview_add_tile({obj}, x, y, LV_DIR_ALL)) goto failed;\n    lv_tileview_set_tile_by_index({obj}, {x}, {y}, LV_ANIM_OFF);"
+                    "    lv_tileview_set_tile_by_index({obj}, {x}, {y}, LV_ANIM_OFF);"
                 )?;
                 for child in children {
                     let mut child = child.clone();
@@ -248,11 +380,14 @@ impl Factory<'_> {
                     );
                     g["x"] = (px - tx * width).into();
                     g["y"] = (py - ty * height).into();
-                    self.widget(
-                        &child,
-                        &format!("lv_obj_get_child({obj}, {})", ty * cols + tx),
-                        None,
-                    )?;
+                    let index = if tiles.is_empty() {
+                        (ty * cols + tx) as usize
+                    } else {
+                        *indices
+                            .get(&(tx, ty))
+                            .context("Child belongs to an absent tile")?
+                    };
+                    self.widget(&child, &format!("lv_obj_get_child({obj}, {index})"), None)?;
                 }
             }
             class => {

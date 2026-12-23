@@ -9,12 +9,21 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+#[path = "canvas_alignment.rs"]
+mod alignment;
+use alignment::Alignment;
+pub use alignment::CanvasEditing;
 #[path = "canvas_controls.rs"]
 mod controls;
 #[path = "canvas_fonts.rs"]
 mod fonts;
+#[path = "canvas_media.rs"]
+mod media;
 #[path = "canvas_paint.rs"]
 mod paint;
+#[path = "canvas_rotation.rs"]
+mod rotation;
+use rotation::{ClipMask, RotationSurface, Rotations, Transform};
 #[path = "canvas_widgets.rs"]
 mod widgets;
 
@@ -31,17 +40,21 @@ pub struct ToolboxWidget {
 
 #[derive(Default)]
 pub struct Canvas {
+    pub editing: CanvasEditing,
     light_workspace: bool,
     preview: Option<Preview>,
+    playback_start: f64,
+    lottie: HashMap<Vec<usize>, media::LottiePreview>,
     last_fit: Option<f32>,
     fonts: ProjectFonts,
+    rotation_surface: RotationSurface,
     time: f64,
     pan_start: Option<Point>,
     zoom: Option<f32>,
     pan: Point,
     language: usize,
     drag: Option<Drag>,
-    drop_outline: Option<Rect>,
+    drop_outline: Option<Vec<usize>>,
     images: HashMap<PathBuf, CachedImage<image::RgbaImage>>,
     thumbnails: HashMap<PathBuf, CachedImage<cpui::Bitmap>>,
 }
@@ -53,24 +66,16 @@ struct CachedImage<T> {
 }
 
 struct Drag {
+    alignment: Alignment,
     screen: usize,
     path: Vec<usize>,
+    transform: Transform,
+    parent: Transform,
     press: Point,
     initial: Rect,
     preview: Rect,
     handle: Option<ResizeHandle>,
     scale: f32,
-}
-
-impl Drag {
-    fn update(&mut self, cursor: Point) {
-        let offset = ((cursor - self.press) / self.scale).round();
-        self.preview = if let Some(handle) = self.handle {
-            handle.resize(self.initial, offset)
-        } else {
-            self.initial.translate(offset)
-        };
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -104,21 +109,31 @@ impl ResizeHandle {
 
     fn visible(node: &Node<'_>) -> impl Iterator<Item = (Self, Point)> {
         Self::ALL.into_iter().filter_map(|handle| {
-            let center = handle.center(node.rect);
+            let center = node.transform.map(handle.center(node.rect));
             let clip = node.clip;
             (center.x >= clip.x
                 && center.x <= clip.right()
                 && center.y >= clip.y
-                && center.y <= clip.bottom())
+                && center.y <= clip.bottom()
+                && node.masks.iter().all(|m| {
+                    let p = m.inverse.map(center);
+                    p.x >= m.rect.x - 0.001
+                        && p.x <= m.rect.right() + 0.001
+                        && p.y >= m.rect.y - 0.001
+                        && p.y <= m.rect.bottom() + 0.001
+                }))
             .then_some((handle, center))
         })
     }
 
-    fn cursor(self) -> CursorIcon {
-        match (self.horizontal, self.vertical) {
-            (0, _) => CursorIcon::ResizeVertical,
-            (_, 0) => CursorIcon::ResizeHorizontal,
-            (x, y) if x == y => CursorIcon::ResizeNwse,
+    fn cursor(self, transform: Transform) -> CursorIcon {
+        let direction =
+            transform.vector(point(f32::from(self.horizontal), f32::from(self.vertical)));
+        let sector = (direction.y.atan2(direction.x).to_degrees() / 45.).round() as i32;
+        match sector.rem_euclid(4) {
+            0 => CursorIcon::ResizeHorizontal,
+            1 => CursorIcon::ResizeNwse,
+            2 => CursorIcon::ResizeVertical,
             _ => CursorIcon::ResizeNesw,
         }
     }
@@ -143,7 +158,8 @@ impl ResizeHandle {
         let rect = node.rect;
         // Reserve a movable interior even when a widget is smaller than a hit target.
         let interior = rect.inset((rect.w / 3.0).min(5.0), (rect.h / 3.0).min(5.0));
-        if interior.contains(pointer.x, pointer.y) {
+        let local = node.transform.inverse().map(pointer);
+        if interior.contains(local.x, local.y) {
             return None;
         }
         Self::visible(node)
@@ -158,12 +174,25 @@ impl ResizeHandle {
 }
 
 struct Node<'a> {
+    transform: Transform,
+    parent: Transform,
+    children_transform: Transform,
+    masks: Vec<ClipMask>,
     widget: &'a Value,
     path: Vec<usize>,
     rect: Rect,
     clip: Rect,
     locked: bool,
     opacity: f32,
+}
+
+impl Node<'_> {
+    fn contains(&self, at: Point) -> bool {
+        let p = self.transform.inverse().map(at);
+        self.clip.contains(at.x, at.y)
+            && self.masks.iter().all(|m| m.contains(at))
+            && self.rect.contains(p.x, p.y)
+    }
 }
 
 fn items(value: &Value) -> &[Value] {
@@ -224,6 +253,8 @@ fn colored(value: &Value, fallback: Color, alpha: u8) -> Color {
 }
 
 struct Layer {
+    transform: Transform,
+    masks: Vec<ClipMask>,
     origin: Point,
     clip: Rect,
     locked: bool,
@@ -243,6 +274,7 @@ fn collect<'a>(
     drag: Option<&Drag>,
     preview: Option<&controls::Preview>,
     nodes: &mut Vec<Node<'a>>,
+    rotations: &mut Rotations,
 ) {
     for (index, widget) in widgets.iter().enumerate() {
         if flag(&widget["hidden"]) {
@@ -256,13 +288,34 @@ fn collect<'a>(
             layer.origin + local.left_top() * scale,
             local.size() * scale,
         );
-        let visible = rect.intersect(layer.clip);
-        if visible.is_positive() {
+        let child_parent = preview
+            .and_then(|r| r.overrides.get(path))
+            .unwrap_or(widget);
+        let down = preview.and_then(|r| r.pressed.as_ref()) == Some(path);
+        let transform = layer
+            .transform
+            .compose(rotations.widget(child_parent, rect, scale, down));
+        let children_transform = if rotations.modern {
+            transform
+        } else {
+            layer.transform
+        };
+        let visible = transform.bounds(rect).intersect(layer.clip);
+        if visible.is_positive()
+            || children_transform
+                .bounds(rect)
+                .intersect(layer.clip)
+                .is_positive()
+        {
             let locked = layer.locked || flag(&widget["locked"]);
             let opacity = layer.opacity
                 * f32::from(alpha(&style(widget, 0)["Mix"]["opa_scale"], 255))
                 / 255.0;
             nodes.push(Node {
+                transform,
+                parent: layer.transform,
+                children_transform,
+                masks: layer.masks.clone(),
                 widget,
                 path: path.clone(),
                 rect,
@@ -270,22 +323,31 @@ fn collect<'a>(
                 locked,
                 opacity,
             });
-            let child_parent = preview
-                .and_then(|r| r.overrides.get(path))
-                .unwrap_or(widget);
+            let child_bounds = if widget["class"] == "lv_win" {
+                corners_rect(
+                    point(
+                        rect.x,
+                        content_origin(widget, rect, scale).y.min(rect.bottom()),
+                    ),
+                    rect.right_bottom(),
+                )
+            } else {
+                rect
+            };
+            let mut masks = layer.masks.clone();
+            if !children_transform.is_identity() {
+                masks.push(ClipMask {
+                    inverse: children_transform.inverse(),
+                    rect: child_bounds,
+                });
+            }
             let child_layer = Layer {
+                transform: children_transform,
+                masks,
                 origin: content_origin(child_parent, rect, scale),
-                clip: if widget["class"] == "lv_win" {
-                    visible.intersect(corners_rect(
-                        point(
-                            rect.x,
-                            content_origin(widget, rect, scale).y.min(rect.bottom()),
-                        ),
-                        rect.right_bottom(),
-                    ))
-                } else {
-                    visible
-                },
+                clip: children_transform
+                    .bounds(child_bounds)
+                    .intersect(layer.clip),
                 locked,
                 opacity,
             };
@@ -297,6 +359,7 @@ fn collect<'a>(
                 drag,
                 preview,
                 nodes,
+                rotations,
             );
         }
         path.pop();
@@ -363,8 +426,11 @@ fn visible_nodes<'a>(
     scale: f32,
     drag: Option<&Drag>,
     preview: Option<&controls::Preview>,
+    rotations: &mut Rotations,
 ) -> Vec<Node<'a>> {
     let layer = Layer {
+        transform: Transform::IDENTITY,
+        masks: Vec::new(),
         origin: display.left_top(),
         clip: viewport.intersect(display),
         locked: false,
@@ -379,6 +445,7 @@ fn visible_nodes<'a>(
         drag,
         preview,
         &mut nodes,
+        rotations,
     );
     nodes
 }
@@ -401,7 +468,7 @@ impl Canvas {
         let Some(current) = project.screens.get(screen) else {
             return false;
         };
-        self.fonts.prepare(ui, project);
+        self.fonts.prepare(ui, project, &mut self.rotation_surface);
         let size = screen_size(project);
         let languages = project
             .language
@@ -430,6 +497,7 @@ impl Canvas {
                     .clicked()
                 {
                     self.drag = None;
+                    self.playback_start = ui.elapsed().as_secs_f64();
                     self.preview = (!running).then(Preview::default);
                 }
                 if ui
@@ -537,13 +605,9 @@ impl Canvas {
             scale,
             self.drag.as_ref(),
             self.preview.as_ref(),
+            &mut Rotations::new(project, &mut self.images),
         );
-        let hit_at = |pointer: Point| {
-            nodes
-                .iter()
-                .rev()
-                .find(|n| n.rect.intersect(n.clip).contains(pointer.x, pointer.y))
-        };
+        let hit_at = |pointer: Point| nodes.iter().rev().find(|n| n.contains(pointer));
         if self.preview.is_none()
             && let Some(pointer) = cursor.filter(|p| display.contains(p.x, p.y))
         {
@@ -556,7 +620,9 @@ impl Canvas {
                         let origin = hit.map_or(display.left_top(), |node| {
                             content_origin(node.widget, node.rect, scale)
                         });
-                        let mut position = ((pointer - origin) / scale).round();
+                        let parent_point =
+                            hit.map_or(pointer, |n| n.children_transform.inverse().map(pointer));
+                        let mut position = ((parent_point - origin) / scale).round();
                         if hit.is_some_and(|n| n.widget["class"] == "lv_win") {
                             position.y = position.y.max(0.0);
                         }
@@ -573,14 +639,36 @@ impl Canvas {
                         }
                         return false;
                     }
-                    self.drop_outline = Some(hit.map_or(display.intersect(viewport), |node| {
-                        node.rect.intersect(node.clip)
-                    }));
+                    self.drop_outline = Some(hit.map(|n| n.path.clone()).unwrap_or_default());
                 }
             }
         }
         self.time = ui.elapsed().as_secs_f64();
-        if nodes.iter().any(|n| n.widget["widget"] == "Spinner") {
+        let elapsed = (self.time - self.playback_start).max(0.);
+        if nodes.iter().any(|n| {
+            if n.widget["widget"] == "Spinner" {
+                return true;
+            }
+            self.preview.is_some()
+                && match n.widget["class"].as_str() {
+                    Some("lv_lottie") => {
+                        !string(&n.widget["animation json"]).is_empty()
+                            && self
+                                .lottie
+                                .get(&n.path)
+                                .is_none_or(media::LottiePreview::can_play)
+                    }
+                    Some("lv_animimg") => {
+                        let count = n.widget["play count"].as_u64().unwrap_or(0);
+                        items(&n.widget["frames"]).len() > 1
+                            && (count == 0
+                                || elapsed * 1000.
+                                    < count as f64
+                                        * n.widget["duration ms"].as_f64().unwrap_or(1000.))
+                    }
+                    _ => false,
+                }
+        }) {
             ui.request_repaint_after(Duration::from_millis(40));
         }
         let active = nodes.iter().find(|n| selected.as_ref() == Some(&n.path));
@@ -605,14 +693,20 @@ impl Canvas {
                 hit_at(pointer)
             };
             if let Some(drag) = &self.drag {
-                ui.set_cursor(drag.handle.map_or(CursorIcon::Grab, ResizeHandle::cursor));
+                ui.set_cursor(
+                    drag.handle
+                        .map_or(CursorIcon::Grab, |h| h.cursor(drag.transform)),
+                );
             } else if let Some(n) = node.filter(|n| !n.locked) {
-                ui.set_cursor(handle.map_or(CursorIcon::Grab, ResizeHandle::cursor));
+                ui.set_cursor(handle.map_or(CursorIcon::Grab, |h| h.cursor(n.transform)));
                 if ui.input().pressed {
                     let initial = geometry(n.widget);
                     self.drag = Some(Drag {
+                        alignment: Alignment::new(display, n, &nodes, self.editing),
                         screen,
                         path: n.path.clone(),
+                        parent: n.parent,
+                        transform: n.transform,
                         press: pointer,
                         initial,
                         preview: initial,
@@ -658,6 +752,7 @@ impl Canvas {
             scale,
             self.drag.as_ref(),
             self.preview.as_ref(),
+            &mut Rotations::new(project, &mut self.images),
         );
         let shared = RefCell::new(frame);
         let painter = Painter {
@@ -691,8 +786,18 @@ impl Canvas {
             .iter()
             .filter_map(|im| Some((im["name"].as_str()?, im["filename"].as_str()?)))
             .collect();
+        let playback = if self.preview.is_some() {
+            (self.time - self.playback_start).max(0.)
+        } else {
+            0.
+        };
+        self.lottie.retain(|path, _| {
+            nodes
+                .iter()
+                .any(|n| &n.path == path && n.widget["class"] == "lv_lottie")
+        });
         for node in &nodes {
-            let mut outer = painter.with_clip_rect(node.clip);
+            let mut outer = painter;
             outer.opacity *= node.opacity;
             let widget = self
                 .preview
@@ -708,133 +813,198 @@ impl Canvas {
             let st = merged.as_ref();
             let outline = &st["Outline"];
             let outline_width = number(&outline["outline_width"], 0.0) * scale;
-            if outline_width > 0.0 {
-                let outside = node
-                    .rect
-                    .expand(number(&outline["outline_pad"], 0.0) * scale);
-                let radius = number(&st["Mix"]["radius"], 0.0) * scale;
-                let ink = colored(
-                    &outline["outline_color"],
-                    WHITE,
-                    alpha(&outline["outline_opa"], 255),
-                );
-                outer.rect_stroke(
-                    outside,
-                    radius,
-                    Stroke::new(outline_width, ink),
-                    Edge::Outside,
-                );
-            }
-            let p = outer.with_clip_rect(node.rect);
-            let opaque = matches!(
-                kind,
-                "Container"
-                    | "Button"
-                    | "Message box"
-                    | "Bar"
-                    | "Slider"
-                    | "Chart"
-                    | "Calendar"
-                    | "Table"
-                    | "List"
-                    | "Page"
-                    | "Tabview"
-                    | "Window"
-                    | "Tile view"
-                    | "Button Matrix"
-                    | "Keyboard"
-                    | "Spinbox"
-                    | "Text area"
-                    | "Dropdown"
-                    | "Roller"
-            );
-            draw_box(&p, node.rect, st, scale, opaque);
-            let pattern = &st["Patter"];
-            if let Some(name) = pattern["pattern_image"].as_str()
-                && let Some(path) = sources
-                    .get(name)
-                    .and_then(|source| project.resource_path(source).ok())
-                && let Some(image) = cached_image(&mut self.images, &path, load_image)
-            {
-                let tile = point(image.width() as f32, image.height() as f32) * scale;
-                let bounds = if pattern["pattern_repeat"] == true || pattern["pattern_repeat"] == 1
-                {
-                    node.rect
-                } else {
-                    sized_rect(node.rect.center() - tile * 0.5, tile)
-                };
-                p.tiled_image(
-                    bounds,
-                    image,
-                    point(0.0, 0.0),
-                    scale,
-                    f32::from(alpha(&pattern["pattern_opa"], 255)) / 255.0,
-                );
-            }
-            match kind {
-                "Label" => self.fonts.draw(
-                    &p,
-                    node.rect,
-                    lang.font(widget, st, "font type"),
-                    scale,
-                    |p, rect, font| draw_label(p, rect, widget, st, &lang, scale, font),
-                ),
-                "Image" | "Image button" => {
-                    let key = if kind == "Image" {
-                        "source".to_owned()
-                    } else {
-                        format!("source {}", controls::button_state(widget, down))
-                    };
-                    let source = widget[key.as_str()]
-                        .as_str()
-                        .filter(|s| *s != "default")
-                        .or_else(|| widget["source released"].as_str())
-                        .unwrap_or("");
-                    if !source.is_empty() && source != "default" {
-                        let path = sources
-                            .get(source)
-                            .and_then(|s| project.resource_path(s).ok());
-                        let image = path
-                            .as_deref()
-                            .and_then(|path| cached_image(&mut self.images, path, load_image));
-                        if let Some(image) = image {
-                            let offset = &widget["offset"];
-                            p.tiled_image(
-                                node.rect,
-                                image,
-                                point(number(&offset["X"], 0.0), number(&offset["Y"], 0.0)),
-                                scale,
-                                f32::from(alpha(&st["Image"]["image_opa"], 255)) / 255.0,
-                            );
+            let pad = (number(&outline["outline_pad"], 0.0) * scale + outline_width).max(0.);
+            self.rotation_surface
+                .draw(&outer, node, node.rect.expand(pad), |outer, origin| {
+                    let rect = node.rect.translate(origin * -1.);
+                    if outline_width > 0.0 {
+                        let outside = rect.expand(number(&outline["outline_pad"], 0.0) * scale);
+                        let radius = number(&st["Mix"]["radius"], 0.0) * scale;
+                        let ink = colored(
+                            &outline["outline_color"],
+                            WHITE,
+                            alpha(&outline["outline_opa"], 255),
+                        );
+                        outer.rect_stroke(
+                            outside,
+                            radius,
+                            Stroke::new(outline_width, ink),
+                            Edge::Outside,
+                        );
+                    }
+                    let p = outer.with_clip_rect(rect);
+                    let opaque = matches!(
+                        kind,
+                        "Container"
+                            | "Button"
+                            | "Message box"
+                            | "Bar"
+                            | "Slider"
+                            | "Chart"
+                            | "Calendar"
+                            | "Table"
+                            | "List"
+                            | "Page"
+                            | "Tabview"
+                            | "Window"
+                            | "Tile view"
+                            | "Button Matrix"
+                            | "Keyboard"
+                            | "Spinbox"
+                            | "Text area"
+                            | "Dropdown"
+                            | "Roller"
+                    );
+                    draw_box(&p, rect, st, scale, opaque);
+                    let pattern = &st["Patter"];
+                    if let Some(name) = pattern["pattern_image"].as_str()
+                        && let Some(path) = sources
+                            .get(name)
+                            .and_then(|source| project.resource_path(source).ok())
+                        && let Some(image) = cached_image(&mut self.images, &path, load_image)
+                    {
+                        let tile = point(image.width() as f32, image.height() as f32) * scale;
+                        let bounds = if pattern["pattern_repeat"] == true
+                            || pattern["pattern_repeat"] == 1
+                        {
+                            rect
                         } else {
-                            missing_image(&p, node.rect, source);
+                            sized_rect(rect.center() - tile * 0.5, tile)
+                        };
+                        p.tiled_image(
+                            bounds,
+                            image,
+                            point(0.0, 0.0),
+                            scale,
+                            f32::from(alpha(&pattern["pattern_opa"], 255)) / 255.0,
+                        );
+                    }
+                    match kind {
+                        "Label" => self.fonts.draw(
+                            &p,
+                            rect,
+                            lang.font(widget, st, "font type"),
+                            scale,
+                            |p, rect, font| draw_label(p, rect, widget, st, &lang, scale, font),
+                        ),
+                        "Span" => media::spans(&mut self.fonts, &p, rect, widget, st, scale),
+                        "Lottie" => {
+                            media::LottiePreview::draw(&mut self.lottie, node, &p, rect, playback)
+                        }
+                        "Animation Image" => {
+                            let name = media::animation_frame(widget, playback);
+                            if let Some(image) = name
+                                .and_then(|n| sources.get(n))
+                                .and_then(|source| project.resource_path(source).ok())
+                                .and_then(|path| cached_image(&mut self.images, &path, load_image))
+                            {
+                                let dest = centered_rect(
+                                    rect.center(),
+                                    point(image.width() as f32, image.height() as f32) * scale,
+                                );
+                                let opacity = p.opacity
+                                    * f32::from(alpha(&st["Image"]["image_opa"], 255))
+                                    / 255.;
+                                p.frame.borrow_mut().with_opacity(opacity, |f| {
+                                    f.pixels_scaled(
+                                        dest,
+                                        image.width(),
+                                        image.height(),
+                                        image.as_raw(),
+                                        p.clip,
+                                    )
+                                });
+                            } else {
+                                missing_image(&p, rect, name.unwrap_or("Animation Image"));
+                            }
+                        }
+                        "Image" | "Image button" => {
+                            let key = if kind == "Image" {
+                                "source".to_owned()
+                            } else {
+                                format!("source {}", controls::button_state(widget, down))
+                            };
+                            let source = widget[key.as_str()]
+                                .as_str()
+                                .filter(|s| *s != "default")
+                                .or_else(|| widget["source released"].as_str())
+                                .unwrap_or("");
+                            let mut middle = rect;
+                            for (key, left) in [("released left", true), ("released right", false)]
+                            {
+                                if let Some(image) = widget[key]
+                                    .as_str()
+                                    .and_then(|s| sources.get(s))
+                                    .and_then(|s| project.resource_path(s).ok())
+                                    .and_then(|path| {
+                                        cached_image(&mut self.images, &path, load_image)
+                                    })
+                                {
+                                    let width = (image.width() as f32 * scale).min(middle.w);
+                                    let x = if left {
+                                        middle.x
+                                    } else {
+                                        middle.right() - width
+                                    };
+                                    p.tiled_image(
+                                        Rect::new(x, rect.y, width, rect.h),
+                                        image,
+                                        point(0., 0.),
+                                        scale,
+                                        1.,
+                                    );
+                                    if left {
+                                        middle.x += width;
+                                    }
+                                    middle.w -= width;
+                                }
+                            }
+                            if !source.is_empty() && source != "default" {
+                                let path = sources
+                                    .get(source)
+                                    .and_then(|s| project.resource_path(s).ok());
+                                let image = path.as_deref().and_then(|path| {
+                                    cached_image(&mut self.images, path, load_image)
+                                });
+                                if let Some(image) = image {
+                                    let offset = &widget["offset"];
+                                    p.tiled_image(
+                                        middle,
+                                        image,
+                                        point(number(&offset["X"], 0.0), number(&offset["Y"], 0.0)),
+                                        scale,
+                                        f32::from(alpha(&st["Image"]["image_opa"], 255)) / 255.0,
+                                    );
+                                } else {
+                                    missing_image(&p, rect, source);
+                                }
+                            }
+                        }
+                        "Bar" | "Slider" => draw_range(&p, rect, widget, scale),
+                        "Spinner" => draw_spinner(&p, rect, widget, scale),
+                        "Line" => draw_line(&p, rect, widget, st, scale),
+                        "Message box" => self.fonts.draw(
+                            &p,
+                            rect,
+                            lang.font(widget, style(widget, 0), "font type(bg)"),
+                            scale,
+                            |p, rect, font| draw_message(p, rect, widget, &lang, scale, font),
+                        ),
+                        "Container" | "Button" => {}
+                        _ if controls::draw(&p, rect, widget, st, scale, &lang)
+                            || widgets::draw(&p, rect, widget, st, scale) => {}
+                        _ => {
+                            p.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, GRAY), Edge::Inside);
+                            p.text(
+                                rect.center(),
+                                TextAnchor::Center,
+                                kind,
+                                Font::ui(12.0),
+                                LIGHT_GRAY,
+                            );
                         }
                     }
-                }
-                "Bar" | "Slider" => draw_range(&p, node.rect, widget, scale),
-                "Spinner" => draw_spinner(&p, node.rect, widget, scale),
-                "Line" => draw_line(&p, node.rect, widget, st, scale),
-                "Message box" => self.fonts.draw(
-                    &p,
-                    node.rect,
-                    lang.font(widget, style(widget, 0), "font type(bg)"),
-                    scale,
-                    |p, rect, font| draw_message(p, rect, widget, &lang, scale, font),
-                ),
-                "Container" | "Button" => {}
-                _ if controls::draw(&p, node.rect, widget, st, scale, &lang)
-                    || widgets::draw(&p, node.rect, widget, st, scale) => {}
-                _ => {
-                    p.rect_stroke(node.rect, 0.0, Stroke::new(1.0_f32, GRAY), Edge::Inside);
-                    p.text(
-                        node.rect.center(),
-                        TextAnchor::Center,
-                        kind,
-                        Font::ui(12.0),
-                        LIGHT_GRAY,
-                    );
-                }
-            }
+                });
         }
         painter.rect_stroke(
             display,
@@ -844,27 +1014,33 @@ impl Canvas {
         );
         if let Some(preview) = self.preview.as_ref() {
             preview.paint_popup(&painter, &nodes, scale, viewport.intersect(display));
-        } else if let Some(rect) = self.drop_outline {
-            let width = 3.0_f32.min(rect.w * 0.5).min(rect.h * 0.5);
-            painter.rect_stroke(
-                rect,
-                0.0,
-                Stroke::new(width, Color::hex(0x44edba)),
-                Edge::Inside,
-            );
+        } else if let Some(path) = &self.drop_outline {
+            let ink = Color::hex(0x44edba);
+            if let Some(node) = nodes.iter().find(|n| &n.path == path) {
+                self.rotation_surface.outline(&painter, node, ink, 3.);
+            } else {
+                painter.rect_stroke(
+                    display.intersect(viewport),
+                    0.,
+                    Stroke::new(3., ink),
+                    Edge::Inside,
+                );
+            }
         } else if let Some(node) = nodes.iter().find(|n| selected.as_ref() == Some(&n.path)) {
-            let p = painter.with_clip_rect(node.clip.expand(1.0));
             let ink = if node.locked {
                 Color::hex(0xf4bb68)
             } else {
                 Color::hex(0x81caff)
             };
-            p.rect_stroke(node.rect, 0.0, Stroke::new(1.5_f32, ink), Edge::Inside);
+            self.rotation_surface.outline(&painter, node, ink, 1.5);
             if !node.locked {
                 for (_, center) in ResizeHandle::visible(node) {
                     painter.rect_filled(centered_rect(center, Point::splat(6.0)), 0.0, ink);
                 }
             }
+        }
+        if let Some(drag) = &self.drag {
+            drag.alignment.paint(&painter, display);
         }
     }
 
@@ -1114,6 +1290,14 @@ fn draw_label(
     );
 }
 
+fn range_is_horizontal(track: Rect, w: &Value) -> bool {
+    match w["orientation"].as_str() {
+        Some("Horizontal") => true,
+        Some("Vertical") => false,
+        _ => track.w >= track.h,
+    }
+}
+
 fn draw_range(p: &Painter, rect: Rect, w: &Value, scale: f32) {
     let min = number(&w["range"]["min"], 0.0);
     let max = number(&w["range"]["max"], 100.0);
@@ -1128,11 +1312,13 @@ fn draw_range(p: &Painter, rect: Rect, w: &Value, scale: f32) {
     let frac = ((number(&w["value"], min) - min) / length).clamp(0.0, 1.0);
     let start = if string(&w["type"]).eq_ignore_ascii_case("symmetrical") {
         (-min / length).clamp(0.0, 1.0)
+    } else if matches!(w["type"].as_str(), Some("Custom" | "Range")) {
+        ((number(&w["start value"], min) - min) / length).clamp(0., 1.)
     } else {
         0.0
     };
     let (a, b) = (frac.min(start), frac.max(start));
-    let horizontal = track.w >= track.h;
+    let horizontal = range_is_horizontal(track, w);
     let (fill, center, diameter) = if horizontal {
         (
             Rect::new(track.x + track.w * a, track.y, track.w * (b - a), track.h),
@@ -1176,8 +1362,18 @@ fn line_stroke(style: &Value, scale: f32, default_width: f32) -> Stroke {
 }
 
 fn draw_spinner(p: &Painter, rect: Rect, w: &Value, scale: f32) {
-    let base = line_stroke(style(w, 0), scale, 2.0);
-    let indicator = line_stroke(style(w, 1), scale, 4.0);
+    let stroke = |part, width| {
+        let st = style(w, part);
+        let base = line_stroke(st, scale, width);
+        let arc = &st["Arc"];
+        Stroke::new(
+            number(&arc["arc_width"], base.width / scale) * scale,
+            color(&arc["arc_color"], base.color)
+                .alpha(number(&arc["arc_opa"], base.color.a * 255.) / 255.),
+        )
+    };
+    let base = stroke(0, 2.);
+    let indicator = stroke(1, 4.);
     let radius = (rect.size().min_elem() * 0.5 - indicator.width.max(base.width) * 0.5).max(0.0);
     p.circle_stroke(rect.center(), radius, base);
     let arc = number(&w["arc length"], 60.0)
@@ -1220,6 +1416,28 @@ fn draw_message(p: &Painter, rect: Rect, w: &Value, lang: &Language<'_>, scale: 
     let inside = inner_rect(rect.shrink(6.0 * scale), st, scale);
     if !inside.is_positive() {
         return;
+    }
+    let mut inside = inside;
+    if let Some(title) = w["title"].as_str().filter(|s| !s.is_empty()) {
+        let height = (24. * scale).min(inside.h);
+        p.text(
+            point(inside.x, inside.y + height / 2.),
+            TextAnchor::LeftCenter,
+            title,
+            font,
+            WHITE,
+        );
+        if w["close button"] == true {
+            p.text(
+                point(inside.right() - 8. * scale, inside.y + height / 2.),
+                TextAnchor::Center,
+                "×",
+                font,
+                WHITE,
+            );
+        }
+        inside.y += height;
+        inside.h -= height;
     }
     let text = lang.text(w, "content");
     let ink = color(&st["Text"]["text_color"], WHITE);
@@ -1269,11 +1487,15 @@ mod tests {
         }]);
         let view = sized_rect(point(100.0, 50.0), point(400.0, 240.0));
         let layer = Layer {
+            transform: Transform::IDENTITY,
+            masks: Vec::new(),
             origin: view.left_top(),
             clip: view,
             locked: false,
             opacity: 1.0,
         };
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::create(&dir.path().join("test.lvglp"), "test", 100, 100).unwrap();
         let mut nodes = Vec::new();
         collect(
             items(&widgets),
@@ -1283,6 +1505,7 @@ mod tests {
             None,
             None,
             &mut nodes,
+            &mut Rotations::new(&project, &mut HashMap::new()),
         );
         assert_eq!(nodes.len(), 2);
         let child = &nodes[1];
@@ -1298,8 +1521,11 @@ mod tests {
             "children":[{"geometry":{"x":3,"y":7,"width":18,"height":9,"extra":1}}]}]});
         let initial = geometry(&screen["widgets"][0]["children"][0]);
         let mut drag = Drag {
+            alignment: Alignment::default(),
             screen: 0,
             path: vec![0, 0],
+            parent: Transform::IDENTITY,
+            transform: Transform::IDENTITY,
             press: point(200.0, 200.0),
             initial,
             preview: initial,
@@ -1377,6 +1603,7 @@ mod tests {
             "children":[{"geometry":original}]
         }]);
         let mut h = harness(project);
+        h.app.canvas.editing.snap_alignment = false;
         h.app.canvas.zoom = Some(1.5);
         h.app.selected = Some(vec![0, 0]);
         let origin = h.get(Role::Image, "Screen canvas").rect().center() - Point::splat(75.0);
@@ -1419,6 +1646,79 @@ mod tests {
     }
 
     #[test]
+    fn move_and_resize_snap_to_visible_widget_and_guides_end_on_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut project =
+            Project::create(&dir.path().join("Test.lvglp"), "Test", 160, 100).unwrap();
+        project.screens[0].data["widgets"] = json!([
+            {"widget":"Container","geometry":{"x":10,"y":20,"width":20,"height":16}},
+            {"widget":"Container","geometry":{"x":70,"y":30,"width":20,"height":16}},
+            {"hidden":true,"geometry":{"x":67,"y":0,"width":20,"height":80}}
+        ]);
+        let mut h = harness(project);
+        let o = h.get(Role::Image, "Screen canvas").rect().center() - point(80., 50.);
+        let at = |x, y| (o.x + x, o.y + y);
+        h.press_at(at(20., 28.));
+        h.move_to(at(57., 37.)); // raw right 67 -> visible neighbour's left 70
+        let drag = h.app.canvas.drag.as_ref().unwrap();
+        assert_eq!(drag.preview, Rect::new(50., 30., 20., 16.));
+        assert_eq!(h.app.changes, 0);
+        let guide = |h: &Harness<Editor>| {
+            let snap = h.snapshot();
+            let row = (o.y + 78.).round() as usize * snap.width as usize;
+            // A one-pixel CPUI stroke may straddle two pixel columns.
+            (69..=70).any(|x| {
+                let rgb = snap.pixels[row + o.x.round() as usize + x];
+                ((rgb >> 16) & 255) > 90 && ((rgb >> 16) & 255) > ((rgb >> 8) & 255) + 45
+            })
+        };
+        assert!(guide(&h));
+        h.release_at(at(57., 37.));
+        assert!(!guide(&h));
+        assert_eq!(h.app.changes, 1);
+        // Drag the bottom-right towards the neighbour's right edge and the canvas midline.
+        h.drag_at(at(70., 46.), at(88., 51.));
+        let geometry = &h.app.project.screens[0].data["widgets"][0]["geometry"];
+        assert_eq!(geometry, &json!({"x":50,"y":30,"width":40,"height":20}));
+        h.app.canvas.editing.snap_alignment = false;
+        h.drag_at(at(90., 50.), at(87., 53.));
+        assert_eq!(
+            h.app.project.screens[0].data["widgets"][0]["geometry"],
+            json!({"x":50,"y":30,"width":37,"height":23})
+        );
+    }
+
+    #[test]
+    fn rotated_child_resize_stops_at_screen_edge_and_can_be_unrestricted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut project =
+            Project::create(&dir.path().join("Test.lvglp"), "Test", 100, 100).unwrap();
+        project.manifest["project"]["lvgl version"] = "9.6".into();
+        project.screens[0].data["widgets"] = json!([{"widget":"Container",
+            "geometry":{"x":90,"y":10,"width":90,"height":80},
+            "styles":[{"part":0,"state":0,"Mix":{"transform_angle":900}}],
+            "children":[{"widget":"Container","geometry":{"x":20,"y":10,"width":20,"height":30}}]}]);
+        let mut h = harness(project);
+        h.app.canvas.zoom = Some(1.5);
+        h.app.selected = Some(vec![0, 0]);
+        h.settle();
+        let o = h.get(Role::Image, "Screen canvas").rect().center() - Point::splat(75.);
+        let at = |x: f32, y: f32| (o.x + x * 1.5, o.y + y * 1.5);
+        // Local bottom-right is at (50,50) after parent rotation.
+        h.drag_at(at(50., 50.), at(40., 130.));
+        assert_eq!(
+            h.app.project.screens[0].data["widgets"][0]["children"][0]["geometry"],
+            json!({"x":20,"y":10,"width":70,"height":40})
+        );
+        h.app.canvas.editing.limit_resize = false;
+        h.drag_at(at(40., 100.), at(40., 123.));
+        assert_eq!(
+            h.app.project.screens[0].data["widgets"][0]["children"][0]["geometry"]["width"],
+            93
+        );
+    }
+
+    #[test]
     fn cpui_drag_commits_on_release_and_run_slider_is_transient() {
         let dir = tempfile::tempdir().unwrap();
         let mut project =
@@ -1427,6 +1727,7 @@ mod tests {
             "children":[{"widget":"Slider","click":true,"value":0,"range":{"min":0,"max":100},
             "geometry":{"x":5,"y":6,"width":48,"height":10}}]}]);
         let mut h = harness(project);
+        h.app.canvas.editing.snap_alignment = false;
         let view = h.get(Role::Image, "Screen canvas").rect();
         let origin = view.center() - Point::splat(50.0);
         h.press_at((origin.x + 43.0, origin.y + 41.0));
@@ -1531,7 +1832,15 @@ mod tests {
         let screen = &h.app.project.screens[0].data;
         assert_eq!(screen["widgets"][0]["active x"], 0);
         let viewport = sized_rect(origin, Point::splat(120.));
-        let nodes = visible_nodes(screen, viewport, viewport, 1., None, Some(preview));
+        let nodes = visible_nodes(
+            screen,
+            viewport,
+            viewport,
+            1.,
+            None,
+            Some(preview),
+            &mut Rotations::new(&h.app.project, &mut HashMap::new()),
+        );
         assert_eq!(nodes[1].rect.left_top(), origin + point(7., 5.));
     }
 
@@ -1560,6 +1869,114 @@ mod tests {
             [pixel(12), pixel(13), pixel(14), pixel(21), pixel(22)],
             [0x00ff00, 0xff0000, 0x00ff00, 0xff0000, 0x001122]
         );
+    }
+
+    #[test]
+    fn image_rotation_matches_version_pivot_and_rotated_hit_area() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut project =
+            Project::create(&dir.path().join("Test.lvglp"), "Test", 100, 100).unwrap();
+        let bitmap = image::RgbaImage::from_fn(12, 4, |x, _| {
+            image::Rgba(if x < 6 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 255, 0, 255]
+            })
+        });
+        bitmap.save(dir.path().join("mark.png")).unwrap();
+        project.manifest["images"] = json!([{"name":"mark","filename":"mark.png"}]);
+        project.screens[0].data["screen color"] = "001122".into();
+        project.screens[0].data["widgets"] = json!([{"widget":"Image","source":"mark",
+            "geometry":{"x":50,"y":30,"width":12,"height":4},
+            "styles":[{"part":0,"state":0,"Mix":{"transform_angle":900}}]}]);
+        let mut h = harness(project);
+        let origin = h.get(Role::Image, "Screen canvas").rect().center() - Point::splat(50.);
+        let pixel = |snap: &cpui_render::Snapshot, x: usize, y: usize| {
+            snap.pixels[(origin.y.round() as usize + y) * snap.width as usize
+                + origin.x.round() as usize
+                + x]
+                & 0xffffff
+        };
+        for (version, x, top) in [("7", 56, 26), ("9.6", 48, 30)] {
+            h.app.project.manifest["project"]["lvgl version"] = version.into();
+            h.app.selected = None;
+            h.settle();
+            let snap = h.snapshot();
+            assert_eq!(pixel(snap, x, top + 2), 0xff0000, "{version}");
+            assert_eq!(pixel(snap, x, top + 8), 0x00ff00, "{version}");
+            assert_eq!(pixel(snap, 60, 31), 0x001122);
+            h.click_at((origin.x + x as f32, origin.y + top as f32 + 8.));
+            assert_eq!(h.app.selected, Some(vec![0]));
+        }
+    }
+
+    #[test]
+    fn label_pixels_rotate_only_on_v9_and_update_on_style_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut project =
+            Project::create(&dir.path().join("Test.lvglp"), "Test", 160, 140).unwrap();
+        project.screens[0].data["screen color"] = "000000".into();
+        project.screens[0].data["widgets"] = json!([{"widget":"Label","text":"Abc", "geometry":{"x":60,"y":40,"width":90,"height":28},
+            "styles":[{"part":0,"state":0,"Mix":{"transform_angle":900},"Text":{"text_color":"ffffff","text_font":"sans 18"}}]}]);
+        let mut h = harness(project);
+        let o = h.get(Role::Image, "Screen canvas").rect().center() - point(80., 70.);
+        let pixel = |snap: &cpui_render::Snapshot, x: i32, y: i32| {
+            snap.pixels[(o.y.round() as i32 + y) as usize * snap.width as usize
+                + (o.x.round() as i32 + x) as usize]
+                & 0xffffff
+                != 0
+        };
+        let normal = cpui_render::Snapshot {
+            pixels: h.snapshot().pixels.clone(),
+            width: h.snapshot().width,
+            height: h.snapshot().height,
+        };
+        assert!(
+            (0..70)
+                .filter(|x| (0..28).any(|y| pixel(&normal, 60 + x, 40 + y)))
+                .count()
+                > 15
+        );
+        h.app.project.manifest["project"]["lvgl version"] = "9.6".into();
+        h.settle();
+        let rotated = h.snapshot();
+        for x in 0..85 {
+            for y in 0..28 {
+                assert_eq!(
+                    pixel(&normal, 60 + x, 40 + y),
+                    pixel(rotated, 59 - y, 40 + x),
+                    "glyph pixel {x},{y}"
+                );
+            }
+        }
+        h.app.project.screens[0].data["widgets"][0]["styles"][0]["Mix"]["transform_angle"] =
+            0.into();
+        h.settle();
+        assert_eq!(h.snapshot().pixels, normal.pixels);
+    }
+
+    #[test]
+    fn rotated_parent_clips_child_paint_and_mouse_hits_to_its_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut project =
+            Project::create(&dir.path().join("Test.lvglp"), "Test", 100, 100).unwrap();
+        project.manifest["project"]["lvgl version"] = "9.6".into();
+        project.screens[0].data["screen color"] = "001122".into();
+        project.screens[0].data["widgets"] = json!([{"widget":"Container","geometry":{"x":45,"y":20,"width":30,"height":20},
+            "styles":[{"part":0,"state":0,"Mix":{"transform_angle":450}}],
+            "children":[{"widget":"Container","geometry":{"x":-20,"y":-20,"width":70,"height":60},
+            "styles":[{"part":0,"state":0,"Background":{"bg_color":"ff0000","bg_opa":255}}]}]}]);
+        let mut h = harness(project);
+        let o = h.get(Role::Image, "Screen canvas").rect().center() - Point::splat(50.);
+        for (x, y, inside) in [(46, 37, true), (34, 22, false)] {
+            let snap = h.snapshot();
+            let rgb = snap.pixels
+                [(o.y.round() as usize + y) * snap.width as usize + o.x.round() as usize + x]
+                & 0xffffff;
+            assert_eq!(rgb, if inside { 0xff0000 } else { 0x001122 });
+            h.click_at((o.x + x as f32, o.y + y as f32));
+            assert_eq!(h.app.selected, inside.then(|| vec![0, 0]));
+        }
     }
 
     #[test]

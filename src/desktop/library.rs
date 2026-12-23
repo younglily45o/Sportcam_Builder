@@ -1,10 +1,13 @@
 use super::*;
 use cpui::{Color, FileDialog, FileDialogOutcome, Rect, TableColumn, Ui};
 use sportcam_builder::interface_language::translator;
-use sportcam_builder::{language, palette};
+use sportcam_builder::{
+    language, palette,
+    project::{DEFAULT_SCREEN_COLOR, default_screen_color},
+};
 use std::path::Path;
 
-fn panel_files<'u>(
+pub(super) fn panel_files<'u>(
     ui: &'u mut Ui<'_>,
     key: impl std::hash::Hash,
     label: &str,
@@ -111,9 +114,8 @@ impl Studio {
                         (&p.manifest_path, "export-bin-fonts"),
                         "Export BIN fonts…",
                         || {
-                            FileDialog::save_file()
-                                .title(tr("Name a new font output directory"))
-                                .file_name("font-bin")
+                            FileDialog::open_folder()
+                                .title(tr("Choose font output folder (replace matching files)"))
                         },
                     ) {
                         Ok([dir]) => message = Some(sportcam_builder::fontbin::export(p, dir)),
@@ -868,6 +870,20 @@ impl Studio {
                     changed = true;
                 }
             });
+            ui.separator();
+            super::panel_heading(ui, IconName::Image, "Design canvas");
+            changed |= ui
+                .checkbox(
+                    &mut self.preferences.canvas.limit_resize,
+                    tr("Keep resizing within the canvas"),
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut self.preferences.canvas.snap_alignment,
+                    tr("Snap to alignment guides when moving or resizing"),
+                )
+                .changed();
         });
         if changed && let Err(e) = self.preferences.save() {
             self.fail(e.context("Could not save preferences"));
@@ -889,13 +905,6 @@ impl Studio {
                 "{}: LVGL {}",
                 tr("Target LVGL version"),
                 version.as_str()
-            ));
-            ui.text(format!(
-                "{} {}",
-                tr("Project format version"),
-                p.manifest["project"]["version"]
-                    .as_str()
-                    .unwrap_or("unknown")
             ));
             if let Some(n) = p.manifest["project"]["name"].as_str() {
                 let mut name = n.to_string();
@@ -948,6 +957,14 @@ impl Studio {
                 p.manifest["display"]["color depth"] = next.into();
                 edited = true;
             }
+            let mut color = Value::String(
+                default_screen_color(&p.manifest["display"])
+                    .unwrap_or_else(|_| DEFAULT_SCREEN_COLOR.to_owned()),
+            );
+            if inspector::editor(ui, "Default page color", &mut color) {
+                p.manifest["display"]["default screen color"] = color;
+                edited = true;
+            }
             ui.separator();
             if version == super::LvglVersion::V7 {
                 super::panel_heading(ui, IconName::Image, "Palette");
@@ -993,6 +1010,7 @@ impl Studio {
                                 .is_some_and(|n| n > 0 && n <= 16384)),
                             "Invalid display resolution"
                         );
+                        default_screen_color(&v)?;
                         Ok(v)
                     })();
                     match result {
@@ -1229,6 +1247,79 @@ mod tests {
                 .unwrap(),
             "changed"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn default_page_color_applies_to_new_pages_and_survives_save_as() -> Result<()> {
+        for version in [LvglVersion::V7, LvglVersion::V9_6] {
+            let dir = tempdir()?;
+            let path = dir.path().join("Camera.lvglp");
+            let project = Project::create_with_options(
+                &path,
+                "Camera",
+                320,
+                240,
+                NewProjectOptions {
+                    lvgl_version: version,
+                    ..Default::default()
+                },
+            )?;
+            let mut studio = Studio::new();
+            studio.project = Some(project);
+            studio.record();
+            studio.saved = Some(studio.serial);
+            let mut h = Harness::with(Setup::new().size(1080, 900), studio);
+            h.click(Role::Button, "Settings");
+            h.click(Role::RadioButton, "Display & project");
+            h.click(Role::ComboBox, "Default page color");
+            h.settle();
+            assert!(!h.app.dirty());
+            let hex = h
+                .all(Role::TextInput)
+                .into_iter()
+                .find(|field| {
+                    field
+                        .node
+                        .value()
+                        .is_some_and(|text| text.eq_ignore_ascii_case("#ffffff"))
+                })
+                .context("Missing RGB hex input in the open color picker")?;
+            h.click_at(hex.center());
+            h.shortcut(Shortcut::command('a'));
+            h.type_text("#386ca2");
+            assert_eq!(
+                h.app.project.as_ref().unwrap().manifest["display"]["default screen color"],
+                "0x386ca2"
+            );
+            h.app.undo(false);
+            assert!(
+                h.app.project.as_ref().unwrap().manifest["display"]
+                    .get("default screen color")
+                    .is_none()
+            );
+            h.app.undo(true);
+            h.app.new_page("Blank", None)?;
+            if version == LvglVersion::V9_6 {
+                h.app.new_page("Styled", Some(OfficialExample::Span))?;
+            }
+            let p = h.app.project.as_mut().unwrap();
+            p.save()?;
+            let db = dir.path().join("Camera.sqlite");
+            Project::open(&path)?.save_as(&db)?;
+            let saved = Project::open(&db)?;
+            assert_eq!(
+                default_screen_color(&saved.manifest["display"])?,
+                "0x386ca2"
+            );
+            assert_eq!(saved.screens[0].data["screen color"], "0xffffff");
+            for page in &saved.screens[1..] {
+                assert_eq!(page.data["screen color"], "0x386ca2");
+            }
+            let out = dir.path().join("export");
+            export::export(&saved, &out)?;
+            assert!(fs::read_to_string(out.join("ui/screens/screen_1.c"))?.contains("0x386ca2"));
+        }
         Ok(())
     }
 

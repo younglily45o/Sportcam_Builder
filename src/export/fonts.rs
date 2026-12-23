@@ -121,7 +121,13 @@ fn rasterize(
     Ok((missing, large))
 }
 
-pub(super) fn export(project: &Project, dir: &Path, notes: &mut BTreeSet<String>) -> Result<usize> {
+pub(super) fn export(
+    project: &Project,
+    dir: &Path,
+    notes: &mut BTreeSet<String>,
+    version: LvglVersion,
+    native_only: bool,
+) -> Result<usize> {
     let mut names = BTreeSet::new();
     let mut declarations = String::from("#include \"builder_ui.h\"\n#include <string.h>\n");
     let mut matches = String::new();
@@ -159,7 +165,12 @@ pub(super) fn export(project: &Project, dir: &Path, notes: &mut BTreeSet<String>
             "font",
             notes,
         );
-        if std::env::var_os("LV_FONT_CONV").is_some() {
+        let symbol = if native_only {
+            firmware::resource_symbol(&key)
+        } else {
+            format!("builder_font_{i}")
+        };
+        if !native_only && std::env::var_os("LV_FONT_CONV").is_some() {
             let converted = dir.join(format!("builder_font_{i}.c"));
             let skipped = crate::fontbin::convert_font(project, spec, &converted, true)?;
             fs::rename(converted, dir.join(format!("font_{i}.c")))?;
@@ -177,7 +188,7 @@ pub(super) fn export(project: &Project, dir: &Path, notes: &mut BTreeSet<String>
             let mut file = BufWriter::new(fs::File::create(dir.join(format!("font_{i}.c")))?);
             writeln!(
                 file,
-                "#include \"builder_ui.h\"\n#define BUILDER_FONT builder_font_{i}"
+                "#include \"builder_ui.h\"\n#define BUILDER_FONT {symbol}"
             )?;
             let chars = crate::fontbin::ranges(spec, project.language.as_ref())?
                 .into_iter()
@@ -191,15 +202,8 @@ pub(super) fn export(project: &Project, dir: &Path, notes: &mut BTreeSet<String>
             } else {
                 bpp
             };
-            let (missing, large) = rasterize(
-                &font,
-                size,
-                native_bpp,
-                &chars,
-                project.lvgl_version()?,
-                &mut file,
-            )
-            .with_context(|| format!("rasterize {key}"))?;
+            let (missing, large) = rasterize(&font, size, native_bpp, &chars, version, &mut file)
+                .with_context(|| format!("rasterize {key}"))?;
             file.flush()?;
             if large {
                 notes.insert(format!(
@@ -213,10 +217,10 @@ pub(super) fn export(project: &Project, dir: &Path, notes: &mut BTreeSet<String>
                 ));
             }
         }
-        writeln!(declarations, "extern const lv_font_t builder_font_{i};")?;
+        writeln!(declarations, "extern const lv_font_t {symbol};")?;
         writeln!(
             matches,
-            "    if (strcmp(name, {}) == 0) return &builder_font_{i};",
+            "    if (strcmp(name, {}) == 0) return &{symbol};",
             literal(&key)?
         )?;
     }

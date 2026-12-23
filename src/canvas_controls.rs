@@ -35,7 +35,7 @@ pub(super) fn state_style(w: &Value, down: bool) -> Cow<'_, Value> {
     let indices = [
         (1, checked),
         (5, down || name.contains("pressed")),
-        (6, name.contains("disabled")),
+        (6, name.contains("disabled") || flag(&w["disabled"])),
     ];
     let mut result = Cow::Borrowed(base);
     for (index, _) in indices.into_iter().filter(|(_, on)| *on) {
@@ -115,7 +115,12 @@ impl Preview {
             .as_ref()
             .and_then(|path| nodes.iter().find(|n| &n.path == path))
         {
-            let rows = popup_rows(node.rect, clip, options(node.widget).len(), scale);
+            let rows = popup_rows(
+                node.transform.bounds(node.rect),
+                clip,
+                options(node.widget).len(),
+                scale,
+            );
             if let Some(i) = cursor.and_then(|p| rows.iter().position(|r| r.contains(p.x, p.y))) {
                 ui.set_cursor(CursorIcon::Pointer);
                 if release {
@@ -138,7 +143,7 @@ impl Preview {
             .filter(|_| response.hovered() || response.pressed())
             .and_then(|p| {
                 nodes.iter().rev().find(|n| {
-                    n.rect.intersect(n.clip).contains(p.x, p.y)
+                    n.contains(p)
                         && flag(&n.widget["click"])
                         && !flag(&n.widget["disabled"])
                         && !string(&n.widget["state"])
@@ -168,7 +173,7 @@ impl Preview {
             && let Some(end) = cursor
             && let Some(node) = nodes.iter().find(|n| n.path == path)
         {
-            let delta = end - start;
+            let delta = node.transform.inverse().vector(end - start);
             let (distance, axis, count) = if delta.x.abs() >= delta.y.abs() {
                 (delta.x, "active x", "tile columns")
             } else {
@@ -181,10 +186,35 @@ impl Preview {
                     .or_insert_with(|| node.widget.clone());
                 let current = w[axis].as_i64().unwrap_or(0);
                 let last = w[count].as_i64().unwrap_or(1).max(1) - 1;
-                w[axis] = current
+                let next = current
                     .saturating_sub(distance.signum() as i64)
-                    .clamp(0, last)
-                    .into();
+                    .clamp(0, last);
+                let (x, y) = (
+                    w["active x"].as_i64().unwrap_or(0),
+                    w["active y"].as_i64().unwrap_or(0),
+                );
+                let (nx, ny, dir) = if axis == "active x" {
+                    (next, y, if next > x { "Right" } else { "Left" })
+                } else {
+                    (x, next, if next > y { "Bottom" } else { "Top" })
+                };
+                let tiles = items(&w["tiles"]);
+                let at = |x, y| {
+                    tiles
+                        .iter()
+                        .find(|t| t["x"].as_i64() == Some(x) && t["y"].as_i64() == Some(y))
+                };
+                if tiles.is_empty()
+                    || (at(nx, ny).is_some()
+                        && at(x, y).is_some_and(|t| {
+                            string(&t["directions"]).split('|').any(|d| {
+                                d.trim().eq_ignore_ascii_case(dir)
+                                    || d.trim().eq_ignore_ascii_case("all")
+                            })
+                        }))
+                {
+                    w[axis] = next.into();
+                }
                 self.pressed = None;
                 return;
             }
@@ -199,12 +229,13 @@ impl Preview {
                 .overrides
                 .entry(node.path.clone())
                 .or_insert_with(|| node.widget.clone());
+            let cursor = cursor.map(|p| node.transform.inverse().map(p));
             let kind = string(&node.widget["widget"]);
             if kind == "Slider"
                 && let Some(p) = cursor
             {
                 let track = inner_rect(node.rect, style(w, 0), scale);
-                let fraction = if track.w >= track.h {
+                let fraction = if range_is_horizontal(track, w) {
                     (p.x - track.x) / track.w.max(1.0)
                 } else {
                     (track.bottom() - p.y) / track.h.max(1.0)
@@ -245,9 +276,26 @@ impl Preview {
                     "Switch" => w["state"] = (!flag(&w["state"])).into(),
                     "Dropdown" => self.dropdown = Some(node.path.clone()),
                     "Calendar" => widgets::calendar_click(node.rect, w, p),
+                    "Menu" => {
+                        let y = (p.y - node.rect.y) / scale;
+                        if w["_preview_subpage"].is_number() {
+                            if y < 28. {
+                                w["_preview_subpage"] = Value::Null;
+                            }
+                        } else if y >= 26. {
+                            let i = ((y - 26.) / 28.) as usize;
+                            if w["menu entries"]
+                                .get(i)
+                                .is_some_and(|e| !string(&e["detail"]).is_empty())
+                            {
+                                w["_preview_subpage"] = i.into();
+                            }
+                        }
+                    }
                     "List" => {
                         let index = ((p.y - node.rect.y) / (26.0 * scale).max(1.0)) as usize;
-                        if index < items(&w["items"]).len() {
+                        if index < items(&w["items"]).len() && w["items"][index]["heading"] != true
+                        {
                             w["_preview_row"] = index.into();
                         }
                     }
@@ -279,6 +327,15 @@ impl Preview {
                                 (selected_index(w) + 1) % count
                             } else {
                                 (selected_index(w) + count - 1) % count
+                            };
+                            let next = if w["infinite"] == false {
+                                if p.y >= node.rect.center().y {
+                                    (selected_index(w) + 1).min(count - 1)
+                                } else {
+                                    selected_index(w).saturating_sub(1)
+                                }
+                            } else {
+                                next
                             };
                             choose(w, next);
                         }
@@ -377,10 +434,11 @@ impl Preview {
         let choices = options(w);
         let selected = selected_index(w);
         let painter = p.with_clip_rect(clip);
-        for (i, (row, choice)) in popup_rows(node.rect, clip, choices.len(), scale)
-            .into_iter()
-            .zip(choices)
-            .enumerate()
+        for (i, (row, choice)) in
+            popup_rows(node.transform.bounds(node.rect), clip, choices.len(), scale)
+                .into_iter()
+                .zip(choices)
+                .enumerate()
         {
             let bg = if i == selected {
                 Color::hex(0x256396)
@@ -399,8 +457,10 @@ fn commit_text(w: &mut Value, text: String) {
         .filter(|n| *n > 0)
         .map_or(usize::MAX, |n| n as usize);
     let single = flag(&w["one line mode"]);
+    let accepted = w["accepted characters"].as_str().unwrap_or("");
     w["text"] = text
         .chars()
+        .filter(|c| accepted.is_empty() || accepted.contains(*c))
         .filter(|c| !(single && matches!(c, '\r' | '\n')))
         .take(max)
         .collect::<String>()
@@ -473,7 +533,17 @@ pub(super) fn draw(
             let items = options(w);
             let i = selected_index(w).min(items.len().saturating_sub(1));
             if w["widget"] == "Dropdown" {
-                centered(p, rect, items.get(i).copied().unwrap_or(""), scale, color);
+                centered(
+                    p,
+                    rect,
+                    w["button label"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| items.get(i).copied())
+                        .unwrap_or(""),
+                    scale,
+                    color,
+                );
                 let c = rect.right_center() - point(9.0 * scale, 0.0);
                 p.polygon(
                     vec![
@@ -494,7 +564,12 @@ pub(super) fn draw(
                     if row == rows / 2 {
                         draw_box(p, r, style(w, 3), scale, true);
                     }
-                    let idx = (i as isize + row as isize - rows as isize / 2) as usize;
+                    let idx = i as isize + row as isize - rows as isize / 2;
+                    let idx = if w["infinite"] == true && !items.is_empty() {
+                        idx.rem_euclid(items.len() as isize)
+                    } else {
+                        idx
+                    } as usize;
                     centered(p, r, items.get(idx).copied().unwrap_or(""), scale, color);
                 }
             }
