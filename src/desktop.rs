@@ -296,7 +296,8 @@ impl Studio {
         self.manifest_draft = None;
     }
     fn record(&mut self) {
-        if let Some(p) = &self.project {
+        if let Some(p) = &mut self.project {
+            p.sync_image_sizes();
             self.history.truncate(self.current + 1);
             self.serial += 1;
             self.history.push_back(Revision::capture(p, self.serial));
@@ -2180,6 +2181,7 @@ mod tests {
         h.click(Role::ListBoxOption, "second");
         h.click(Role::Button, "Add frame");
         h.click(Role::Button, "Move down 1");
+        h.click(Role::CheckBox, "Auto width and height from image");
         h.double_click(Role::Button, "Span");
         h.click(Role::Button, "Add text run");
         h.double_click(Role::Button, "Lottie");
@@ -2197,6 +2199,9 @@ mod tests {
         let mut loaded = Project::open(&path)?;
         let widgets = &loaded.screens[0].data["widgets"];
         assert_eq!(widgets[0]["frames"], json!(["first", "second"]));
+        assert_eq!(widgets[0]["fit image size"], true);
+        assert_eq!(widgets[0]["geometry"]["width"], 2);
+        assert_eq!(widgets[0]["geometry"]["height"], 2);
         assert_eq!(widgets[1]["spans"].as_array().unwrap().len(), 2);
         assert_eq!(widgets[2]["animation json"], data);
         let directory = temp.path().join("copy/Camera.lvglp");

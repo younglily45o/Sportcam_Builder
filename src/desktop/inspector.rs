@@ -558,7 +558,7 @@ pub(super) fn properties(
             return;
         };
         for (k, v) in fields {
-            if modern_options.get(k).is_some() || extra.contains(&k.as_str())
+            if k == "fit image size" || (class == "lv_img" && k == "auto size") || modern_options.get(k).is_some() || extra.contains(&k.as_str())
                 || (modern && matches!((class.as_str(),k.as_str()),("lv_animimg","frames"|"duration ms"|"play count")|("lv_span","spans"|"indent"|"max lines"|"overflow"|"content height")|("lv_lottie","animation file"|"animation json")))
                 || (class == "lv_table" && matches!(k.as_str(), "row count" | "column count"))
             {

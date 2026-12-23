@@ -448,6 +448,7 @@ fn chinese(english: &str) -> &str {
         "arrow" => "箭头",
         "assign text area" => "关联文本框",
         "auto fit" => "自动适应",
+        "Auto width and height from image" => "自动宽高（使用图片尺寸）",
         "auto size" => "自动调整尺寸",
         "blue" => "蓝",
         "brightness" => "亮度",

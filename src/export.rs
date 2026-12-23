@@ -316,13 +316,18 @@ fn write_screens(
     let mut branches = String::new();
     let mut screen_names = BTreeSet::new();
     let mut count = 0;
+    let mut image_sizes = crate::image_size::ImageSizes::new(project);
     for (i, screen) in project.screens.iter().enumerate() {
+        let mut data = screen.data.clone();
+        if let Some(nodes) = data.get_mut("widgets") {
+            image_sizes.apply(nodes);
+        }
         let name = field(&screen.data, "name")?;
         ensure!(screen_names.insert(name), "duplicate screen {name:?}");
         let (code, n) = (if modern {
-            v9::screen(&screen.data, i, images, notes, uiflow)
+            v9::screen(&data, i, images, notes, uiflow)
         } else {
-            widgets::screen(&screen.data, i, images, notes, &palette)
+            widgets::screen(&data, i, images, notes, &palette)
         })
         .with_context(|| format!("export screen {}", screen.path))?;
         fs::write(dir.join(format!("screen_{i}.c")), code)?;

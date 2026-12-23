@@ -577,6 +577,16 @@ impl Studio {
                 }
                 let canvas_buffer =
                     matches!(node["class"].as_str(), Some("lv_canvas" | "lv_lottie"));
+                let image_size_key = sportcam_builder::image_size::option(node);
+                let mut auto = sportcam_builder::image_size::enabled(node);
+                if let Some(key) = image_size_key
+                    && ui
+                        .checkbox(&mut auto, tr("Auto width and height from image"))
+                        .changed()
+                {
+                    node[key] = auto.into();
+                    edited = true;
+                }
                 if let Some(g) = node.get_mut("geometry").and_then(Value::as_object_mut) {
                     ui.collapsible(tr("Geometry"))
                         .default_open(true)
@@ -586,6 +596,10 @@ impl Studio {
                                     && let Some(mut v) = n.as_i64()
                                 {
                                     inspector::row(ui, key, |ui| {
+                                        if auto && matches!(key, "width" | "height") {
+                                            ui.text(v.to_string());
+                                            return;
+                                        }
                                         let bounds = match key {
                                             "x" | "y" => -32768..=32767,
                                             _ if canvas_buffer => 1..=2047,

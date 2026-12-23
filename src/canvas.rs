@@ -108,22 +108,25 @@ impl ResizeHandle {
     }
 
     fn visible(node: &Node<'_>) -> impl Iterator<Item = (Self, Point)> {
-        Self::ALL.into_iter().filter_map(|handle| {
-            let center = node.transform.map(handle.center(node.rect));
-            let clip = node.clip;
-            (center.x >= clip.x
-                && center.x <= clip.right()
-                && center.y >= clip.y
-                && center.y <= clip.bottom()
-                && node.masks.iter().all(|m| {
-                    let p = m.inverse.map(center);
-                    p.x >= m.rect.x - 0.001
-                        && p.x <= m.rect.right() + 0.001
-                        && p.y >= m.rect.y - 0.001
-                        && p.y <= m.rect.bottom() + 0.001
-                }))
-            .then_some((handle, center))
-        })
+        Self::ALL
+            .into_iter()
+            .filter(|_| !crate::image_size::enabled(node.widget))
+            .filter_map(|handle| {
+                let center = node.transform.map(handle.center(node.rect));
+                let clip = node.clip;
+                (center.x >= clip.x
+                    && center.x <= clip.right()
+                    && center.y >= clip.y
+                    && center.y <= clip.bottom()
+                    && node.masks.iter().all(|m| {
+                        let p = m.inverse.map(center);
+                        p.x >= m.rect.x - 0.001
+                            && p.x <= m.rect.right() + 0.001
+                            && p.y >= m.rect.y - 0.001
+                            && p.y <= m.rect.bottom() + 0.001
+                    }))
+                .then_some((handle, center))
+            })
     }
 
     fn cursor(self, transform: Transform) -> CursorIcon {

@@ -743,6 +743,15 @@ impl ScreenCode<'_> {
             c.push_str(&geometry);
         }
         styles(w, &obj, &path, c, self.notes, self.palette, self.images)?;
+        if tab.is_none() && w["fit image size"] == true {
+            let g = &w["geometry"];
+            writeln!(
+                c,
+                "    lv_obj_set_size({obj}, {}, {});",
+                number(g, "width")?,
+                number(g, "height")?
+            )?;
+        }
         if cls == "lv_label" {
             bind_font_type(w, &obj, "font type", "0", c)?;
         }
@@ -769,6 +778,7 @@ impl ScreenCode<'_> {
             "event callback",
         ];
         accepted.extend(specific);
+        accepted.push("fit image size");
         if tab.is_some() {
             accepted.push("index");
         }

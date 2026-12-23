@@ -112,6 +112,7 @@ fn styles(
     c: &mut String,
     page_content: Option<&str>,
     uiflow: bool,
+    images: &assets::Images,
 ) -> Result<()> {
     let class = field(w, "class")?;
     for style in array(w, "styles")? {
@@ -164,6 +165,9 @@ fn styles(
                 };
                 let selector = format!("LV_PART_{part} | LV_STATE_{state}");
                 let setter = match key.as_str() {
+                    "pattern_image" => "bg_image_src",
+                    "pattern_repeat" => "bg_image_tiled",
+                    "pattern_opa" => "bg_image_opa",
                     "value_font" if uiflow => "text_font",
                     "value_color" if uiflow => "text_color",
                     "line_width" if uiflow && class == "lv_spinner" => "arc_width",
@@ -184,6 +188,21 @@ fn styles(
                     continue;
                 }
                 let val = match setter {
+                    "bg_image_src" => {
+                        let name = v.as_str().context("invalid pattern image")?;
+                        if name.is_empty() {
+                            "NULL".into()
+                        } else {
+                            ensure!(images.contains_key(name), "unknown pattern image {name:?}");
+                            format!("builder_button_frame({})", literal(name)?)
+                        }
+                    }
+                    "bg_image_opa" => number(props, key)?.to_string(),
+                    "bg_image_tiled" => v
+                        .as_bool()
+                        .or_else(|| v.as_i64().map(|n| n != 0))
+                        .context("invalid pattern repeat")?
+                        .to_string(),
                     "bg_color" | "bg_grad_color" | "border_color" | "outline_color"
                     | "shadow_color" | "text_color" | "line_color" | "image_recolor"
                     | "arc_color" => rgb(v)?,
@@ -347,7 +366,24 @@ impl Factory<'_> {
             self.keyboards.push((obj.clone(), target.into()));
         }
         props(w, &obj, ctor, self.images, self.notes, c)?;
-        styles(w, &obj, self.notes, c, content.as_deref(), self.uiflow)?;
+        styles(
+            w,
+            &obj,
+            self.notes,
+            c,
+            content.as_deref(),
+            self.uiflow,
+            self.images,
+        )?;
+        if existing.is_none() && w["fit image size"] == true {
+            let g = &w["geometry"];
+            writeln!(
+                c,
+                "    lv_obj_set_size({obj}, {}, {});",
+                number(g, "width")?,
+                number(g, "height")?
+            )?;
+        }
         bind_language_font(w, &obj, c)?;
         self.bind(w, &obj, Some(name))?;
         self.children(w, content.as_deref().unwrap_or(&obj))?;
@@ -467,6 +503,7 @@ fn props(
         "style",
     ];
     used.push("drag");
+    used.push("fit image size");
     if let Some(layout) = w["layout"].as_str() {
         let (flow, main, cross) = match layout {
             "Off" => ("", "START", "START"),
