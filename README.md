@@ -11,7 +11,7 @@
 1. 在 Releases 的 **Assets** 中下载 `Sportcam-Builder-<版本>-windows-x64-setup.exe`，双击后在安装向导中选择目录。默认安装在 `%LOCALAPPDATA%\Programs\Sportcam Builder`，覆盖安装会带出上次选择的位置。安装完成后，从开始菜单打开 **Sportcam Builder**。早期版本提供 ZIP，可解压后运行。
 2. 点击 **New** 新建工程，或点击 **Open** 打开已有的 `.sqlite` 或 `.lvglp` 工程。也可以把工程文件拖入窗口。
 3. 在 **Design → Widget box** 中拖一个控件到画布。拖动时，绿色边框标出松手后接收它的父控件。选中控件后，在 **Properties** 调整属性，在 **Styles** 设置外观。
-4. 按 `Ctrl+S` 保存。点击 **Run** 在画布中试用控件，或选择 **Export C… → Full project**，将代码和资源导出到新目录。
+4. 按 `Ctrl+S` 保存。点击 **Run** 在画布中试用控件，或选择 **Export C… → Full project**，选择代码和资源的导出目录。
 
 安装目录中的 `sportcam-editor.exe` 提供图形编辑界面，`sportcam-builder.exe` 保留命令行和双击打开工程的入口。移动安装位置时，重新运行安装包并选择新目录，向导会更新开始菜单快捷方式，保留用户工程。
 
@@ -22,7 +22,7 @@
 | `.sqlite` 单文件工程 | 新建工程的默认格式。页面、语言表、图片和字体都保存在同一个文件中。换电脑时，复制这个文件即可继续编辑。 |
 | `.lvglp` 目录工程    | 主清单、页面、语言表和素材分开存放，适合在 Git 中逐页比较改动。交付时复制整个工程目录。                |
 
-**Save** 写回当前格式。要转换格式，点击 **另存为（Save as…）** 或按 `Ctrl+Shift+S`，先选择 **SQLite 单文件工程 (.sqlite)** 或 **目录工程 (.lvglp)**，再指定文件名。省略扩展名时会按所选格式补齐。`.lvglp` 工程请保存在新建或空目录中。SQLite 已内置，无需另装数据库。
+**Save** 写回当前格式。要转换格式，点击 **另存为（Save as…）** 或按 `Ctrl+Shift+S`，先选择 **SQLite 单文件工程 (.sqlite)** 或 **目录工程 (.lvglp)**，再指定文件名。省略扩展名时会按所选格式补齐。可以覆盖已有的 `.sqlite` 或 `.lvglp` 工程。目录工程会替换本次保存的同名文件，保留目录中的其他文件。SQLite 已内置，无需另装数据库。
 
 ## 常用操作
 
@@ -46,9 +46,33 @@
 
 在 **新建工程 → 目标 LVGL 版本** 中选择 **LVGL 7 (Novatek)** 或 **LVGL 9.6**。目标版本随工程保存在 `.sqlite` 和 `.lvglp` 中，可在 **设置 → 显示与工程** 查看。无版本标记的旧工程按 LVGL 7 打开。命令行也可通过 `sportcam-builder new Camera.sqlite Camera 320 240 9.6` 创建工程。
 
-LVGL 9.6 工程默认使用 16 bpp。全量导出后，将 `ui/` 下的 C 文件加入固件，把 `ui/include/` 及包含 `lvgl.h` 的目录加入头文件路径，在 `lv_conf.h` 启用所用控件。初始化显示后，用 `builder_screen_create` 创建页面，再调用 `lv_screen_load`。图片使用 ARGB8888，动画 GIF 需要启用 `LV_USE_GIF`。该目标提供 Menu 和 Scale，旧版的 Color picker、Gauge 和 Line meter 仅在 LVGL 7 工程中可添加。导出时跳过的旧版属性会列入 `EXPORT.txt`。桌面画布为编辑预览，最终显示取决于固件的 LVGL 主题和配置。
+LVGL 9.6 工程默认使用 16 bpp。全量导出后，将 `ui/` 下的 C 文件加入固件，把 `ui/include/` 及包含 `lvgl.h` 的目录加入头文件路径，在 `lv_conf.h` 启用所用控件。初始化显示后，用 `builder_screen_create` 创建页面，再调用 `lv_screen_load`。图片使用 ARGB8888，动画 GIF 需要启用 `LV_USE_GIF`。该目标提供 Menu、Scale、动画图片、Lottie 和富文本段，旧版的 Color picker、Gauge 和 Line meter 仅在 LVGL 7 工程中可添加。导出时跳过的旧版属性会列入 `EXPORT.txt`。桌面画布为编辑预览，最终显示取决于固件的 LVGL 主题和配置。
+
+在 9.6 工程打开 **页面 → 添加页面 → 从官方示例创建**，输入控件名称或 API（例如 `lv_table`）筛选示例，选中后输入页面名并点击 **添加页面**。32 类控件各有一个可编辑示例，选中后会显示对应的官方 C 函数名。示例随编辑器离线提供，使用工程的默认页面色。动画帧、LVGL 标志和图像按钮素材可在 **Images** 中管理，同一示例重复添加会复用素材。[官方示例和属性对照](docs/lvgl96-examples.md)
+
+在 9.6 工程的 **Widget box → Display** 添加控件，然后在 **Properties** 编辑内容。
+
+| 控件 | 使用方法 | 固件配置 |
+| --- | --- | --- |
+| 动画图片 | 从已注册图片添加帧，用上下箭头排序，设置单轮时长和播放次数。次数为 0 时循环播放。 | `LV_USE_ANIMIMG` |
+| Lottie | 导入自包含的 Lottie JSON，图片素材须嵌入 JSON。工程保存动画原文，导出时生成 C 数据。点击 **Run** 可播放桌面渲染器支持的动画效果。 | `LV_USE_LOTTIE`、`LV_USE_THORVG`，按 SDK 配置矢量绘制、矩阵、浮点及 ThorVG 后端 |
+| 富文本段 | 添加和排序文本段，分别设置字体、颜色、下划线或删除线。可设置首行缩进、最大行数、溢出处理和内容自适应高度。选择“继承”可添加覆盖值，重置后跟随控件样式。 | `LV_USE_SPAN` |
+
+## UIFlowLVGL 导出（LVGL 9.6）
+
+打开 9.6 工程，选择 **导出 C… → UIFlowLVGL…**，指定输出目录即可。此入口也支持原版相机的 `UIFlowLVGL.lvglp` 及其 SQLite 副本。编辑器直接用 Rust 生成页面、图片、字体和语言表，可离线使用。命令行入口为：
+
+```sh
+sportcam-builder export Camera.sqlite output UIFlowLVGL
+```
+
+- `firmware/UIFlowLVGL/` 包含总入口和每页的创建函数、控件句柄、事件回调。在 `<页面名>EventCallback.c` 中用业务回调实现替换默认回调的 include。重复导出到同一目录会保留这个文件和页面头文件中的业务声明。
+- `ui/` 包含 LVGL 9.6 页面构造代码与资源。编译 `ui/`、`firmware/` 下的 C 文件，将 `ui/include`、`firmware` 和包含 `lvgl.h` 的目录加入头文件路径。初始化显示后调用 `UIFlowLVGL()`，再用 `lv_screen_load(页面变量)` 显示首页。
+- 对接已有联咏 9.6 固件插件时，定义 `BUILDER_NOVATEK_API` 并编译 `firmware/Resource/Languages/` 中的语言表。向有手写代码的 SDK 合并首次导出时，保留其业务回调、初始化逻辑和已有声明。使用 SDK 自带的设计文件再生成规则时，还需同步设计源或调整构建规则。
 
 ## LVGL 7 固件导出
+
+C 代码和 BIN 字体均可重复导出到已有目录，只覆盖本次生成的同名文件。
 
 **Export C…** 支持全量导出，也可单独导出页面、图片、字体、调色板或语言表。导出完成后，查看输出目录中的 `EXPORT.txt`，核对字体缺字、资源转换和控件属性提示。工具箱中标为 **Requires newer LVGL** 的控件需要更高版本的 LVGL。
 
@@ -66,7 +90,7 @@ LVGL 9.6 工程默认使用 16 bpp。全量导出后，将 `ui/` 下的 C 文件
 
 从 v0.1.0 的平铺目录迁移时，先全量导出到新目录，再更新固件构建的源码和头文件路径。之后可将单项导出按相对路径覆盖到同一工程的完整导出中。删除或重命名页面、资源后，重新全量导出可避免残留旧的 C 文件。
 
-Windows 版也可从 PowerShell 执行导出。以下示例假设程序和工程文件位于当前目录，输出目录 `camera-ui` 尚未创建。
+Windows 版也可从 PowerShell 执行导出。以下示例假设程序和工程文件位于当前目录，输出到 `camera-ui` 目录。
 
 ```powershell
 .\sportcam-builder.exe inspect .\Camera.sqlite
@@ -84,3 +108,5 @@ cargo run --locked --release
 发布版使用 `cargo build --locked --release --features split-editor` 构建两个可执行文件，放在同一目录即可运行。两个组件通过启动参数传递工程路径，共用工程读写和导出代码。
 
 桌面界面使用 CPUI。其版权声明与许可证见 [CPUI-LICENSE.txt](assets/CPUI-LICENSE.txt)。
+
+Lottie 桌面预览使用 rasterlottie，许可证见 [RASTERLOTTIE-LICENSE.txt](assets/RASTERLOTTIE-LICENSE.txt)。
