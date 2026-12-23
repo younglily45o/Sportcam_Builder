@@ -1915,9 +1915,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut project =
             Project::create(&dir.path().join("Test.lvglp"), "Test", 160, 140).unwrap();
+        // Both renderers must shape the same face across operating systems.
+        let fonts = cpui_test::fonts();
+        let cpui::FontSpec::Bytes(bytes) = &fonts.ui[0] else {
+            panic!("expected bundled test font");
+        };
+        std::fs::write(dir.path().join("Fixture.ttf"), bytes).unwrap();
+        project.manifest["fonts"] = json!([{"name":"Fixture", "file path":"Fixture.ttf"}]);
         project.screens[0].data["screen color"] = "000000".into();
         project.screens[0].data["widgets"] = json!([{"widget":"Label","text":"Abc", "geometry":{"x":60,"y":40,"width":90,"height":28},
-            "styles":[{"part":0,"state":0,"Mix":{"transform_angle":900},"Text":{"text_color":"ffffff","text_font":"sans 18"}}]}]);
+            "styles":[{"part":0,"state":0,"Mix":{"transform_angle":900},"Text":{"text_color":"ffffff","text_font":"Fixture 18"}}]}]);
         let mut h = harness(project);
         let o = h.get(Role::Image, "Screen canvas").rect().center() - point(80., 70.);
         let pixel = |snap: &cpui_render::Snapshot, x: i32, y: i32| {

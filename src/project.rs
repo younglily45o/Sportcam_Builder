@@ -1145,7 +1145,7 @@ mod tests {
         let conn = rusqlite::Connection::open(&target)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE")?;
         assert!(original.save_as(&target).is_err());
-        assert_eq!(original.manifest_path, source);
+        assert_eq!(original.manifest_path, source.canonicalize()?);
         assert_eq!(
             Project::open(&target)?.manifest["project"]["name"],
             "Target"
