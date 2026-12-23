@@ -145,17 +145,7 @@ fn range_text(xs: &[(u32, u32)]) -> String {
 /// Convert supported glyphs with the same external converter used by the Qt editor.
 /// Converter 1.5.3 rejects an entire font when just one requested range has no glyphs.
 pub fn export(project: &Project, destination: &Path) -> Result<String> {
-    ensure!(
-        destination.file_name().is_some() && !destination.try_exists()?,
-        "Choose a new font output directory"
-    );
-    let parent = destination
-        .parent()
-        .filter(|s| !s.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let stage = tempfile::Builder::new()
-        .prefix(".lvgl-fonts-")
-        .tempdir_in(parent)?;
+    let stage = publish::stage(destination)?;
     let fonts = project.manifest["fonts"]
         .as_array()
         .context("Missing font registrations")?;

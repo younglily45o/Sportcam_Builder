@@ -1,7 +1,7 @@
 //! A portable project archive. Documents keep their native bytes and asset names.
 use super::*;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
-use tempfile::TempDir;
+use tempfile::{NamedTempFile, TempDir};
 
 const APPLICATION_ID: i32 = 0x5343414d; // SCAM
 const VERSION: i32 = 1;
@@ -116,7 +116,12 @@ fn insert_tree(conn: &Connection, root: &Path, dir: &Path) -> Result<()> {
 }
 
 /// Create the database next to its destination and publish only after closing it.
-pub(super) fn publish(path: &Path, project: &Project, workspace: TempDir) -> Result<Database> {
+pub(super) fn publish(
+    path: &Path,
+    project: &Project,
+    workspace: TempDir,
+    overwrite: bool,
+) -> Result<Database> {
     validate_assets(project, &project.manifest)?;
     let temp = NamedTempFile::new_in(path.parent().context("missing database directory")?)?;
     let mut conn = connect(temp.path(), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -139,9 +144,30 @@ pub(super) fn publish(path: &Path, project: &Project, workspace: TempDir) -> Res
     }
     let (_, revision) = metadata(&tx)?;
     tx.commit()?;
-    drop(conn);
-    temp.persist_noclobber(path)
-        .context("choose an unused SQLite project filename")?;
+    if overwrite && entry_exists(path)? {
+        ensure!(
+            file_type(path)?.is_file(),
+            "expected a regular project file: {}",
+            path.display()
+        );
+        // Replace a live database via SQLite, respecting its locks, WAL and readers.
+        let is_database = {
+            let mut reader = BufReader::new(File::open(path)?);
+            let header = reader.fill_buf()?;
+            header.is_empty() || header.starts_with(b"SQLite format 3\0")
+        };
+        if is_database {
+            conn.backup(rusqlite::MAIN_DB, path, None)
+                .with_context(|| format!("overwrite SQLite project {}", path.display()))?;
+        } else {
+            drop(conn);
+            temp.persist(path).context("replace project file")?;
+        }
+    } else {
+        drop(conn);
+        temp.persist_noclobber(path)
+            .context("create SQLite project")?;
+    }
     Ok(Database {
         _workspace: workspace,
         path: path.into(),
@@ -171,10 +197,7 @@ impl Database {
             tx.execute(
                 "INSERT INTO files(path,data) VALUES(?1,?2)
                 ON CONFLICT(path) DO UPDATE SET data=excluded.data",
-                params![
-                    key(item.target.strip_prefix(root)?)?,
-                    fs::read(item.temp.path())?
-                ],
+                params![key(item.target.strip_prefix(root)?)?, fs::read(&item.temp)?],
             )?;
         }
         let (_, revision) = metadata(&tx)?;

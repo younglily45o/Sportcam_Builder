@@ -1,22 +1,51 @@
 //! Lossless editing of native LVGLBuilder and SQLite projects.
 mod sqlite;
+use crate::publish::{self, Pending, commit};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
     ffi::OsStr,
     fs::{self, File},
-    hash::{DefaultHasher, Hash, Hasher},
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
 };
-use tempfile::{NamedTempFile, TempPath};
+use tempfile::TempPath;
 
 #[derive(Clone, Debug)]
 pub struct Screen {
     /// The spelling and separators recorded in the manifest.
     pub path: String,
     pub data: Value,
+}
+
+pub const DEFAULT_SCREEN_COLOR: &str = "0xffffff";
+
+pub fn default_screen_color(display: &Value) -> Result<String> {
+    let Some(value) = display.get("default screen color") else {
+        return Ok(DEFAULT_SCREEN_COLOR.to_owned());
+    };
+    let raw = value
+        .as_str()
+        .context("Expected an RGB default screen color")?;
+    let hex = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix('#'))
+        .unwrap_or(raw);
+    ensure!(
+        hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid default screen color: {raw}"
+    );
+    Ok(format!("0x{}", hex.to_ascii_lowercase()))
+}
+
+impl Screen {
+    pub fn blank(path: String, name: &str, display: &Value) -> Result<Self> {
+        Ok(Self {
+            path,
+            data: json!({"event callback":"","name":name,"screen color":default_screen_color(display)?,"widgets":[]}),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -91,7 +120,7 @@ pub struct Project {
     imports: BTreeMap<PathBuf, TempPath>,
 }
 
-fn normal_relative(name: &str) -> Result<PathBuf> {
+pub(crate) fn normal_relative(name: &str) -> Result<PathBuf> {
     let name = name.replace('\\', "/");
     ensure!(!name.starts_with('/'), "absolute project path: {name}");
     let mut result = PathBuf::new();
@@ -125,7 +154,7 @@ fn extension_is(path: &Path, ext: &str) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case(ext))
 }
 
-fn entry_exists(path: &Path) -> Result<bool> {
+pub(crate) fn entry_exists(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -133,7 +162,7 @@ fn entry_exists(path: &Path) -> Result<bool> {
     }
 }
 
-fn file_type(path: &Path) -> Result<fs::FileType> {
+pub(crate) fn file_type(path: &Path) -> Result<fs::FileType> {
     let metadata = fs::symlink_metadata(path)?;
     #[cfg(windows)]
     {
@@ -427,7 +456,7 @@ impl Project {
                 height,
                 options,
             )?;
-            project.save_as(path)?;
+            project.save_as_to(path, false)?;
             return Ok(project);
         }
         let screen = format!("{name}.{}.lvglscr", options.screen_name);
@@ -466,18 +495,13 @@ impl Project {
             "display":display, "fonts": [], "images": [], "language table": format!("{name}.lvgllang"),
             "project": {"name": name, "version": "2.0.6", "lvgl version": options.lvgl_version.as_str()}, "screens": [screen],
         });
+        let first = Screen::blank(screen, options.screen_name, &manifest["display"])?;
         let mut project = Self {
             manifest_path: root.join(&manifest_file),
             manifest,
             root,
             manifest_file,
-            screens: vec![Screen {
-                path: screen,
-                data: json!({
-                    "event callback": "", "name": options.screen_name,
-                    "screen color": "0xffffff", "widgets": []
-                }),
-            }],
+            screens: vec![first],
             // Native New writes five initial font names even when the selected
             // max font type differs (verified with both 3 and 7).
             language: Some(json!({"fixed language string id": [],
@@ -533,6 +557,15 @@ impl Project {
             self.resource_path(&name)?;
             return Ok(name);
         }
+        self.stage_resource(file_name, folder, File::open(source)?)
+    }
+
+    pub(crate) fn stage_resource(
+        &mut self,
+        file_name: &OsStr,
+        folder: &str,
+        mut source: impl io::Read,
+    ) -> Result<String> {
         let parent = resolve(&self.root, folder)?;
         if entry_exists(&parent)? {
             ensure!(parent.is_dir(), "{} is not a directory", parent.display());
@@ -545,7 +578,7 @@ impl Project {
             .and_then(OsStr::to_str)
             .map_or(String::new(), |s| format!(".{s}"));
         let mut temp = tempfile::Builder::new().suffix(&suffix).tempfile()?;
-        io::copy(&mut File::open(&source)?, &mut temp)?;
+        io::copy(&mut source, &mut temp)?;
         temp.flush()?;
         for sequence in 1.. {
             let name = if sequence == 1 {
@@ -650,24 +683,6 @@ impl Project {
         Ok(docs)
     }
 
-    // Keep the advisory lock outside the project. In particular, Windows does
-    // not allow even our own second handle to read a locked manifest file.
-    fn lock_directory(&self) -> Result<File> {
-        let mut hash = DefaultHasher::new();
-        self.root.hash(&mut hash);
-        let path =
-            std::env::temp_dir().join(format!("sportcam-builder-{:016x}.lock", hash.finish()));
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        file.try_lock()
-            .context("project directory is being saved by another editor")?;
-        Ok(file)
-    }
-
     fn check_originals(&self, docs: &BTreeMap<PathBuf, &Value>) -> Result<()> {
         for rel in docs.keys() {
             let Some(old) = self.originals.get(rel) else {
@@ -690,7 +705,7 @@ impl Project {
         let documents = self.documents(&manifest)?;
         let mut originals = BTreeMap::new();
         let mut writes = Vec::new();
-        let _lock = self.lock_directory()?;
+        let _lock = publish::lock(&self.root)?;
         self.check_originals(&documents)?;
         let active_imports = self.active_imports(&manifest)?;
         for rel in &active_imports {
@@ -703,9 +718,10 @@ impl Project {
                     target.display()
                 );
             } else {
-                let mut pending = Pending::new(target, None)?;
-                io::copy(&mut File::open(source)?, &mut pending.temp)?;
-                writes.push(pending);
+                writes.push(Pending::new(target, false, |file| {
+                    io::copy(&mut File::open(source)?, file)?;
+                    Ok(())
+                })?);
             }
         }
         for (rel, &value) in &documents {
@@ -715,9 +731,9 @@ impl Project {
             } else {
                 let bytes = json_bytes(value)?;
                 let target = resolve(&self.root, path_text(rel)?)?;
-                let mut pending = Pending::new(target, old)?;
-                pending.temp.write_all(&bytes)?;
-                writes.push(pending);
+                writes.push(Pending::new(target, old.is_some(), |file| {
+                    Ok(file.write_all(&bytes)?)
+                })?);
                 bytes
             };
             originals.insert(
@@ -746,8 +762,12 @@ impl Project {
         Ok(())
     }
 
-    /// Publish a portable database file or a native project in a new or empty directory.
+    /// Publish a portable database or overlay a native project in the chosen directory.
     pub fn save_as(&mut self, path: &Path) -> Result<()> {
+        self.save_as_to(path, true)
+    }
+
+    fn save_as_to(&mut self, path: &Path, overwrite: bool) -> Result<()> {
         ensure!(
             Self::is_project_path(path),
             "expected a .sqlite or .lvglp filename"
@@ -770,12 +790,20 @@ impl Project {
         fs::create_dir_all(parent)?;
         let parent = parent.canonicalize()?;
         let destination = parent.join(destination.file_name().context("choose a project name")?);
-        if entry_exists(&destination)? {
-            ensure!(!db_target, "choose an unused SQLite project filename");
+        if entry_exists(&absolute)? {
             ensure!(
-                file_type(&destination)?.is_dir() && fs::read_dir(&destination)?.next().is_none(),
-                "Save As needs a new or empty directory: {}",
-                destination.display()
+                overwrite && file_type(&absolute)?.is_file(),
+                "expected a project file at {}",
+                absolute.display()
+            );
+            if absolute.canonicalize()? == self.manifest_path {
+                return self.save();
+            }
+        }
+        if !db_target && entry_exists(&destination)? {
+            ensure!(
+                file_type(&destination)?.is_dir(),
+                "expected a project directory"
             );
         }
         if let Some(db) = &self.database {
@@ -783,7 +811,7 @@ impl Project {
         }
         let manifest = self.manifest_to_save()?;
         let docs = self.documents(&manifest)?;
-        let _lock = self.lock_directory()?;
+        let _lock = publish::lock(&self.root)?;
         for rel in docs.keys() {
             if !self.originals.contains_key(rel) {
                 ensure!(
@@ -797,9 +825,7 @@ impl Project {
         let stage = if db_target {
             tempfile::tempdir()?
         } else {
-            tempfile::Builder::new()
-                .prefix(".lvglbuilder-")
-                .tempdir_in(&parent)?
+            publish::stage(&destination)?
         };
         self.copy_assets(&manifest, &docs, stage.path())?;
         for (rel, &value) in &docs {
@@ -843,20 +869,13 @@ impl Project {
         }
         self.check_originals(&docs)?;
         if db_target {
-            saved.database = Some(sqlite::publish(&destination, &saved, stage)?);
+            saved.database = Some(sqlite::publish(&destination, &saved, stage, overwrite)?);
             saved.manifest_path = destination;
         } else {
-            let existed = entry_exists(&destination)?;
-            if existed {
-                fs::remove_dir(&destination).with_context(|| {
-                    format!("destination must still be empty: {}", destination.display())
-                })?;
-            }
-            if let Err(error) = fs::rename(stage.path(), &destination) {
-                if existed && !entry_exists(&destination)? {
-                    fs::create_dir(&destination)?;
-                }
-                return Err(error).context("publish project directory");
+            if self.root == destination {
+                publish::directory_locked(stage.path(), &destination)?;
+            } else {
+                publish::directory(stage.path(), &destination)?;
             }
             saved.root = destination;
             saved.manifest_path = saved.root.join(&saved.manifest_file);
@@ -1014,7 +1033,7 @@ fn copy_tree(source: &Path, target: &Path, stage: &Path) -> Result<()> {
     Ok(())
 }
 
-fn same_bytes(a: &Path, b: &Path) -> Result<bool> {
+pub(crate) fn same_bytes(a: &Path, b: &Path) -> Result<bool> {
     let a = File::open(a)?;
     let b = File::open(b)?;
     if a.metadata()?.len() != b.metadata()?.len() {
@@ -1033,85 +1052,6 @@ fn same_bytes(a: &Path, b: &Path) -> Result<bool> {
         a.consume(len);
         b.consume(len);
     }
-}
-
-struct Pending {
-    target: PathBuf,
-    temp: NamedTempFile,
-    backup: Option<NamedTempFile>,
-}
-
-impl Pending {
-    fn new(target: PathBuf, old: Option<&Original>) -> Result<Self> {
-        let parent = target.parent().context("missing file parent")?;
-        fs::create_dir_all(parent)?;
-        let temp = NamedTempFile::new_in(parent)?;
-        let backup = if let Some(old) = old {
-            let mut file = NamedTempFile::new_in(parent)?;
-            let permissions = fs::metadata(&target)?.permissions();
-            file.write_all(&old.bytes)?;
-            file.as_file().set_permissions(permissions.clone())?;
-            temp.as_file().set_permissions(permissions)?;
-            Some(file)
-        } else {
-            ensure!(
-                !entry_exists(&target)?,
-                "file already exists: {}",
-                target.display()
-            );
-            None
-        };
-        Ok(Self {
-            target,
-            temp,
-            backup,
-        })
-    }
-}
-
-fn commit(writes: Vec<Pending>, finalize: impl FnOnce() -> Result<()>) -> Result<()> {
-    // All paths, encodings, copies, and backups are prepared before the first
-    // replacement. A failure to publish any later file restores earlier files.
-    for item in &writes {
-        item.temp.as_file().sync_all()?;
-    }
-    let mut completed: Vec<(PathBuf, Option<NamedTempFile>)> = Vec::new();
-    let publish = || -> Result<()> {
-        for Pending {
-            target,
-            temp,
-            backup,
-        } in writes
-        {
-            if backup.is_some() {
-                temp.persist(&target)
-            } else {
-                temp.persist_noclobber(&target)
-            }
-            .with_context(|| format!("save {}", target.display()))?;
-            completed.push((target, backup));
-        }
-        finalize()
-    };
-    if let Err(error) = publish() {
-        let mut failures = Vec::new();
-        for (path, backup) in completed.into_iter().rev() {
-            let rollback = match backup {
-                Some(file) => file.persist(&path).map(|_| ()).map_err(|e| e.error),
-                None => fs::remove_file(&path),
-            };
-            if let Err(e) = rollback {
-                failures.push(format!("{}: {e}", path.display()));
-            }
-        }
-        ensure!(
-            failures.is_empty(),
-            "{error:#}; rollback errors: {}",
-            failures.join(", ")
-        );
-        return Err(error);
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1192,6 +1132,36 @@ mod tests {
             );
         }
         assert_eq!(reopened.screens.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn save_as_overwrites_sqlite_in_wal_mode_and_respects_existing_writers() -> Result<()> {
+        let temp = tempdir()?;
+        let source = temp.path().join("source/Source.lvglp");
+        let target = temp.path().join("Target.sqlite");
+        let mut original = Project::create(&source, "Source", 320, 240)?;
+        let mut other = Project::create(&target, "Target", 320, 240)?;
+        let conn = rusqlite::Connection::open(&target)?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE")?;
+        assert!(original.save_as(&target).is_err());
+        assert_eq!(original.manifest_path, source);
+        assert_eq!(
+            Project::open(&target)?.manifest["project"]["name"],
+            "Target"
+        );
+        conn.execute_batch("ROLLBACK")?;
+        original.screens[0].data["name"] = json!("Replaced");
+        original.save_as(&target)?;
+        assert_eq!(Project::open(&target)?.screens[0].data["name"], "Replaced");
+        assert!(other.save().is_err());
+        original.screens[0].data["name"] = json!("Saved again");
+        original.save_as(&target)?;
+        assert!(Project::create(&target, "New", 100, 100).is_err());
+        assert_eq!(
+            Project::open(&target)?.screens[0].data["name"],
+            "Saved again"
+        );
         Ok(())
     }
 
@@ -1487,7 +1457,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_escaping_paths_and_occupied_destinations() -> Result<()> {
+    fn rejects_escaping_paths_and_preserves_unrelated_files() -> Result<()> {
         let (temp, path) = fixture()?;
         let mut p = Project::open(&path)?;
         for name in [
@@ -1502,8 +1472,9 @@ mod tests {
         let occupied = temp.path().join("occupied");
         fs::create_dir(&occupied)?;
         fs::write(occupied.join("keep"), b"keep")?;
-        assert!(p.save_as(&occupied.join("Camera.lvglp")).is_err());
+        p.save_as(&occupied.join("Camera.lvglp"))?;
         assert_eq!(fs::read(occupied.join("keep"))?, b"keep");
+        p = Project::open(&path)?;
         p.screens[0].path = "../outside.lvglscr".into();
         assert!(p.save().is_err());
         #[cfg(unix)]
