@@ -923,12 +923,21 @@ impl Studio {
             }
             ui.separator();
             super::panel_heading(ui, IconName::Monitor, "Display");
+            let mut locked = p.manifest["display"]["lock canvas size"] == true;
+            if ui.checkbox(&mut locked, tr("Lock canvas size")).changed() {
+                p.manifest["display"]["lock canvas size"] = locked.into();
+                edited = true;
+            }
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 for (key, label) in [("width", "Width"), ("height", "Height")] {
                     let mut value = p.manifest["display"]["resolution"][key]
                         .as_u64()
                         .unwrap_or(1);
                     ui.text(tr(label));
+                    if locked {
+                        ui.text(value.to_string());
+                        continue;
+                    }
                     if ui
                         .number_input(&mut value, 1..=16384)
                         .w(120)
@@ -957,13 +966,24 @@ impl Studio {
                 p.manifest["display"]["color depth"] = next.into();
                 edited = true;
             }
-            let mut color = Value::String(
-                default_screen_color(&p.manifest["display"])
-                    .unwrap_or_else(|_| DEFAULT_SCREEN_COLOR.to_owned()),
-            );
-            if inspector::editor(ui, "Default page color", &mut color) {
-                p.manifest["display"]["default screen color"] = color;
-                edited = true;
+            let color = self.page_color_draft.get_or_insert_with(|| {
+                Value::String(
+                    default_screen_color(&p.manifest["display"])
+                        .unwrap_or_else(|_| DEFAULT_SCREEN_COLOR.to_owned()),
+                )
+            });
+            inspector::editor(ui, "Change page color", color);
+            if ui.button(tr("Apply to all pages")).clicked() {
+                for screen in &mut p.screens {
+                    if screen.data["screen color"] != *color {
+                        screen.data["screen color"] = color.clone();
+                        edited = true;
+                    }
+                }
+                if p.manifest["display"]["default screen color"] != *color {
+                    p.manifest["display"]["default screen color"] = color.clone();
+                    edited = true;
+                }
             }
             ui.separator();
             if version == super::LvglVersion::V7 {
@@ -1010,12 +1030,21 @@ impl Studio {
                                 .is_some_and(|n| n > 0 && n <= 16384)),
                             "Invalid display resolution"
                         );
+                        ensure!(
+                            !locked || v["resolution"] == p.manifest["display"]["resolution"],
+                            "Unlock the canvas size before changing its resolution"
+                        );
+                        ensure!(
+                            v.get("lock canvas size").is_none_or(Value::is_boolean),
+                            "Expected a boolean canvas size lock"
+                        );
                         default_screen_color(&v)?;
                         Ok(v)
                     })();
                     match result {
                         Ok(v) => {
                             p.manifest["display"] = v;
+                            self.page_color_draft = None;
                             self.manifest_draft = None;
                             edited = true;
                         }
@@ -1251,7 +1280,7 @@ mod tests {
     }
 
     #[test]
-    fn default_page_color_applies_to_new_pages_and_survives_save_as() -> Result<()> {
+    fn apply_page_color_updates_all_pages_in_one_edit_and_survives_save_as() -> Result<()> {
         for version in [LvglVersion::V7, LvglVersion::V9_6] {
             let dir = tempdir()?;
             let path = dir.path().join("Camera.lvglp");
@@ -1272,7 +1301,12 @@ mod tests {
             let mut h = Harness::with(Setup::new().size(1080, 900), studio);
             h.click(Role::Button, "Settings");
             h.click(Role::RadioButton, "Display & project");
-            h.click(Role::ComboBox, "Default page color");
+            h.click(Role::CheckBox, "Lock canvas size");
+            h.app.new_page("Existing", None)?;
+            h.app.project.as_mut().unwrap().screens[1].data["screen color"] = "0x123456".into();
+            h.app.record();
+            h.app.saved = Some(h.app.serial);
+            h.click(Role::ComboBox, "Change page color");
             h.settle();
             assert!(!h.app.dirty());
             let hex = h
@@ -1288,6 +1322,9 @@ mod tests {
             h.click_at(hex.center());
             h.shortcut(Shortcut::command('a'));
             h.type_text("#386ca2");
+            assert!(!h.app.dirty());
+            h.key(cpui::Key::Escape);
+            h.click(Role::Button, "Apply to all pages");
             assert_eq!(
                 h.app.project.as_ref().unwrap().manifest["display"]["default screen color"],
                 "0x386ca2"
@@ -1297,6 +1334,10 @@ mod tests {
                 h.app.project.as_ref().unwrap().manifest["display"]
                     .get("default screen color")
                     .is_none()
+            );
+            assert_eq!(
+                h.app.project.as_ref().unwrap().screens[1].data["screen color"],
+                "0x123456"
             );
             h.app.undo(true);
             h.app.new_page("Blank", None)?;
@@ -1312,8 +1353,8 @@ mod tests {
                 default_screen_color(&saved.manifest["display"])?,
                 "0x386ca2"
             );
-            assert_eq!(saved.screens[0].data["screen color"], "0xffffff");
-            for page in &saved.screens[1..] {
+            assert_eq!(saved.manifest["display"]["lock canvas size"], true);
+            for page in &saved.screens {
                 assert_eq!(page.data["screen color"], "0x386ca2");
             }
             let out = dir.path().join("export");

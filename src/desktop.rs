@@ -147,6 +147,7 @@ pub struct Studio {
     asset_draft: Option<Value>,
     lang_draft: Option<String>,
     manifest_draft: Option<String>,
+    page_color_draft: Option<Value>,
 }
 
 fn editor_themes(accent: AccentColor) -> (Theme, Theme) {
@@ -261,6 +262,7 @@ impl Studio {
             asset_draft: None,
             lang_draft: None,
             manifest_draft: None,
+            page_color_draft: None,
         }
     }
     fn open_at_startup(&mut self, initial: Option<PathBuf>) {
@@ -294,6 +296,7 @@ impl Studio {
         self.asset_draft = None;
         self.lang_draft = None;
         self.manifest_draft = None;
+        self.page_color_draft = None;
     }
     fn record(&mut self) {
         if let Some(p) = &mut self.project {
