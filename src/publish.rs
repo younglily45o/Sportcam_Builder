@@ -152,11 +152,25 @@ fn prepare_overlay(
 
 pub(crate) struct Pending {
     pub(crate) target: PathBuf,
-    pub(crate) temp: TempPath,
+    pub(crate) temp: Option<TempPath>,
     backup: Option<TempPath>,
 }
 
 impl Pending {
+    pub(crate) fn remove(target: PathBuf) -> Result<Self> {
+        let mut backup = NamedTempFile::new_in(target.parent().context("missing file parent")?)?;
+        let mut original = File::open(&target)?;
+        io::copy(&mut original, backup.as_file_mut())?;
+        backup
+            .as_file()
+            .set_permissions(original.metadata()?.permissions())?;
+        Ok(Self {
+            target,
+            temp: None,
+            backup: Some(backup.into_temp_path()),
+        })
+    }
+
     pub(crate) fn new(
         target: PathBuf,
         replace: bool,
@@ -189,7 +203,7 @@ impl Pending {
         };
         Ok(Self {
             target,
-            temp: temp.into_temp_path(),
+            temp: Some(temp.into_temp_path()),
             backup,
         })
     }
@@ -206,12 +220,16 @@ pub(crate) fn commit(writes: Vec<Pending>, finalize: impl FnOnce() -> Result<()>
             backup,
         } in writes
         {
-            if backup.is_some() {
-                temp.persist(&target)
+            if let Some(temp) = temp {
+                if backup.is_some() {
+                    temp.persist(&target)
+                } else {
+                    temp.persist_noclobber(&target)
+                }
+                .with_context(|| format!("save {}", target.display()))?;
             } else {
-                temp.persist_noclobber(&target)
+                fs::remove_file(&target).with_context(|| format!("remove {}", target.display()))?;
             }
-            .with_context(|| format!("save {}", target.display()))?;
             completed.push((target, backup));
         }
         finalize()

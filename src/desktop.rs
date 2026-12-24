@@ -139,6 +139,8 @@ pub struct Studio {
     show_styles: bool,
     as_child: bool,
     remove_screen: bool,
+    delete_screen: Option<String>,
+    restore_pages: Option<(Vec<String>, usize)>,
     raw: Option<(usize, Option<Vec<usize>>, String)>,
     language_index: usize,
     search: String,
@@ -255,6 +257,8 @@ impl Studio {
             show_styles: false,
             as_child: false,
             remove_screen: false,
+            delete_screen: None,
+            restore_pages: None,
             raw: None,
             language_index: 0,
             search: String::new(),
@@ -958,6 +962,83 @@ impl Studio {
                 ui.close_dialog(key);
             }
         }
+        if let Some((paths, selected)) = &mut self.restore_pages {
+            let key = "restore-page";
+            ui.open_dialog(key);
+            let (restore, cancel) = ui
+                .dialog(key)
+                .title(tr("Restore removed page"))
+                .children(|ui| {
+                    if paths.is_empty() {
+                        ui.text(tr("No retained page files found."));
+                        return (false, ui.button(tr("Close")).clicked());
+                    }
+                    let choices: Vec<_> = paths
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| (i, p.as_str()))
+                        .collect();
+                    ui.select(selected, &choices)
+                        .w_fill()
+                        .aria_label(tr("Page file"));
+                    dialog_buttons(ui, "Restore page")
+                })
+                .unwrap_or_default();
+            if restore {
+                let path = paths[*selected].clone();
+                if let Some(p) = &mut self.project {
+                    match p.restore_screen(&path) {
+                        Ok(index) => {
+                            self.screen = index;
+                            self.clear_selection();
+                            self.canvas = Canvas::default();
+                            self.record();
+                            self.tell(tr("Page restored"));
+                            self.restore_pages = None;
+                            ui.close_dialog(key);
+                        }
+                        Err(e) => {
+                            self.restore_pages = None;
+                            ui.close_dialog(key);
+                            self.fail(e);
+                        }
+                    }
+                }
+            } else if cancel || ui.dialog_dismissed(key) {
+                self.restore_pages = None;
+                ui.close_dialog(key);
+            }
+        }
+        if let Some(path) = self.delete_screen.clone() {
+            let key = "delete-page-permanently";
+            ui.open_dialog(key);
+            let (confirm, cancel) = ui.dialog(key).title(tr("Permanently delete page?")).children(|ui| {
+                ui.text(&path);
+                ui.text(tr("The page and its widgets will be deleted from the saved project immediately. This cannot be undone."));
+                dialog_buttons(ui, "Confirm deletion")
+            }).unwrap_or_default();
+            if confirm || cancel || ui.dialog_dismissed(key) {
+                self.delete_screen = None;
+                ui.close_dialog(key);
+            }
+            if confirm && let Some(p) = &mut self.project {
+                match p.delete_screen(&path) {
+                    Ok(()) => {
+                        for revision in &mut self.history {
+                            revision.screens.retain(|s| s.path != path);
+                            if let Some(list) = revision.manifest["screens"].as_array_mut() {
+                                list.retain(|s| s.as_str() != Some(&path));
+                            }
+                        }
+                        self.screen = self.screen.min(p.screens.len().saturating_sub(1));
+                        self.clear_selection();
+                        self.canvas = Canvas::default();
+                        self.tell(tr("Page deleted"));
+                    }
+                    Err(error) => self.fail(error),
+                }
+            }
+        }
         if self.remove_screen {
             let key = "remove-screen";
             ui.open_dialog(key);
@@ -1128,6 +1209,8 @@ impl Studio {
         self.pending.is_some()
             || self.new_dialog
             || self.choosing_save_format
+            || self.restore_pages.is_some()
+            || self.delete_screen.is_some()
             || self.remove_screen
             || self.new_screen.is_some()
             || self.raw.is_some()

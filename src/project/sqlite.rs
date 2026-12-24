@@ -194,11 +194,19 @@ impl Database {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         self.check_revision(&tx)?;
         for item in &writes {
-            tx.execute(
-                "INSERT INTO files(path,data) VALUES(?1,?2)
-                ON CONFLICT(path) DO UPDATE SET data=excluded.data",
-                params![key(item.target.strip_prefix(root)?)?, fs::read(&item.temp)?],
-            )?;
+            let path = key(item.target.strip_prefix(root)?)?;
+            if let Some(temp) = &item.temp {
+                tx.execute(
+                    "INSERT INTO files(path,data) VALUES(?1,?2)
+                    ON CONFLICT(path) DO UPDATE SET data=excluded.data",
+                    params![path, fs::read(temp)?],
+                )?;
+            } else {
+                ensure!(
+                    tx.execute("DELETE FROM files WHERE path=?1", [path])? == 1,
+                    "Missing page in SQLite project"
+                );
+            }
         }
         let (_, revision) = metadata(&tx)?;
         // A failed database commit rolls back the private working files as well.

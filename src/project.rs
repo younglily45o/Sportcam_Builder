@@ -700,6 +700,166 @@ impl Project {
         Ok(())
     }
 
+    /// Find retained page files in the working directory (also used by SQLite).
+    pub fn recoverable_screens(&self) -> Result<Vec<String>> {
+        let mut registered = HashSet::new();
+        for screen in &self.screens {
+            registered.insert(checked_doc_path(&self.root, &screen.path, "lvglscr")?);
+        }
+        let mut shared = false;
+        for entry in fs::read_dir(&self.root)? {
+            let path = entry?.path();
+            if extension_is(&path, "lvglp") && path != self.working_manifest() {
+                shared = true;
+                file_type(&path)?;
+                for page in screen_names(&read_document(&path)?.value)? {
+                    registered.insert(checked_doc_path(&self.root, page, "lvglscr")?);
+                }
+            }
+        }
+        let prefixes: Vec<_> = [
+            self.manifest_file.file_stem().and_then(OsStr::to_str),
+            self.manifest["project"]["name"].as_str(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|name| format!("{}.", name.to_lowercase()))
+        .collect();
+        let mut pages = Vec::new();
+        let mut dirs = vec![self.root.clone()];
+        while let Some(dir) = dirs.pop() {
+            let entries = fs::read_dir(&dir)?.collect::<io::Result<Vec<_>>>()?;
+            if dir != self.root && entries.iter().any(|e| extension_is(&e.path(), "lvglp")) {
+                continue;
+            }
+            for entry in entries {
+                let path = entry.path();
+                let ty = entry.file_type()?;
+                if ty.is_dir()
+                    && !entry.file_name().to_string_lossy().starts_with('.')
+                    && file_type(&path).is_ok()
+                {
+                    dirs.push(path);
+                } else if ty.is_file() && extension_is(&path, "lvglscr") && file_type(&path).is_ok()
+                {
+                    let rel = path.strip_prefix(&self.root)?;
+                    if !registered.contains(rel)
+                        && (!shared
+                            || self.originals.contains_key(rel)
+                            || prefixes.iter().any(|p| {
+                                entry
+                                    .file_name()
+                                    .to_string_lossy()
+                                    .to_lowercase()
+                                    .starts_with(p)
+                            }))
+                    {
+                        pages.push(path_text(rel)?.replace('\\', "/"));
+                    }
+                }
+            }
+        }
+        pages.sort();
+        Ok(pages)
+    }
+
+    pub fn restore_screen(&mut self, path: &str) -> Result<usize> {
+        let _lock = publish::lock(&self.root)?;
+        if let Some(db) = &self.database {
+            db.check_source()?;
+        }
+        ensure!(
+            self.recoverable_screens()?.iter().any(|p| p == path),
+            "Page is no longer available: {path}"
+        );
+        let rel = checked_doc_path(&self.root, path, "lvglscr")?;
+        let doc = read_document(&self.root.join(&rel))?;
+        let name = doc.value["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("Missing page name")?;
+        ensure!(doc.value["widgets"].is_array(), "Missing page widgets");
+        ensure!(
+            !self.screens.iter().any(|s| s.data["name"]
+                .as_str()
+                .is_some_and(|existing| existing.eq_ignore_ascii_case(name))),
+            "A page named {name} already exists"
+        );
+        let index = self.screens.len();
+        self.screens.push(Screen {
+            path: path.into(),
+            data: doc.value.clone(),
+        });
+        // Register the original bytes so Save preserves the file and detects later edits.
+        self.originals.insert(rel, doc);
+        Ok(index)
+    }
+
+    /// Delete just this page from the saved project and from the working model.
+    pub fn delete_screen(&mut self, name: &str) -> Result<()> {
+        let index = self
+            .screens
+            .iter()
+            .position(|s| s.path == name)
+            .context("Unknown page")?;
+        let _lock = publish::lock(&self.root)?;
+        let rel = checked_doc_path(&self.root, name, "lvglscr")?;
+        if let Some(old) = self.originals.get(&rel) {
+            let manifest = &self.originals[&self.manifest_file];
+            let docs = BTreeMap::from([
+                (self.manifest_file.clone(), &manifest.value),
+                (rel.clone(), &old.value),
+            ]);
+            self.check_originals(&docs)?;
+            if self.database.is_none() {
+                for entry in fs::read_dir(&self.root)? {
+                    let path = entry?.path();
+                    if extension_is(&path, "lvglp") && path != self.working_manifest() {
+                        let other = read_document(&path)?;
+                        for page in screen_names(&other.value)? {
+                            ensure!(
+                                checked_doc_path(&self.root, page, "lvglscr")? != rel,
+                                "Page is also used by {}",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+            }
+            let mut saved = manifest.value.clone();
+            let mut writes = vec![Pending::remove(self.root.join(&rel))?];
+            let mut updated = None;
+            if let Some(list) = saved["screens"].as_array_mut() {
+                list.retain(|s| s.as_str() != Some(name));
+            }
+            if saved != manifest.value {
+                let bytes = json_bytes(&saved)?;
+                writes.push(Pending::new(self.working_manifest(), true, |f| {
+                    Ok(f.write_all(&bytes)?)
+                })?);
+                updated = Some(Original {
+                    value: saved,
+                    bytes,
+                });
+            }
+            self.check_originals(&docs)?;
+            if let Some(db) = &mut self.database {
+                db.save(&self.root, writes)?;
+            } else {
+                commit(writes, || Ok(()))?;
+            }
+            if let Some(updated) = updated {
+                self.originals.insert(self.manifest_file.clone(), updated);
+            }
+            self.originals.remove(&rel);
+        }
+        self.screens.remove(index);
+        if let Some(list) = self.manifest["screens"].as_array_mut() {
+            list.retain(|s| s.as_str() != Some(name));
+        }
+        Ok(())
+    }
+
     pub fn save(&mut self) -> Result<()> {
         let manifest = self.manifest_to_save()?;
         let documents = self.documents(&manifest)?;
@@ -1081,6 +1241,102 @@ mod tests {
         fs::write(dir.join("fonts/LICENSE"), b"license")?;
         fs::write(dir.join("language_table/source.xlsx"), b"source sheet")?;
         Ok((temp, dir.join("Camera.lvglp")))
+    }
+
+    #[test]
+    fn removed_screen_can_be_restored_after_reopening_without_rewriting_its_file() -> Result<()> {
+        for sqlite in [false, true] {
+            let (temp, native) = fixture()?;
+            let mut project = Project::open(&native)?;
+            if sqlite {
+                project.save_as(&temp.path().join("camera.sqlite"))?;
+            }
+            let page = project.screens.remove(0);
+            project.save()?;
+            let mut project = Project::open(&project.manifest_path)?;
+            assert!(project.recoverable_screens()?.contains(&page.path));
+            assert_eq!(project.restore_screen(&page.path)?, 0);
+            assert_eq!(project.screens[0].data, page.data);
+            assert!(project.restore_screen(&page.path).is_err());
+            project.save()?;
+            let mut reopened = Project::open(&project.manifest_path)?;
+            assert_eq!(reopened.screens[0].data, page.data);
+            assert_eq!(fs::read(reopened.root.join(&page.path))?, SCREEN);
+            reopened.delete_screen(&page.path)?;
+            assert!(!reopened.recoverable_screens()?.contains(&page.path));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restore_skips_other_projects_and_rejects_invalid_or_conflicting_pages() -> Result<()> {
+        let (_temp, path) = fixture()?;
+        let mut project = Project::open(&path)?;
+        let root = &project.root;
+        fs::copy(
+            root.join("Camera.Preview.lvglscr"),
+            root.join("Camera.Duplicate.lvglscr"),
+        )?;
+        fs::write(
+            root.join("Other.lvglp"),
+            br#"{"screens":["Camera.Shared.lvglscr"]}"#,
+        )?;
+        fs::write(root.join("Camera.Shared.lvglscr"), SCREEN)?;
+        assert!(
+            !project
+                .recoverable_screens()?
+                .contains(&"Camera.Shared.lvglscr".to_string())
+        );
+        assert!(project.restore_screen("Camera.Duplicate.lvglscr").is_err());
+        assert!(project.restore_screen("Camera.Retired.lvglscr").is_err());
+        assert!(project.restore_screen("../Camera.Preview.lvglscr").is_err());
+        assert_eq!(project.screens.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn permanent_deletion_removes_only_the_page_in_both_formats() -> Result<()> {
+        for sqlite in [false, true] {
+            let (temp, path) = fixture()?;
+            let mut project = Project::open(&path)?;
+            if sqlite {
+                project.save_as(&temp.path().join("camera.sqlite"))?;
+            }
+            project.manifest["project"]["name"] = json!("Unsaved name");
+            let page = project.screens[0].path.clone();
+            project.delete_screen(&page)?;
+            assert!(project.screens.is_empty());
+            assert_eq!(project.manifest["project"]["name"], "Unsaved name");
+            let reopened = Project::open(&project.manifest_path)?;
+            assert!(reopened.screens.is_empty());
+            assert_ne!(reopened.manifest["project"]["name"], "Unsaved name");
+            assert!(!reopened.root.join(&page).exists());
+            assert!(reopened.root.join("Camera.Retired.lvglscr").exists());
+            project.save_as(&temp.path().join("copy/Camera.lvglp"))?;
+            assert!(!project.root.join(&page).exists());
+            assert!(project.root.join("Camera.Retired.lvglscr").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_page_deletion_keeps_the_page_and_project_intact() -> Result<()> {
+        let (temp, path) = fixture()?;
+        let mut project = Project::open(&path)?;
+        let page = project.screens[0].path.clone();
+        let other = project.root.join("Other.lvglp");
+        fs::copy(&path, &other)?;
+        assert!(project.delete_screen(&page).is_err());
+        assert_eq!(fs::read(project.root.join(&page))?, SCREEN);
+        fs::remove_file(other)?;
+        project.save_as(&temp.path().join("camera.sqlite"))?;
+        let db = rusqlite::Connection::open(&project.manifest_path)?;
+        db.execute_batch("CREATE TRIGGER prevent_manifest_update BEFORE UPDATE ON files WHEN NEW.path LIKE '%.lvglp' BEGIN SELECT RAISE(ABORT, 'busy'); END;")?;
+        assert!(project.delete_screen(&page).is_err());
+        assert_eq!(project.screens.len(), 1);
+        assert_eq!(fs::read(project.root.join(&page))?, SCREEN);
+        assert_eq!(Project::open(&project.manifest_path)?.screens.len(), 1);
+        Ok(())
     }
 
     #[test]

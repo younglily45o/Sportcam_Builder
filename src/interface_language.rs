@@ -44,6 +44,20 @@ fn chinese(english: &str) -> &str {
         "Change page color" => "更改页面颜色",
         "Apply to all pages" => "应用到所有页面",
         "Lock canvas size" => "锁定画布大小",
+        "Permanently delete page…" => "彻底删除页面…",
+        "Permanently delete page?" => "彻底删除页面？",
+        "The page and its widgets will be deleted from the saved project immediately. This cannot be undone." => {
+            "将立即从已保存的工程中删除此页面及其控件，此操作无法撤销。"
+        }
+        "Confirm deletion" => "确认删除",
+        "Restore removed page…" => "恢复已移除的页面…",
+        "Restore removed page" => "恢复已移除的页面",
+        "Restore page" => "恢复页面",
+        "Page file" => "页面文件",
+        "Close" => "关闭",
+        "Page restored" => "页面已恢复",
+        "No retained page files found." => "没有找到可恢复的页面文件。",
+        "Page deleted" => "页面已删除",
         "Display & project" => "显示与工程",
         "Back" => "返回",
         "Appearance" => "外观",

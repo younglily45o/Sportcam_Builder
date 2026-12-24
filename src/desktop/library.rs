@@ -998,6 +998,37 @@ impl Studio {
                     }
                 });
             }
+            if !p.screens.is_empty() {
+                let pages: Vec<_> = p
+                    .screens
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (i, s.data["name"].as_str().unwrap_or(&s.path)))
+                    .collect();
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text(tr("Current screen"));
+                    if ui
+                        .select(&mut self.screen, &pages)
+                        .aria_label(tr("Current screen"))
+                        .changed()
+                    {
+                        self.selection = None;
+                        self.raw = None;
+                        self.open_layers = BTreeSet::from([vec![]]);
+                    }
+                    if ui.button(tr("Permanently delete page…")).clicked()
+                        && let Some(screen) = p.screens.get(self.screen)
+                    {
+                        self.delete_screen = Some(screen.path.clone());
+                    }
+                });
+            }
+            if ui.button(tr("Restore removed page…")).clicked() {
+                match p.recoverable_screens() {
+                    Ok(paths) => self.restore_pages = Some((paths, 0)),
+                    Err(error) => err = Some(error),
+                }
+            }
             ui.separator();
             super::panel_heading(ui, IconName::Monitor, "Display");
             let mut locked = p.manifest["display"]["lock canvas size"] == true;
@@ -1383,6 +1414,54 @@ mod tests {
                 .unwrap(),
             "changed"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn settings_can_restore_the_only_removed_page_and_undo() -> Result<()> {
+        let (_dir, mut h) = open_panel(Page::Design)?;
+        let project = h.app.project.as_mut().unwrap();
+        let page = project.screens.remove(0);
+        h.app.record();
+        assert!(h.app.save(None));
+        h.click(Role::Button, "Settings");
+        h.click(Role::RadioButton, "Display & project");
+        h.click(Role::Button, "Restore removed page…");
+        h.click(Role::Button, "Cancel");
+        assert!(h.app.project.as_ref().unwrap().screens.is_empty());
+        h.click(Role::Button, "Restore removed page…");
+        h.click(Role::Button, "Restore page");
+        assert_eq!(h.app.project.as_ref().unwrap().screens[0].data, page.data);
+        h.app.undo(false);
+        assert!(h.app.project.as_ref().unwrap().screens.is_empty());
+        h.app.undo(true);
+        assert!(h.app.save(None));
+        let reopened = Project::open(&h.app.project.as_ref().unwrap().manifest_path)?;
+        assert_eq!(reopened.screens[0].path, page.path);
+        Ok(())
+    }
+
+    #[test]
+    fn permanently_delete_selected_page_requires_confirmation_and_survives_undo() -> Result<()> {
+        let (_dir, mut h) = open_panel(Page::Design)?;
+        h.app.new_page("Second", None)?;
+        assert!(h.app.save(None));
+        let project = h.app.project.as_ref().unwrap();
+        let path = project.manifest_path.clone();
+        let page = project.screens[1].path.clone();
+        h.click(Role::Button, "Settings");
+        h.click(Role::RadioButton, "Display & project");
+        h.click(Role::Button, "Permanently delete page…");
+        h.click(Role::Button, "Cancel");
+        assert_eq!(Project::open(&path)?.screens.len(), 2);
+        h.click(Role::Button, "Permanently delete page…");
+        h.click(Role::Button, "Confirm deletion");
+        let remaining = Project::open(&path)?.screens;
+        assert_eq!(remaining.len(), 1);
+        assert!(!path.parent().unwrap().join(page).exists());
+        h.app.undo(false);
+        h.app.undo(true);
+        assert_eq!(h.app.project.as_ref().unwrap().screens.len(), 1);
         Ok(())
     }
 
