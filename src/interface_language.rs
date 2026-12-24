@@ -117,6 +117,7 @@ fn chinese(english: &str) -> &str {
         "outline color" => "轮廓颜色",
         "heading" => "分组标题",
         "detail" => "子页面文字",
+        "All" => "全部",
         "directions" => "允许滑动的方向",
         "before title" => "位于标题前",
         "toolbar" => "工具栏按钮",

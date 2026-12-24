@@ -322,6 +322,38 @@ fn edit_field(ui: &mut Ui<'_>, key: &str, v: &mut Value, modern_widget: bool) ->
                 });
             changed
         }
+        Value::String(value) if key == "directions" => {
+            // The project stores a mask as pipe-separated LVGL direction names.
+            const DIRECTIONS: [&str; 16] = [
+                "All",
+                "None",
+                "Top",
+                "Bottom",
+                "Left",
+                "Right",
+                "Top|Bottom",
+                "Left|Right",
+                "Top|Left",
+                "Top|Right",
+                "Bottom|Left",
+                "Bottom|Right",
+                "Top|Bottom|Left",
+                "Top|Bottom|Right",
+                "Top|Left|Right",
+                "Bottom|Left|Right",
+            ];
+            let labels =
+                DIRECTIONS.map(|mask| mask.split('|').map(tr).collect::<Vec<_>>().join(" + "));
+            select_choices(
+                ui,
+                key,
+                value,
+                DIRECTIONS
+                    .into_iter()
+                    .zip(labels.iter().map(String::as_str))
+                    .collect(),
+            )
+        }
         value => row(ui, key, |ui| scalar(ui, key, value)),
     })
 }
@@ -1348,4 +1380,33 @@ pub(super) fn media_properties(
             .muted();
     }
     Ok(changed)
+}
+
+#[cfg(test)]
+mod tile_direction_tests {
+    use super::*;
+    use cpui_test::{Harness, Role, Setup};
+
+    struct Tile(Value);
+    impl cpui::App for Tile {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            edit_field(ui, "tiles", &mut self.0, true);
+        }
+    }
+
+    #[test]
+    fn nested_tile_direction_picker_edits_a_combined_mask() {
+        let mut h = Harness::with(
+            Setup::new().size(680, 800),
+            Tile(json!([
+                {"x":0, "y":0, "directions":"Top|Right"}
+            ])),
+        );
+        h.click(Role::Button, "tiles (1)");
+        h.click(Role::Button, "[0]");
+        h.click(Role::ComboBox, "directions");
+        h.settle();
+        h.click(Role::ListBoxOption, "Left + Right");
+        assert_eq!(h.app.0[0]["directions"], "Left|Right");
+    }
 }
