@@ -1,5 +1,5 @@
 use super::*;
-use cpui::{Color, FileDialog, FileDialogOutcome, Rect, TableColumn, Ui};
+use cpui::{Color, FileDialog, FileDialogOutcome, Rect, Sort, TableColumn, Ui};
 use sportcam_builder::interface_language::translator;
 use sportcam_builder::{
     language, palette,
@@ -56,8 +56,57 @@ fn register_resource(project: &mut Project, file: &Path, image: bool) -> Result<
     Ok(Some(entries.len() - 1))
 }
 
+#[derive(Default)]
+pub(super) struct ResourceOrder {
+    sort: Option<Sort>,
+    cached: Option<(u64, usize, Option<Sort>)>,
+    indices: Vec<usize>,
+    visible_position: Vec<usize>,
+}
+
+impl ResourceOrder {
+    fn refresh(&mut self, entries: &[Value], image: bool, revision: u64) {
+        let key = (revision, entries.len(), self.sort);
+        if self.cached == Some(key) {
+            return;
+        }
+        self.indices.clear();
+        self.indices.extend(0..entries.len());
+        if let Some(sort) = self.sort {
+            let field = match (image, sort.column) {
+                (true, 1) | (false, 0) => "name",
+                (true, 2) => "filename",
+                (false, 1) => "file path",
+                (true, 3) => "colorFormat",
+                _ => "size",
+            };
+            if field == "size" {
+                let size = |i: usize| (entries[i]["size"].as_u64(), entries[i]["bpp"].as_u64());
+                self.indices
+                    .sort_by(|&a, &b| sort.order(size(a).cmp(&size(b))));
+            } else {
+                let text = |i: usize| {
+                    entries[i][field]
+                        .as_str()
+                        .unwrap_or("")
+                        .chars()
+                        .flat_map(char::to_lowercase)
+                };
+                self.indices
+                    .sort_by(|&a, &b| sort.order(text(a).cmp(text(b))));
+            }
+        }
+        self.visible_position.resize(entries.len(), 0);
+        for (row, &index) in self.indices.iter().enumerate() {
+            self.visible_position[index] = row;
+        }
+        self.cached = Some(key);
+    }
+}
+
 pub(super) struct ResourceSelection {
     lead: usize,
+    anchor: usize,
     rows: BTreeSet<usize>,
 }
 
@@ -65,6 +114,7 @@ impl ResourceSelection {
     pub(super) fn single(index: usize) -> Self {
         Self {
             lead: index,
+            anchor: index,
             rows: BTreeSet::from([index]),
         }
     }
@@ -218,30 +268,41 @@ impl Studio {
             ui.separator();
             if let Some(entries) = p.manifest[key].as_array() {
                 let mut columns = vec![
-                    TableColumn::new(tr("Resource")).w(230),
-                    TableColumn::new(tr("Project path")).w_fill(),
+                    TableColumn::new(tr("Resource")).w(230).sortable(),
+                    TableColumn::new(tr("Project path")).w_fill().sortable(),
                     TableColumn::new(tr(if is_image {
                         "Color format"
                     } else {
                         "Size / bpp"
                     }))
-                    .w(195),
+                    .w(195)
+                    .sortable(),
                 ];
                 if is_image {
                     columns.insert(0, TableColumn::new(tr("Preview")).w(88));
                 }
-                let mut selected = (!entries.is_empty()).then_some(self.asset_selection.lead);
-                ui.key((&p.manifest_path, key, entries.len()), |ui| {
-                    let table = ui.table(&columns, entries.len());
+                let order = &mut self.resource_orders[self.asset_kind];
+                let revision = self.history.get(self.current).map_or(0, |r| r.id);
+                order.refresh(entries, is_image, revision);
+                let indices = &order.indices;
+                // CPUI selects visible row numbers. The editor keeps manifest indices.
+                let selection = &mut self.asset_selection;
+                let mut selected = order.visible_position.get(selection.lead).copied();
+                let mut visible_rows: BTreeSet<_> = selection
+                    .rows
+                    .iter()
+                    .filter_map(|&i| order.visible_position.get(i).copied())
+                    .collect();
+                let before_sort = order.sort;
+                let response = ui.key((&p.manifest_path, key, entries.len()), |ui| {
+                    let table = ui.table(&columns, entries.len()).sort(&mut order.sort);
                     let table = if is_image {
-                        table
-                            .row_height(50)
-                            .selection(&mut self.asset_selection.rows)
+                        table.row_height(50).selection(&mut visible_rows)
                     } else {
                         table
                     };
                     table.h_fill().selected(&mut selected).show(|row, i| {
-                        let entry = &entries[i];
+                        let entry = &entries[indices[i]];
                         let name = entry["name"].as_str().unwrap_or("?");
                         let path = entry[file_key].as_str().unwrap_or("");
                         if is_image {
@@ -281,15 +342,31 @@ impl Studio {
                             row.text(format_args!("{} px / {} bpp", entry["size"], entry["bpp"]));
                         }
                         row.tooltip(format_args!("{name} · {path}"));
-                    });
+                    })
                 });
-                if let Some(i) = selected
-                    && i != self.asset_selection.lead
+                if response.sort_changed() && order.sort.is_none() {
+                    order.sort = before_sort.map(|s| Sort::ascending(s.column));
+                }
+                if response.changed()
+                    && let Some(row) = selected
                 {
+                    let index = indices[row];
                     if is_image {
-                        self.asset_selection.lead = i;
+                        if ui.input().shift
+                            && !ui.input().command
+                            && let Some(&anchor) = order.visible_position.get(selection.anchor)
+                        {
+                            selection.rows = indices[anchor.min(row)..=anchor.max(row)]
+                                .iter()
+                                .copied()
+                                .collect();
+                        } else {
+                            selection.rows = visible_rows.iter().map(|&i| indices[i]).collect();
+                            selection.anchor = index;
+                        }
+                        selection.lead = index;
                     } else {
-                        self.asset_selection = ResourceSelection::single(i);
+                        *selection = ResourceSelection::single(index);
                     }
                     self.asset_draft = None;
                 }
@@ -1185,6 +1262,12 @@ mod tests {
             h.ctx.input.command = false;
         };
         click(&mut h, "d", false, false);
+        h.click(Role::ColumnHeader, "Resource");
+        h.click(Role::ColumnHeader, "Resource");
+        h.settle();
+        assert_eq!(h.app.resource_orders[0].indices, [5, 4, 3, 2, 1, 0]);
+        assert_eq!(h.app.asset_selection.rows, BTreeSet::from([3]));
+        assert!(!h.app.dirty());
         click(&mut h, "b", true, false);
         assert_eq!(h.app.asset_selection.rows, BTreeSet::from([1, 2, 3]));
         click(&mut h, "f", false, true);
@@ -1216,6 +1299,30 @@ mod tests {
         assert!(h.app.asset_selection.rows.is_empty());
         h.click(Role::Button, "Unregister");
         assert_eq!(h.app.current, revision);
+        Ok(())
+    }
+
+    #[test]
+    fn font_headers_sort_paths_names_and_numeric_size_then_depth() -> Result<()> {
+        let (_dir, mut h) = open_panel(Page::Resources)?;
+        h.app.project.as_mut().unwrap().manifest["fonts"] = json!([
+            {"name":"Gamma","file path":"a.ttf","size":24,"bpp":1},
+            {"name":"beta","file path":"c.ttf","size":8,"bpp":4},
+            {"name":"Alpha","file path":"b.ttf","size":8,"bpp":2}
+        ]);
+        h.app.record();
+        h.click(Role::RadioButton, "Fonts");
+        for (label, expected) in [
+            ("Resource", [2, 1, 0]),
+            ("Project path", [0, 2, 1]),
+            ("Size / bpp", [2, 1, 0]),
+            ("Size / bpp", [0, 1, 2]),
+            ("Size / bpp", [2, 1, 0]),
+        ] {
+            h.click(Role::ColumnHeader, label);
+            h.settle();
+            assert_eq!(h.app.resource_orders[1].indices, expected);
+        }
         Ok(())
     }
 
