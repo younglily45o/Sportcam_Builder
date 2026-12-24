@@ -573,7 +573,9 @@ impl Canvas {
                 self.pan_start = None;
             }
             let pinch = ui.pinch_on(&response);
-            if response.hovered() || pinch.is_some() {
+            if (response.hovered() && !self.preview.as_ref().is_some_and(Preview::dropdown_open))
+                || pinch.is_some()
+            {
                 let factor = pinch.map_or_else(|| (-ui.input().scroll * 0.004).exp(), |p| p.factor);
                 if factor.is_finite() && factor != 1.0 {
                     let next = (scale * factor).clamp(0.005, 8.0);
@@ -858,7 +860,19 @@ impl Canvas {
                             | "Dropdown"
                             | "Roller"
                     );
-                    draw_box(&p, rect, st, scale, opaque);
+                    if kind == "Switch" {
+                        draw_box_defaults(
+                            &p,
+                            rect,
+                            st,
+                            scale,
+                            Color::hex(0x494949),
+                            255,
+                            rect.h.min(rect.w) / 2.,
+                        );
+                    } else {
+                        draw_box(&p, rect, st, scale, opaque);
+                    }
                     let pattern = &st["Patter"];
                     if let Some(name) = pattern["pattern_image"].as_str()
                         && let Some(path) = sources
@@ -1015,6 +1029,18 @@ impl Canvas {
             Stroke::new(1.0_f32, Color::hex(0x577087)),
             Edge::Outside,
         );
+        if self.preview.is_none() {
+            for node in nodes.iter().filter(|n| controls::initially_open(n)) {
+                controls::paint_dropdown_popup(
+                    &painter,
+                    node.transform.bounds(node.rect),
+                    viewport.intersect(display),
+                    node.widget,
+                    scale,
+                    0.,
+                );
+            }
+        }
         if let Some(preview) = self.preview.as_ref() {
             preview.paint_popup(&painter, &nodes, scale, viewport.intersect(display));
         } else if let Some(path) = &self.drop_outline {
@@ -1192,17 +1218,33 @@ fn font_size(name: &str) -> f32 {
 }
 
 fn draw_box(p: &Painter, rect: Rect, style: &Value, scale: f32, opaque: bool) {
+    draw_box_defaults(
+        p,
+        rect,
+        style,
+        scale,
+        Color::hex(0x363636),
+        if opaque { 255 } else { 0 },
+        0.,
+    );
+}
+
+fn draw_box_defaults(
+    p: &Painter,
+    rect: Rect,
+    style: &Value,
+    scale: f32,
+    bg_color: Color,
+    opacity: u8,
+    default_radius: f32,
+) {
     if !rect.is_positive() {
         return;
     }
     let bg = &style["Background"];
-    let radius =
-        (number(&style["Mix"]["radius"], 0.0) * scale).clamp(0.0, rect.w.min(rect.h) / 2.0);
-    let fill = colored(
-        &bg["bg_color"],
-        Color::hex(0x363636),
-        alpha(&bg["bg_opa"], if opaque { 255 } else { 0 }),
-    );
+    let radius = (number(&style["Mix"]["radius"], default_radius / scale) * scale)
+        .clamp(0.0, rect.w.min(rect.h) / 2.0);
+    let fill = colored(&bg["bg_color"], bg_color, alpha(&bg["bg_opa"], opacity));
     if fill.a > 0.0 {
         let dir = &bg["bg_grad_dir"];
         let vertical = dir == 1 || dir == "Vertical";
@@ -1810,6 +1852,71 @@ mod tests {
         h.click(Role::Button, "Run");
         assert!(h.app.canvas.preview.as_ref().unwrap().overrides.is_empty());
         assert_eq!(h.app.project.screens[0].data, initial);
+    }
+
+    #[test]
+    fn dropdown_arrow_choices_produce_five_distinct_canvas_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut project =
+            Project::create(&dir.path().join("arrow.lvglp"), "arrow", 120, 120).unwrap();
+        project.screens[0].data["widgets"] =
+            json!([{"widget":"Dropdown","geometry":{"x":10,"y":10,"width":80,"height":24}}]);
+        let mut h = harness(project);
+        let origin = h.get(Role::Image, "Screen canvas").rect().center() - Point::splat(60.);
+        let mut images = std::collections::HashSet::new();
+        for arrow in ["None", "Up", "Down", "Left", "Right"] {
+            h.app.project.screens[0].data["widgets"][0]["arrow"] = arrow.into();
+            h.settle();
+            let snap = h.snapshot();
+            let mut pixels = Vec::new();
+            for y in 15..30 {
+                let row = (origin.y.round() as usize + y) * snap.width as usize
+                    + origin.x.round() as usize;
+                pixels.extend_from_slice(&snap.pixels[row + 72..row + 90]);
+            }
+            assert!(images.insert(pixels), "{arrow}");
+        }
+    }
+
+    #[test]
+    fn dropdown_preview_paints_and_selects_rows_in_each_direction() {
+        let dir = tempfile::tempdir().unwrap();
+        for (direction, x, y) in [
+            ("Up", 46, 43),
+            ("Down", 46, 87),
+            ("Left", 16, 75),
+            ("Right", 76, 75),
+        ] {
+            let mut project = Project::create(
+                &dir.path().join(format!("{direction}.lvglp")),
+                direction,
+                120,
+                120,
+            )
+            .unwrap();
+            project.screens[0].data["widgets"] = json!([{
+                "widget":"Dropdown","click":true,"dir":direction,"open":true,"arrow":"None",
+                "options":"A\nB","max height":32,"geometry":{"x":45,"y":50,"width":30,"height":12},
+                "styles":[{"part":64,"state":0,"Background":{"bg_color":"0xee3355"}}]
+            }]);
+            let mut h = harness(project);
+            let origin = h.get(Role::Image, "Screen canvas").rect().center() - Point::splat(60.);
+            let at = (origin.x + x as f32, origin.y + y as f32);
+            let snap = h.snapshot();
+            assert_eq!(
+                snap.pixels[at.1.round() as usize * snap.width as usize + at.0.round() as usize]
+                    & 0xffffff,
+                0xee3355,
+                "{direction}"
+            );
+            h.click(Role::Button, "Run");
+            h.click_at(at);
+            assert_eq!(
+                h.app.canvas.preview.as_ref().unwrap().overrides[&vec![0]]["selected"],
+                1,
+                "{direction}"
+            );
+        }
     }
 
     #[test]

@@ -158,7 +158,15 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
                     let radius = r.size().min_elem() * 0.4;
                     (
                         polar(r.center(), radius, 135.0 + 270.0 * t),
-                        polar(r.center(), radius - len, 135.0 + 270.0 * t),
+                        polar(
+                            r.center(),
+                            if mode == "Round Outer" {
+                                radius + len
+                            } else {
+                                radius - len
+                            },
+                            135.0 + 270.0 * t,
+                        ),
                     )
                 } else if mode.starts_with("Vertical") {
                     let y = r.bottom() - r.h * t;
@@ -179,7 +187,18 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
                         ),
                     )
                 };
-                p.line_segment([a, b], Stroke::new(scale, ink));
+                let tick = style(w, if big { 2 } else { 1 });
+                let line = &tick["Line"];
+                let width = number(&line["line_width"], 1.) * scale;
+                if width > 0. {
+                    p.line_segment(
+                        [a, b],
+                        Stroke::new(
+                            width,
+                            colored(&line["line_color"], ink, alpha(&line["line_opa"], 255)),
+                        ),
+                    );
+                }
                 if big && flag(&w["show labels"]) {
                     let min = number(&w["range"]["min"], 0.0);
                     let max = number(&w["range"]["max"], 100.0);
@@ -265,7 +284,29 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
             let rows = w["row count"].as_u64().unwrap_or(0);
             let cols = w["column count"].as_u64().unwrap_or(0);
             if rows > 0 && cols > 0 {
-                let stroke = Stroke::new(1.0, color(&style(w, 1)["Border"]["border_color"], TRACK));
+                let cell_style = style(w, 1);
+                let border = &cell_style["Border"];
+                let stroke = Stroke::new(
+                    number(&border["border_width"], 1.) * scale,
+                    colored(
+                        &border["border_color"],
+                        TRACK,
+                        alpha(&border["border_opa"], 255),
+                    ),
+                );
+                let bg = &cell_style["Background"];
+                p.rect_filled(
+                    r,
+                    0.,
+                    colored(
+                        &bg["bg_color"],
+                        TRACK,
+                        alpha(
+                            &bg["bg_opa"],
+                            if bg["bg_color"].is_string() { 255 } else { 0 },
+                        ),
+                    ),
+                );
                 p.rect_stroke(r, 0.0, stroke, Edge::Inside);
                 // Once subdivisions are smaller than a pixel, draw at pixel resolution.
                 let visible_lines = |start: f32, length: f32, count: u64, lo: f32, hi: f32| {
@@ -290,13 +331,14 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
                         width,
                         height,
                     );
-                    txt(
-                        &p.with_clip_rect(area),
-                        area.left_center() + point(4. * scale, 0.),
-                        TextAnchor::LeftCenter,
+                    controls::row_text(
+                        p,
+                        area.shrink(2. * scale),
                         string(&cell["text"]),
                         scale,
-                        ink,
+                        cell_style,
+                        st,
+                        "Left",
                     );
                 }
                 for y in visible_lines(r.y, r.h, rows, p.clip.y, p.clip.bottom()) {
@@ -342,15 +384,9 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
                         } else {
                             TRACK
                         };
-                        p.rect_filled(*cell, 0.0, bg);
-                        txt(
-                            &p.with_clip_rect(*cell),
-                            cell.center(),
-                            TextAnchor::Center,
-                            name,
-                            scale,
-                            ink,
-                        );
+                        let buttons = style(w, 66);
+                        draw_box_defaults(p, *cell, buttons, scale, bg, 255, 0.);
+                        controls::row_text(p, *cell, name, scale, buttons, st, "Center");
                     }
                 }
                 // Page children are painted by the parent-relative layout pass.
@@ -365,15 +401,24 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
                 let cell = key.shrink(scale.min(2.0));
                 let active = w["_preview_key"].as_u64() == Some(i as u64)
                     || w["focus"].as_u64() == Some(i as u64);
-                p.rect_filled(cell, 2.0 * scale, if active { ACCENT } else { TRACK });
-                let font_scale = scale.min(cell.h / 19.0);
-                txt(
-                    &p.with_clip_rect(cell),
-                    cell.center(),
-                    TextAnchor::Center,
+                let buttons = style(w, 1);
+                draw_box_defaults(
+                    p,
+                    cell,
+                    buttons,
+                    scale,
+                    if active { ACCENT } else { TRACK },
+                    255,
+                    2. * scale,
+                );
+                controls::row_text(
+                    p,
+                    cell,
                     title,
-                    font_scale,
-                    ink,
+                    scale.min(cell.h / 19.).max(0.01),
+                    buttons,
+                    st,
+                    string(&w["text align"]),
                 );
             }
         }
@@ -397,7 +442,12 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
             let source = string(&w["text"]);
             let mut ink = ink;
             let text = if source.is_empty() {
-                ink = LIGHT_GRAY;
+                let text = &style(w, 4)["Text"];
+                ink = colored(
+                    &text["text_color"],
+                    LIGHT_GRAY,
+                    alpha(&text["text_opa"], 255),
+                );
                 string(&w["placeholder"]).to_owned()
             } else if flag(&w["password mode"]) {
                 "•".repeat(source.chars().count())
@@ -625,8 +675,21 @@ fn chart(p: &Painter, r: Rect, w: &Value, scale: f32) {
             } else {
                 (r.lerp_inside(point(a, 0.0)), r.lerp_inside(point(a, 1.0)))
             };
-            p.line_segment([start, end], Stroke::new(scale * 0.75, TRACK));
+            let line = &style(w, 1)["Line"];
+            let width = number(&line["line_width"], 0.75) * scale;
+            if width > 0. {
+                p.line_segment(
+                    [start, end],
+                    Stroke::new(
+                        width,
+                        colored(&line["line_color"], TRACK, alpha(&line["line_opa"], 255)),
+                    ),
+                );
+            }
         }
+    }
+    if w["type"] == "None" {
+        return;
     }
     for series in items(&w["add series"]) {
         let Some((axis, rgb, values)) = crate::widget_catalog::chart_series(series) else {
@@ -639,7 +702,12 @@ fn chart(p: &Painter, r: Rect, w: &Value, scale: f32) {
         };
         let lo = number(&range["min"], 0.);
         let hi = number(&range["max"], 100.);
-        let ink = color(&Value::from(rgb), ACCENT);
+        let line = &style(w, 2)["Line"];
+        let ink = colored(&Value::from(rgb), ACCENT, alpha(&line["line_opa"], 255));
+        let width = number(&line["line_width"], 2.) * scale;
+        if width <= 0. {
+            continue;
+        }
         let data: Vec<f32> = values
             .split(',')
             .filter_map(|s| s.trim().parse::<f32>().ok().filter(|f| f.is_finite()))
@@ -662,10 +730,10 @@ fn chart(p: &Painter, r: Rect, w: &Value, scale: f32) {
             .collect();
         if w["type"] == "Column" {
             for x in points {
-                p.line_segment([point(x.x, r.bottom()), x], Stroke::new(scale * 2.0, ink));
+                p.line_segment([point(x.x, r.bottom()), x], Stroke::new(width, ink));
             }
         } else if points.len() >= 2 {
-            p.polyline(points, Stroke::new(scale * 2.0, ink));
+            p.polyline(points, Stroke::new(width, ink));
         }
     }
 }
@@ -732,6 +800,9 @@ pub(super) fn key_cells(r: Rect, w: &Value) -> Vec<(Rect, String)> {
 }
 
 pub(super) fn tab_cells(r: Rect, w: &Value, scale: f32) -> Vec<(Rect, &str)> {
+    if w["tab position"] == "None" {
+        return Vec::new();
+    }
     let tabs = items(&w["add tabs"]);
     let count = tabs.len().max(1) as f32;
     let h = (28.0 * scale).min(r.h);

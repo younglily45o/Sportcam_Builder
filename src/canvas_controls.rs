@@ -10,6 +10,7 @@ pub(super) struct Preview {
     focused: Option<Vec<usize>>,
     tile_drag: Option<(Vec<usize>, Point)>,
     dropdown: Option<Vec<usize>>,
+    dropdown_scroll: f32,
     pub(super) overrides: HashMap<Vec<usize>, Value>,
 }
 
@@ -29,9 +30,15 @@ pub(super) fn button_state(w: &Value, down: bool) -> String {
 }
 
 pub(super) fn state_style(w: &Value, down: bool) -> Cow<'_, Value> {
-    let base = style(w, 0);
+    part_style(w, 0, down)
+}
+
+fn part_style(w: &Value, part: u64, down: bool) -> Cow<'_, Value> {
+    let base = style(w, part);
     let name = string(&w["state"]).to_ascii_lowercase();
-    let checked = name.contains("checked") || flag(&w["checked"]);
+    let checked = name.contains("checked")
+        || flag(&w["checked"])
+        || (w["widget"] == "Switch" && flag(&w["state"]));
     let indices = [
         (1, checked),
         (5, down || name.contains("pressed")),
@@ -41,7 +48,7 @@ pub(super) fn state_style(w: &Value, down: bool) -> Cow<'_, Value> {
     for (index, _) in indices.into_iter().filter(|(_, on)| *on) {
         if let Some(overlay) = items(&w["styles"])
             .iter()
-            .find(|s| s["part"] == 0 && s["state"] == index)
+            .find(|s| s["part"] == part && s["state"] == index)
             .and_then(Value::as_object)
         {
             for (section, attrs) in overlay {
@@ -72,23 +79,79 @@ fn choose(w: &mut Value, index: usize) {
     w["selected"] = index.into();
 }
 
-fn popup_rows(rect: Rect, clip: Rect, count: usize, scale: f32) -> Vec<Rect> {
-    if count == 0 {
-        return Vec::new();
+struct Popup {
+    bounds: Rect,
+    row_height: f32,
+    max_scroll: f32,
+}
+
+impl Popup {
+    fn new(rect: Rect, clip: Rect, w: &Value, count: usize, scale: f32) -> Self {
+        let row_height = (font_size(string(&style(w, 64)["Text"]["text_font"])) + 8.) * scale;
+        let total = row_height * count as f32;
+        let limit = number(&w["max height"], clip.h / scale) * scale;
+        let mut h = total.min(limit.max(1.)).min(clip.h.max(0.));
+        let mut width = rect.w.min(clip.w.max(0.));
+        let (mut x, mut y) = (rect.x, rect.y);
+        if matches!(string(&w["dir"]), "Left" | "Right") {
+            let left = (rect.x - clip.x).max(0.);
+            let right = (clip.right() - rect.right()).max(0.);
+            let prefer_left = w["dir"] == "Left";
+            let use_left = if prefer_left {
+                left >= width || left >= right
+            } else {
+                right < width && left > right
+            };
+            width = width.min(if use_left { left } else { right });
+            x = if use_left {
+                rect.x - width
+            } else {
+                rect.right()
+            };
+        } else {
+            let above = (rect.y - clip.y).max(0.);
+            let below = (clip.bottom() - rect.bottom()).max(0.);
+            let prefer_up = w["dir"] == "Up";
+            let up = if prefer_up {
+                above >= h || above >= below
+            } else {
+                below < h && above > below
+            };
+            h = h.min(if up { above } else { below });
+            y = if up { rect.y - h } else { rect.bottom() };
+        }
+        let x = x.max(clip.x).min(clip.right() - width);
+        let y = y.max(clip.y).min(clip.bottom() - h);
+        Self {
+            bounds: sized_rect(point(x, y), point(width, h)),
+            row_height,
+            max_scroll: (total - h).max(0.),
+        }
     }
-    let h = (24.0 * scale).min(clip.h / count as f32).max(1.0);
-    let total = h * count as f32;
-    let top = if rect.bottom() + total <= clip.bottom() {
-        rect.bottom()
-    } else {
-        (rect.y - total).max(clip.y)
-    };
-    (0..count)
-        .map(|i| sized_rect(point(rect.x, top + i as f32 * h), point(rect.w, h)).intersect(clip))
-        .collect()
+
+    fn scroll(&self, offset: f32) -> f32 {
+        offset.clamp(0., self.max_scroll)
+    }
+
+    fn row(&self, index: usize, offset: f32) -> Rect {
+        sized_rect(
+            point(
+                self.bounds.x,
+                self.bounds.y + index as f32 * self.row_height - self.scroll(offset),
+            ),
+            point(self.bounds.w, self.row_height),
+        )
+    }
+}
+
+pub(super) fn initially_open(node: &Node<'_>) -> bool {
+    node.widget["widget"] == "Dropdown" && flag(&node.widget["open"])
 }
 
 impl Preview {
+    pub(super) fn dropdown_open(&self) -> bool {
+        self.dropdown.is_some()
+    }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn update(
         &mut self,
@@ -105,6 +168,11 @@ impl Preview {
             *self = Self {
                 project: project.to_owned(),
                 screen,
+                dropdown: nodes
+                    .iter()
+                    .rev()
+                    .find(|n| initially_open(n))
+                    .map(|n| n.path.clone()),
                 ..Self::default()
             };
         }
@@ -115,13 +183,21 @@ impl Preview {
             .as_ref()
             .and_then(|path| nodes.iter().find(|n| &n.path == path))
         {
-            let rows = popup_rows(
+            let count = options(node.widget).len();
+            let popup = Popup::new(
                 node.transform.bounds(node.rect),
                 clip,
-                options(node.widget).len(),
+                node.widget,
+                count,
                 scale,
             );
-            if let Some(i) = cursor.and_then(|p| rows.iter().position(|r| r.contains(p.x, p.y))) {
+            if let Some(p) = cursor.filter(|p| {
+                count > 0 && popup.bounds.is_positive() && popup.bounds.contains(p.x, p.y)
+            }) {
+                self.dropdown_scroll = popup.scroll(self.dropdown_scroll + ui.input().scroll);
+                let i = (((p.y - popup.bounds.y + self.dropdown_scroll) / popup.row_height)
+                    as usize)
+                    .min(count - 1);
                 ui.set_cursor(CursorIcon::Pointer);
                 if release {
                     choose(
@@ -274,7 +350,10 @@ impl Preview {
                         w["checked"] = (!flag(&w["checked"])).into();
                     }
                     "Switch" => w["state"] = (!flag(&w["state"])).into(),
-                    "Dropdown" => self.dropdown = Some(node.path.clone()),
+                    "Dropdown" => {
+                        self.dropdown = Some(node.path.clone());
+                        self.dropdown_scroll = 0.;
+                    }
                     "Calendar" => widgets::calendar_click(node.rect, w, p),
                     "Menu" => {
                         let y = (p.y - node.rect.y) / scale;
@@ -431,23 +510,54 @@ impl Preview {
             return;
         };
         let w = self.overrides.get(&node.path).unwrap_or(node.widget);
-        let choices = options(w);
-        let selected = selected_index(w);
-        let painter = p.with_clip_rect(clip);
-        for (i, (row, choice)) in
-            popup_rows(node.transform.bounds(node.rect), clip, choices.len(), scale)
-                .into_iter()
-                .zip(choices)
-                .enumerate()
-        {
-            let bg = if i == selected {
-                Color::hex(0x256396)
-            } else {
-                Color::hex(0x373737)
-            };
-            painter.rect_filled(row, 0.0, bg);
-            centered(&painter, row, choice, scale, WHITE);
+        paint_dropdown_popup(
+            p,
+            node.transform.bounds(node.rect),
+            clip,
+            w,
+            scale,
+            self.dropdown_scroll,
+        );
+    }
+}
+
+pub(super) fn paint_dropdown_popup(
+    p: &Painter,
+    rect: Rect,
+    clip: Rect,
+    w: &Value,
+    scale: f32,
+    offset: f32,
+) {
+    let choices = options(w);
+    let popup = Popup::new(rect, clip, w, choices.len(), scale);
+    if !popup.bounds.is_positive() {
+        return;
+    }
+    let painter = p.with_clip_rect(popup.bounds);
+    let list = style(w, 64);
+    draw_box_defaults(
+        &painter,
+        popup.bounds,
+        list,
+        scale,
+        Color::hex(0x373737),
+        255,
+        0.,
+    );
+    for (i, choice) in choices.into_iter().enumerate() {
+        let row = popup.row(i, offset);
+        if !row.intersect(popup.bounds).is_positive() {
+            continue;
         }
+        let st = if i == selected_index(w) {
+            let sel = style(w, 66);
+            draw_box_defaults(&painter, row, sel, scale, Color::hex(0x256396), 255, 0.);
+            sel
+        } else {
+            list
+        };
+        row_text(&painter, row, choice, scale, st, list, "Center");
     }
 }
 
@@ -467,16 +577,34 @@ fn commit_text(w: &mut Value, text: String) {
         .into();
 }
 
-fn centered(p: &Painter, r: Rect, text: &str, scale: f32, ink: Color) {
-    if !text.is_empty() && r.is_positive() {
-        p.with_clip_rect(r).text(
-            r.center(),
-            TextAnchor::Center,
-            text,
-            Font::ui((16.0 * scale).clamp(0.5, 512.0)),
-            ink,
-        );
+pub(super) fn row_text(
+    p: &Painter,
+    r: Rect,
+    text: &str,
+    scale: f32,
+    st: &Value,
+    base: &Value,
+    align: &str,
+) {
+    if text.is_empty() || !r.is_positive() {
+        return;
     }
+    let attr = |key: &str| st["Text"].get(key).unwrap_or(&base["Text"][key]);
+    let font = Font::ui((font_size(string(attr("text_font"))) * scale).clamp(0.5, 512.));
+    let ink = colored(attr("text_color"), WHITE, alpha(attr("text_opa"), 255));
+    let width = p.frame.borrow_mut().measure(font, text);
+    let x = match align {
+        "Left" => r.x,
+        "Right" => r.right() - width,
+        _ => r.center().x - width / 2.,
+    };
+    p.with_clip_rect(r).text(
+        point(x, r.center().y),
+        TextAnchor::LeftCenter,
+        text,
+        font,
+        ink,
+    );
 }
 
 pub(super) fn draw(
@@ -507,49 +635,89 @@ pub(super) fn draw(
                 point(mark.right() + 4.0 * scale, rect.y),
                 rect.right_bottom(),
             );
-            centered(p, label, lang.text(w, "text"), scale, color);
+            row_text(p, label, lang.text(w, "text"), scale, st, st, "Left");
         }
         "Switch" => {
             let checked = flag(&w["state"]);
             let radius = rect.h.min(rect.w) * 0.5;
-            let bg = if checked {
-                Color::hex(0x1985c4)
-            } else {
-                Color::hex(0x494949)
-            };
-            p.rect_filled(rect, radius, bg);
+            if checked {
+                draw_box_defaults(
+                    p,
+                    rect,
+                    &part_style(w, 1, false),
+                    scale,
+                    Color::hex(0x1985c4),
+                    255,
+                    radius,
+                );
+            }
             let x = if checked {
                 rect.right() - radius
             } else {
                 rect.x + radius
             };
-            p.circle_filled(
-                point(x, rect.center().y),
-                (radius - 2.0 * scale).max(0.0),
+            let knob = (radius - 2. * scale).max(0.);
+            draw_box_defaults(
+                p,
+                sized_rect(
+                    point(x - knob, rect.center().y - knob),
+                    Point::splat(2. * knob),
+                ),
+                &part_style(w, 2, false),
+                scale,
                 WHITE,
+                255,
+                knob,
             );
         }
         "Dropdown" | "Roller" => {
             let items = options(w);
             let i = selected_index(w).min(items.len().saturating_sub(1));
             if w["widget"] == "Dropdown" {
-                centered(
+                let arrow = w["arrow"].as_str().unwrap_or("Down");
+                let left = w["dir"] == "Left";
+                let inset = if arrow == "None" {
+                    0.
+                } else {
+                    (18. * scale).min(rect.w)
+                };
+                let label = sized_rect(
+                    point(if left { rect.x + inset } else { rect.x }, rect.y),
+                    point(rect.w - inset, rect.h),
+                );
+                row_text(
                     p,
-                    rect,
+                    label,
                     w["button label"]
                         .as_str()
                         .filter(|s| !s.is_empty())
                         .or_else(|| items.get(i).copied())
                         .unwrap_or(""),
                     scale,
-                    color,
+                    st,
+                    st,
+                    "Center",
                 );
-                let c = rect.right_center() - point(9.0 * scale, 0.0);
+                if arrow == "None" {
+                    return true;
+                }
+                let c = if left {
+                    rect.left_center() + point(inset / 2., 0.)
+                } else {
+                    rect.right_center() - point(inset / 2., 0.)
+                };
+                let axis = match arrow {
+                    "Left" => point(-1., 0.),
+                    "Right" => point(1., 0.),
+                    "Up" => point(0., -1.),
+                    _ => point(0., 1.),
+                };
+                let perp = point(axis.y, -axis.x);
                 p.polygon(
                     vec![
-                        c + point(-4.0, -2.0) * scale,
-                        c + point(4.0, -2.0) * scale,
-                        c + point(0.0, 3.0) * scale,
+                        c - axis * (2. * scale) - perp * (4. * scale),
+                        c - axis * (2. * scale) + perp * (4. * scale),
+                        c + axis * (3. * scale),
                     ],
                     color,
                 );
@@ -570,7 +738,15 @@ pub(super) fn draw(
                     } else {
                         idx
                     } as usize;
-                    centered(p, r, items.get(idx).copied().unwrap_or(""), scale, color);
+                    row_text(
+                        p,
+                        r,
+                        items.get(idx).copied().unwrap_or(""),
+                        scale,
+                        if row == rows / 2 { style(w, 3) } else { st },
+                        st,
+                        string(&w["align"]),
+                    );
                 }
             }
         }
