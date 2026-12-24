@@ -1075,7 +1075,7 @@ impl Studio {
                             self.new_palette
                                 .as_ref()
                                 .map(|(s, _)| s.as_str())
-                                .unwrap_or("DemoKit"),
+                                .unwrap_or("Sportcam RGB332"),
                         );
                         if ui.button(tr("Choose XMC…")).outline().clicked() {
                             self.pick(ui, Picker::Palette);

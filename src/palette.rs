@@ -53,11 +53,17 @@ pub fn parse_palette(input: &str) -> Result<Value> {
 }
 
 #[test]
-fn bundled_palette_matches_capture() {
-    let color = parse_palette(include_str!("../assets/DemoKit_Palette.xmc")).unwrap();
-    assert_eq!(color.as_array().unwrap().len(), 256);
-    assert_eq!(
-        color[0]["color"],
-        json!({"alpha":255,"red":85,"green":31,"blue":87})
-    );
+fn bundled_palette_has_all_rgb332_indices() {
+    let palette = parse_palette(include_str!("../assets/Sportcam_RGB332.xmc")).unwrap();
+    let entries = palette.as_array().unwrap();
+    assert_eq!(entries.len(), 256);
+    for (i, entry) in entries.iter().enumerate() {
+        let levels = [0, 36, 73, 109, 146, 182, 219, 255];
+        assert_eq!(
+            *entry,
+            json!({"index":i,"color":{
+                "alpha":255,"red":levels[i >> 5],"green":levels[(i >> 2) & 7],"blue":(i & 3) * 85
+            }})
+        );
+    }
 }

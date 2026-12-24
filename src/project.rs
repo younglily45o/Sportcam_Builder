@@ -465,7 +465,7 @@ impl Project {
         if options.color_depth == 8 && options.lvgl_version == LvglVersion::V7 {
             let palette = match options.palette {
                 None => {
-                    crate::palette::parse_palette(include_str!("../assets/DemoKit_Palette.xmc"))?
+                    crate::palette::parse_palette(include_str!("../assets/Sportcam_RGB332.xmc"))?
                 }
                 Some(table) => {
                     let entries = table.as_array().context("palette must be an array")?;

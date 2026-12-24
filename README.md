@@ -110,3 +110,9 @@ cargo run --locked --release
 桌面界面使用 CPUI。其版权声明与许可证见 [CPUI-LICENSE.txt](assets/CPUI-LICENSE.txt)。
 
 Lottie 桌面预览使用 rasterlottie，许可证见 [RASTERLOTTIE-LICENSE.txt](assets/RASTERLOTTIE-LICENSE.txt)。
+
+## 8 位调色板
+
+新建 LVGL 7 的 8 bpp 工程默认使用 [Sportcam RGB332](assets/Sportcam_RGB332.xmc)。它按红 3 位、绿 3 位、蓝 2 位独立生成 256 个颜色，并按 [MIT 许可证](LICENSE) 发布。Windows 安装目录内也提供这份 XMC 和许可证。
+
+打开已有工程时使用工程保存的调色板。需要匹配旧设备的颜色索引时，可在新建工程时选择自己的 `.xmc` 文件，或在「设置 → 显示与工程」中导入。导入色表时保留文件中的颜色顺序。
