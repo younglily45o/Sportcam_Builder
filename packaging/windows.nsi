@@ -24,11 +24,23 @@ BrandingText "${APP} ${VERSION}"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN "$INSTDIR\sportcam-editor.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "$(LaunchEditor)"
+; MUI's second finish-page checkbox accepts an action callback.
+!define MUI_FINISHPAGE_SHOWREADME
+!define MUI_FINISHPAGE_SHOWREADME_TEXT "$(DesktopShortcut)"
+!define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateDesktopShortcut
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE FinishOptions
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
+
+LangString LaunchEditor ${LANG_ENGLISH} "Launch Sportcam Builder"
+LangString LaunchEditor ${LANG_SIMPCHINESE} "启动 Sportcam Builder"
+LangString DesktopShortcut ${LANG_ENGLISH} "Create a desktop shortcut"
+LangString DesktopShortcut ${LANG_SIMPCHINESE} "创建桌面快捷方式"
 
 LangString Requires64 ${LANG_ENGLISH} "Sportcam Builder requires 64-bit Windows."
 LangString Requires64 ${LANG_SIMPCHINESE} "Sportcam Builder 需要 64 位 Windows。"
@@ -54,6 +66,26 @@ LangString MoveFailed ${LANG_SIMPCHINESE} "无法移除原安装。请关闭 Spo
   Delete "${Directory}\Uninstall.exe"
   RMDir "${Directory}"
 !macroend
+
+Function CreateDesktopShortcut
+  SetOutPath "$INSTDIR"
+  ClearErrors
+  CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\sportcam-editor.exe"
+  ${IfNot} ${Errors}
+    WriteRegDWORD HKCU "${APP_KEY}" "DesktopShortcut" 1
+  ${EndIf}
+FunctionEnd
+
+Function FinishOptions
+  SendMessage $mui.FinishPage.ShowReadme ${BM_GETCHECK} 0 0 $0
+  ${If} $0 == ${BST_UNCHECKED}
+    ReadRegDWORD $0 HKCU "${APP_KEY}" "DesktopShortcut"
+    ${If} $0 == 1
+      Delete "$DESKTOP\${APP}.lnk"
+      DeleteRegValue HKCU "${APP_KEY}" "DesktopShortcut"
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
 
 Function .onInit
   ${IfNot} ${RunningX64}
@@ -117,6 +149,8 @@ Section "Sportcam Builder"
   File "../docs/lvgl96-examples.md"
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
+  ; Remember an installed shortcut before the previous uninstaller removes it.
+  ReadRegDWORD $2 HKCU "${APP_KEY}" "DesktopShortcut"
   ; On relocation, retire the old version using its own file list.
   ${If} $PreviousDir != ""
   ${AndIf} $PreviousDir != $INSTDIR
@@ -132,6 +166,10 @@ Section "Sportcam Builder"
     ${EndIf}
     Delete "$PreviousDir\Uninstall.exe"
     RMDir "$PreviousDir"
+    ${If} ${Silent}
+    ${AndIf} $2 == 1
+      Call CreateDesktopShortcut
+    ${EndIf}
   ${EndIf}
   CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\sportcam-editor.exe"
   WriteRegStr HKCU "${APP_KEY}" "DisplayName" "${APP}"
@@ -149,6 +187,10 @@ Section "Uninstall"
   SetRegView 64
   ReadRegStr $PreviousDir HKCU "${APP_KEY}" "InstallLocation"
   ${If} $PreviousDir == $INSTDIR
+    ReadRegDWORD $0 HKCU "${APP_KEY}" "DesktopShortcut"
+    ${If} $0 == 1
+      Delete "$DESKTOP\${APP}.lnk"
+    ${EndIf}
     Delete "$SMPROGRAMS\${APP}.lnk"
     DeleteRegKey HKCU "${APP_KEY}"
   ${EndIf}

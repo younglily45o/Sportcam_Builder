@@ -8,7 +8,7 @@
 
 ## Windows 快速开始
 
-1. 在 Releases 的 **Assets** 中下载 `Sportcam-Builder-<版本>-windows-x64-setup.exe`，双击后在安装向导中选择目录。默认安装在 `%LOCALAPPDATA%\Programs\Sportcam Builder`，覆盖安装会带出上次选择的位置。安装完成后，从开始菜单打开 **Sportcam Builder**。早期版本提供 ZIP，可解压后运行。
+1. 在 Releases 的 **Assets** 中下载 `Sportcam-Builder-<版本>-windows-x64-setup.exe`，双击后在安装向导中选择目录。默认安装在 `%LOCALAPPDATA%\Programs\Sportcam Builder`，覆盖安装会带出上次选择的位置。在安装完成页，可以分别勾选「启动 Sportcam Builder」和「创建桌面快捷方式」，点击「完成」后生效。也可以从开始菜单打开编辑器。早期版本提供 ZIP，可解压后运行。
 2. 点击 **New** 新建工程，或点击 **Open** 打开已有的 `.sqlite` 或 `.lvglp` 工程。也可以把工程文件拖入窗口。
 3. 在 **Design → Widget box** 中拖一个控件到画布。拖动时，绿色边框标出松手后接收它的父控件。选中控件后，在 **Properties** 调整属性，在 **Styles** 设置外观。
 4. 按 `Ctrl+S` 保存。点击 **Run** 在画布中试用控件，或选择 **Export C… → Full project**，选择代码和资源的导出目录。
