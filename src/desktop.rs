@@ -1574,8 +1574,15 @@ mod tests {
             Role::CheckBox,
             "Snap to alignment guides when moving or resizing",
         );
-        let saved: Preferences = serde_json::from_slice(&fs::read(file)?)?;
+        let saved: Preferences = serde_json::from_slice(&fs::read(&file)?)?;
         assert!(!saved.canvas.limit_resize && !saved.canvas.snap_alignment);
+        assert!(saved.pin_properties_header && saved.pin_styles_header);
+        h.click(Role::CheckBox, "Pin properties header");
+        let saved: Preferences = serde_json::from_slice(&fs::read(&file)?)?;
+        assert!(!saved.pin_properties_header && saved.pin_styles_header);
+        h.click(Role::CheckBox, "Pin styles header");
+        let saved: Preferences = serde_json::from_slice(&fs::read(&file)?)?;
+        assert!(!saved.pin_properties_header && !saved.pin_styles_header);
         Ok(())
     }
 
@@ -1929,6 +1936,38 @@ mod tests {
             h.app.project.as_ref().unwrap().screens[0].data["widgets"][0]["name"],
             "label_1"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn inspector_headers_follow_their_own_scroll_preference() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut project = Project::create(&tmp.path().join("UI/Test.lvglp"), "Test", 320, 240)?;
+        let selection = editing::add(&mut project.screens[0].data, &[], "lv_slider", 240)?;
+        let mut studio = Studio::new();
+        studio.project = Some(project);
+        studio.selection = Some(selection);
+        let mut h = Harness::with(Setup::new().size(1400, 780), studio);
+        for (styles, pinned) in [(false, true), (true, false), (true, true), (false, false)] {
+            h.app.show_styles = styles;
+            h.app.preferences.pin_properties_header = if styles { !pinned } else { pinned };
+            h.app.preferences.pin_styles_header = !h.app.preferences.pin_properties_header;
+            h.settle();
+            let (role, label) = if styles {
+                (Role::ComboBox, "Style state")
+            } else {
+                (Role::RadioButton, "Properties")
+            };
+            let at = h.get(role, label).rect();
+            h.scroll_at((at.x + 10., at.y + at.h + 65.), 0., 300.);
+            h.settle();
+            assert_eq!(
+                h.find(role, label)
+                    .is_some_and(|item| (item.rect().y - at.y).abs() < 1.),
+                pinned,
+                "styles={styles}"
+            );
+        }
         Ok(())
     }
 

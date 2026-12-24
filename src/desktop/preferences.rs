@@ -40,6 +40,8 @@ pub(super) enum AccentColor {
 pub(super) struct Preferences {
     #[serde(skip)]
     pub(super) file: Option<PathBuf>,
+    pub pin_properties_header: bool,
+    pub pin_styles_header: bool,
     pub canvas: sportcam_builder::canvas::CanvasEditing,
     pub theme: InterfaceTheme,
     pub accent: AccentColor,
@@ -53,6 +55,8 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             file: None,
+            pin_properties_header: true,
+            pin_styles_header: true,
             canvas: Default::default(),
             theme: InterfaceTheme::default(),
             accent: AccentColor::default(),

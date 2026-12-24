@@ -961,6 +961,20 @@ impl Studio {
                     tr("Snap to alignment guides when moving or resizing"),
                 )
                 .changed();
+            ui.separator();
+            super::panel_heading(ui, IconName::Settings, "Inspector");
+            changed |= ui
+                .checkbox(
+                    &mut self.preferences.pin_properties_header,
+                    tr("Pin properties header"),
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut self.preferences.pin_styles_header,
+                    tr("Pin styles header"),
+                )
+                .changed();
         });
         if changed && let Err(e) = self.preferences.save() {
             self.fail(e.context("Could not save preferences"));

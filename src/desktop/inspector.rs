@@ -744,6 +744,14 @@ fn options(class: &str, key: &str) -> Option<&'static str> {
     })
 }
 
+pub(super) fn scroll_body(ui: &mut Ui<'_>, pinned: bool, body: impl FnOnce(&mut Ui<'_>)) {
+    if pinned {
+        ui.scroll().fill().gap(6).children(body);
+    } else {
+        body(ui);
+    }
+}
+
 pub(super) fn styles(
     ui: &mut Ui<'_>,
     modern: bool,
@@ -751,6 +759,8 @@ pub(super) fn styles(
     index: &mut usize,
     fonts: &Value,
     images: &Value,
+    pinned: bool,
+    footer: &mut impl FnMut(&mut Ui<'_>),
 ) -> bool {
     let tr = translator(ui);
     let class = node["class"].as_str().unwrap_or_default().to_owned();
@@ -786,9 +796,11 @@ pub(super) fn styles(
     } else if let Some(styles) = node.get_mut("styles").and_then(Value::as_array_mut) {
         styles
     } else {
+        scroll_body(ui, pinned, footer);
         return false;
     };
     if styles.is_empty() {
+        scroll_body(ui, pinned, footer);
         return false;
     }
     *index = (*index).min(styles.len() - 1);
@@ -843,103 +855,112 @@ pub(super) fn styles(
     });
     let mut add = None;
     let Some(style) = styles[*index].as_object_mut() else {
+        scroll_body(ui, pinned, footer);
         return false;
     };
     heading(ui);
     let mut changed = false;
-    let mut groups: Vec<_> = STYLE_GROUPS
-        .iter()
-        .map(|(name, _)| name.to_string())
-        .collect();
-    let special_group = if modern {
-        match class.as_str() {
-            "lv_arc" | "lv_spinner" => Some((
-                "Arc",
-                &["arc_color", "arc_width", "arc_opa", "arc_rounded"][..],
-            )),
-            "lv_scale" => Some(("Ticks", &["length"][..])),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    if let Some((name, _)) = special_group {
-        groups.push(name.into());
-    }
-    groups.extend(
-        style
+    scroll_body(ui, pinned, |ui| {
+        let mut groups: Vec<_> = STYLE_GROUPS
             .iter()
-            .filter(|(g, v)| {
-                v.is_object()
-                    && !STYLE_GROUPS.iter().any(|(name, _)| name == g)
-                    && special_group.is_none_or(|(name, _)| name != *g)
-            })
-            .map(|(g, _)| g.clone()),
-    );
-    for group in groups {
-        let mut keys: Vec<_> = STYLE_GROUPS
-            .iter()
-            .find(|(g, _)| *g == group)
-            .into_iter()
-            .flat_map(|(_, keys)| keys.iter().map(|k| k.to_string()))
+            .map(|(name, _)| name.to_string())
             .collect();
-        if let Some((_, props)) = special_group.filter(|(name, _)| name == &group) {
-            keys.extend(props.iter().map(|s| s.to_string()));
+        let special_group = if modern {
+            match class.as_str() {
+                "lv_arc" | "lv_spinner" => Some((
+                    "Arc",
+                    &["arc_color", "arc_width", "arc_opa", "arc_rounded"][..],
+                )),
+                "lv_scale" => Some(("Ticks", &["length"][..])),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some((name, _)) = special_group {
+            groups.push(name.into());
         }
-        if let Some(existing) = style.get(&group) {
-            let Some(fields) = existing.as_object() else {
-                continue;
-            };
-            for key in fields.keys() {
-                if !keys.contains(key) {
-                    keys.push(key.clone());
+        groups.extend(
+            style
+                .iter()
+                .filter(|(g, v)| {
+                    v.is_object()
+                        && !STYLE_GROUPS.iter().any(|(name, _)| name == g)
+                        && special_group.is_none_or(|(name, _)| name != *g)
+                })
+                .map(|(g, _)| g.clone()),
+        );
+        for group in groups {
+            let mut keys: Vec<_> = STYLE_GROUPS
+                .iter()
+                .find(|(g, _)| *g == group)
+                .into_iter()
+                .flat_map(|(_, keys)| keys.iter().map(|k| k.to_string()))
+                .collect();
+            if let Some((_, props)) = special_group.filter(|(name, _)| name == &group) {
+                keys.extend(props.iter().map(|s| s.to_string()));
+            }
+            if let Some(existing) = style.get(&group) {
+                let Some(fields) = existing.as_object() else {
+                    continue;
+                };
+                for key in fields.keys() {
+                    if !keys.contains(key) {
+                        keys.push(key.clone());
+                    }
                 }
             }
-        }
-        ui.key((*index, &group), |ui| {
-            ui.collapsible(tr(if group == "Patter" { "Pattern" } else { &group }))
-                .default_open(style.contains_key(&group))
-                .children(|ui| {
-                    ui.column().w_fill().gap(2).children(|ui| {
-                        for key in keys {
-                            ui.key(&key, |ui| {
-                                let value = style.get_mut(&group).and_then(|g| g.get_mut(&key));
-                                if let Some(v) = value {
-                                    let reset = row(ui, &key, |ui| {
-                                        changed |= style_editor(ui, &key, v, fonts, images);
-                                        ui.button(format_args!("{} {key}", tr("Reset")))
-                                            .icon(IconName::Undo)
-                                            .icon_only()
-                                            .small()
-                                            .tooltip(format_args!("{} {key}", tr("Reset")))
-                                            .clicked()
-                                    });
-                                    if reset {
-                                        let fields =
-                                            style.get_mut(&group).unwrap().as_object_mut().unwrap();
-                                        fields.remove(&key);
-                                        if fields.is_empty() {
-                                            style.remove(&group);
+            ui.key((*index, &group), |ui| {
+                ui.collapsible(tr(if group == "Patter" { "Pattern" } else { &group }))
+                    .default_open(style.contains_key(&group))
+                    .children(|ui| {
+                        ui.column().w_fill().gap(2).children(|ui| {
+                            for key in keys {
+                                ui.key(&key, |ui| {
+                                    let value = style.get_mut(&group).and_then(|g| g.get_mut(&key));
+                                    if let Some(v) = value {
+                                        let reset = row(ui, &key, |ui| {
+                                            changed |= style_editor(ui, &key, v, fonts, images);
+                                            ui.button(format_args!("{} {key}", tr("Reset")))
+                                                .icon(IconName::Undo)
+                                                .icon_only()
+                                                .small()
+                                                .tooltip(format_args!("{} {key}", tr("Reset")))
+                                                .clicked()
+                                        });
+                                        if reset {
+                                            let fields = style
+                                                .get_mut(&group)
+                                                .unwrap()
+                                                .as_object_mut()
+                                                .unwrap();
+                                            fields.remove(&key);
+                                            if fields.is_empty() {
+                                                style.remove(&group);
+                                            }
+                                            changed = true;
                                         }
-                                        changed = true;
+                                    } else if row(ui, &key, |ui| {
+                                        ui.button(tr("Inherited"))
+                                            .small()
+                                            .ghost()
+                                            .w_fill()
+                                            .aria_label(format_args!("{} {key}", tr("Set")))
+                                            .tooltip(format_args!(
+                                                "Set {key} for this part and state"
+                                            ))
+                                            .clicked()
+                                    }) {
+                                        add = Some((group.clone(), key.clone()));
                                     }
-                                } else if row(ui, &key, |ui| {
-                                    ui.button(tr("Inherited"))
-                                        .small()
-                                        .ghost()
-                                        .w_fill()
-                                        .aria_label(format_args!("{} {key}", tr("Set")))
-                                        .tooltip(format_args!("Set {key} for this part and state"))
-                                        .clicked()
-                                }) {
-                                    add = Some((group.clone(), key.clone()));
-                                }
-                            });
-                        }
+                                });
+                            }
+                        });
                     });
-                });
-        });
-    }
+            });
+        }
+        footer(ui);
+    });
     if let Some((group, key)) = add {
         let value = styles
             .iter()

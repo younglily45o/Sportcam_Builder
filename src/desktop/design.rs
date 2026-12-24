@@ -57,12 +57,26 @@ impl Studio {
 
     fn inspector_panel(&mut self, ui: &mut Ui<'_>) {
         let surface = ui.theme().surface;
-        ui.scroll()
-            .fill()
-            .p(12)
-            .bg(surface)
-            .gap(6)
-            .children(|ui| self.inspector(ui));
+        let pinned = if self.selection.is_some() && self.show_styles {
+            self.preferences.pin_styles_header
+        } else {
+            self.preferences.pin_properties_header
+        };
+        if pinned {
+            ui.column()
+                .fill()
+                .p(12)
+                .bg(surface)
+                .gap(6)
+                .children(|ui| self.inspector(ui, true));
+        } else {
+            ui.scroll()
+                .fill()
+                .p(12)
+                .bg(surface)
+                .gap(6)
+                .children(|ui| self.inspector(ui, false));
+        }
     }
 
     fn compact_dock(&mut self, ui: &mut Ui<'_>) {
@@ -467,7 +481,7 @@ impl Studio {
         });
     }
 
-    fn inspector(&mut self, ui: &mut Ui<'_>) {
+    fn inspector(&mut self, ui: &mut Ui<'_>, pinned: bool) {
         let tr = translator(ui);
         let Some(project) = &mut self.project else {
             return;
@@ -487,6 +501,23 @@ impl Studio {
         let mut edited = false;
         let mut import_error = None;
 
+        let show_actions = self.selection.is_some() && !self.canvas.is_running();
+        let mut action = None;
+        let mut footer = |ui: &mut Ui<'_>| {
+            if show_actions {
+                ui.flow().w_fill().gap(4).children(|ui| {
+                    for (label, command) in [
+                        ("Duplicate", WidgetAction::Duplicate),
+                        ("Lower", WidgetAction::Reorder(-1)),
+                        ("Raise", WidgetAction::Reorder(1)),
+                    ] {
+                        if ui.button(tr(label)).small().clicked() {
+                            action = Some(command);
+                        }
+                    }
+                });
+            }
+        };
         let node = match self.selection.as_deref() {
             Some(path) => editing::widget_mut(&mut screen.data, path),
             None => Some(&mut screen.data),
@@ -509,6 +540,8 @@ impl Studio {
                             &mut self.style_index,
                             &project.manifest["fonts"],
                             &project.manifest["images"],
+                            pinned,
+                            &mut footer,
                         );
                         return;
                     }
@@ -516,134 +549,127 @@ impl Studio {
                     super::panel_heading(ui, IconName::Settings, "Screen properties");
                 }
                 inspector::heading(ui);
-                for key in [
-                    "name",
-                    "event callback",
-                    "screen color",
-                    "hidden",
-                    "click",
-                    "drag",
-                    "locked",
-                    "text",
-                    "string id",
-                ] {
-                    if let Some(value) = node.get_mut(key) {
-                        if key == "string id"
-                            && let Value::String(id) = value
-                        {
-                            let ids = project
-                                .language
-                                .as_ref()
-                                .and_then(|l| l["string id"].as_array())
-                                .into_iter()
-                                .flatten()
-                                .filter_map(Value::as_str);
-                            edited |= inspector::select_string(
-                                ui,
-                                key,
-                                id,
-                                std::iter::once("None").chain(ids.filter(|id| *id != "None")),
-                            );
-                        } else {
-                            edited |= inspector::editor(ui, key, value);
+                inspector::scroll_body(ui, pinned, |ui| {
+                    for key in [
+                        "name",
+                        "event callback",
+                        "screen color",
+                        "hidden",
+                        "click",
+                        "drag",
+                        "locked",
+                        "text",
+                        "string id",
+                    ] {
+                        if let Some(value) = node.get_mut(key) {
+                            if key == "string id"
+                                && let Value::String(id) = value
+                            {
+                                let ids = project
+                                    .language
+                                    .as_ref()
+                                    .and_then(|l| l["string id"].as_array())
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(Value::as_str);
+                                edited |= inspector::select_string(
+                                    ui,
+                                    key,
+                                    id,
+                                    std::iter::once("None").chain(ids.filter(|id| *id != "None")),
+                                );
+                            } else {
+                                edited |= inspector::editor(ui, key, value);
+                            }
                         }
                     }
-                }
-                if self.selection.is_some() {
-                    let font_type_count = project
-                        .language
-                        .as_ref()
-                        .and_then(|l| l["max font type"].as_u64())
-                        .unwrap_or(0)
-                        .min(1024);
-                    if modern {
-                        match inspector::media_properties(
+                    if self.selection.is_some() {
+                        let font_type_count = project
+                            .language
+                            .as_ref()
+                            .and_then(|l| l["max font type"].as_u64())
+                            .unwrap_or(0)
+                            .min(1024);
+                        if modern {
+                            match inspector::media_properties(
+                                ui,
+                                node,
+                                &project.manifest["images"],
+                                &project.manifest["fonts"],
+                            ) {
+                                Ok(changed) => edited |= changed,
+                                Err(error) => import_error = Some(error),
+                            }
+                        }
+                        edited |= inspector::properties(
                             ui,
                             node,
+                            font_type_count,
+                            modern,
                             &project.manifest["images"],
-                            &project.manifest["fonts"],
-                        ) {
-                            Ok(changed) => edited |= changed,
-                            Err(error) => import_error = Some(error),
-                        }
+                        );
                     }
-                    edited |= inspector::properties(
-                        ui,
-                        node,
-                        font_type_count,
-                        modern,
-                        &project.manifest["images"],
-                    );
-                }
-                let canvas_buffer =
-                    matches!(node["class"].as_str(), Some("lv_canvas" | "lv_lottie"));
-                let image_size_key = sportcam_builder::image_size::option(node);
-                let mut auto = sportcam_builder::image_size::enabled(node);
-                if let Some(key) = image_size_key
-                    && ui
-                        .checkbox(&mut auto, tr("Auto width and height from image"))
-                        .changed()
-                {
-                    node[key] = auto.into();
-                    edited = true;
-                }
-                if let Some(g) = node.get_mut("geometry").and_then(Value::as_object_mut) {
-                    ui.collapsible(tr("Geometry"))
-                        .default_open(true)
-                        .children(|ui| {
-                            for key in ["x", "y", "width", "height"] {
-                                if let Some(n) = g.get_mut(key)
-                                    && let Some(mut v) = n.as_i64()
-                                {
-                                    inspector::row(ui, key, |ui| {
-                                        if auto && matches!(key, "width" | "height") {
-                                            ui.text(v.to_string());
-                                            return;
-                                        }
-                                        let bounds = match key {
-                                            "x" | "y" => -32768..=32767,
-                                            _ if canvas_buffer => 1..=2047,
-                                            _ => 0..=32767,
-                                        };
-                                        if ui
-                                            .number_input(&mut v, bounds)
-                                            .small()
-                                            .w_fill()
-                                            .aria_label(key)
-                                            .changed()
-                                        {
-                                            *n = v.into();
-                                            edited = true;
-                                        }
-                                    });
+                    let canvas_buffer =
+                        matches!(node["class"].as_str(), Some("lv_canvas" | "lv_lottie"));
+                    let image_size_key = sportcam_builder::image_size::option(node);
+                    let mut auto = sportcam_builder::image_size::enabled(node);
+                    if let Some(key) = image_size_key
+                        && ui
+                            .checkbox(&mut auto, tr("Auto width and height from image"))
+                            .changed()
+                    {
+                        node[key] = auto.into();
+                        edited = true;
+                    }
+                    if let Some(g) = node.get_mut("geometry").and_then(Value::as_object_mut) {
+                        ui.collapsible(tr("Geometry"))
+                            .default_open(true)
+                            .children(|ui| {
+                                for key in ["x", "y", "width", "height"] {
+                                    if let Some(n) = g.get_mut(key)
+                                        && let Some(mut v) = n.as_i64()
+                                    {
+                                        inspector::row(ui, key, |ui| {
+                                            if auto && matches!(key, "width" | "height") {
+                                                ui.text(v.to_string());
+                                                return;
+                                            }
+                                            let bounds = match key {
+                                                "x" | "y" => -32768..=32767,
+                                                _ if canvas_buffer => 1..=2047,
+                                                _ => 0..=32767,
+                                            };
+                                            if ui
+                                                .number_input(&mut v, bounds)
+                                                .small()
+                                                .w_fill()
+                                                .aria_label(key)
+                                                .changed()
+                                            {
+                                                *n = v.into();
+                                                edited = true;
+                                            }
+                                        });
+                                    }
                                 }
-                            }
-                        });
-                }
-                if ui.button(tr("Edit all properties…")).small().clicked() {
-                    self.raw = Some((
-                        self.screen,
-                        self.selection.clone(),
-                        serde_json::to_string_pretty(node).unwrap(),
-                    ));
-                }
+                            });
+                    }
+                    if ui.button(tr("Edit all properties…")).small().clicked() {
+                        self.raw = Some((
+                            self.screen,
+                            self.selection.clone(),
+                            serde_json::to_string_pretty(node).unwrap(),
+                        ));
+                    }
+                    footer(ui);
+                });
             });
         }
         if let Some(error) = import_error {
             self.fail(error);
         }
-        if self.selection.is_some() && !self.canvas.is_running() {
-            ui.flow().w_fill().gap(4).children(|ui| {
-                for (label, action) in [
-                    ("Duplicate", WidgetAction::Duplicate),
-                    ("Lower", WidgetAction::Reorder(-1)),
-                    ("Raise", WidgetAction::Reorder(1)),
-                ] {
-                    if ui.button(tr(label)).small().clicked() {
-                        self.widget_action(action);
-                    }
-                }
-            });
+        if let Some(action) = action {
+            self.widget_action(action);
         }
         if edited {
             self.record();
