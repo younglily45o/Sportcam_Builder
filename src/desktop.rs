@@ -2018,6 +2018,48 @@ mod tests {
     }
 
     #[test]
+    fn styles_tab_returns_to_edited_row_after_visiting_properties() -> Result<()> {
+        for pinned in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let mut project = Project::create(
+                &dir.path().join(format!("scroll-{pinned}.lvglp")),
+                "scroll",
+                320,
+                240,
+            )?;
+            let selection = editing::add(&mut project.screens[0].data, &[], "lv_slider", 240)?;
+            let mut studio = Studio::new();
+            studio.project = Some(project);
+            studio.selection = Some(selection);
+            studio.show_styles = true;
+            studio.preferences.pin_styles_header = pinned;
+            let mut h = Harness::with(Setup::new().size(1400, 900), studio);
+            h.click(Role::Button, "Mix");
+            h.settle();
+            let point = h.get(Role::Button, "Set radius").center();
+            let before = h.get(Role::Button, "Set transform_height").rect().y;
+            h.scroll_at(point, 0., 100.);
+            h.settle();
+            let y = h.get(Role::Button, "Set transform_height").rect().y;
+            assert!(y < before - 20.);
+            h.click(Role::Button, "Set transform_height");
+            h.settle();
+            let y = h.get(Role::Button, "Reset transform_height").rect().y;
+            if pinned {
+                h.click(Role::RadioButton, "Properties");
+            } else {
+                h.app.show_styles = false;
+            }
+            h.settle();
+            h.click(Role::RadioButton, "Styles");
+            h.settle();
+            let after = h.get(Role::Button, "Reset transform_height").rect().y;
+            assert!((after - y).abs() < 2., "pinned={pinned}: {y} -> {after}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn inspector_headers_follow_their_own_scroll_preference() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let mut project = Project::create(&tmp.path().join("UI/Test.lvglp"), "Test", 320, 240)?;

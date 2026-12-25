@@ -826,9 +826,21 @@ fn applicable_key(class: &str, part: u64, modern: bool, key: &str) -> bool {
         && !matches!(key, "mix_size" | "pattern_recolor" | "pattern_recolor_opa")
 }
 
-pub(super) fn scroll_body(ui: &mut Ui<'_>, pinned: bool, body: impl FnOnce(&mut Ui<'_>)) {
+#[derive(Clone, Default)]
+pub(super) struct InspectorView {
+    pub offsets: [[f32; 2]; 2],
+    pub active: Option<(bool, bool)>,
+    groups: std::collections::BTreeMap<(u64, u64, String), bool>,
+}
+
+pub(super) fn scroll_body(
+    ui: &mut Ui<'_>,
+    pinned: bool,
+    area: &mut Option<cpui::Response>,
+    body: impl FnOnce(&mut Ui<'_>),
+) {
     if pinned {
-        ui.scroll().fill().gap(6).children(body);
+        *area = Some(ui.scroll().fill().gap(6).children_with_response(body).1);
     } else {
         body(ui);
     }
@@ -842,6 +854,8 @@ pub(super) fn styles(
     fonts: &Value,
     images: &Value,
     pinned: bool,
+    area: &mut Option<cpui::Response>,
+    view: &mut InspectorView,
     footer: &mut impl FnMut(&mut Ui<'_>),
 ) -> bool {
     let tr = translator(ui);
@@ -881,11 +895,11 @@ pub(super) fn styles(
     } else if let Some(styles) = node.get_mut("styles").and_then(Value::as_array_mut) {
         styles
     } else {
-        scroll_body(ui, pinned, footer);
+        scroll_body(ui, pinned, area, footer);
         return false;
     };
     if styles.is_empty() {
-        scroll_body(ui, pinned, footer);
+        scroll_body(ui, pinned, area, footer);
         return false;
     }
 
@@ -911,7 +925,7 @@ pub(super) fn styles(
         }
     }
     let Some((first, _)) = parts.first() else {
-        scroll_body(ui, pinned, footer);
+        scroll_body(ui, pinned, area, footer);
         return false;
     };
     let mut index = selector
@@ -969,13 +983,14 @@ pub(super) fn styles(
     *selector = part.as_u64().zip(styles[index]["state"].as_u64());
     let mut add = None;
     let mut background_color_edited = false;
+    let styles_state = styles[index]["state"].as_u64().unwrap_or_default();
     let Some(style) = styles[index].as_object_mut() else {
-        scroll_body(ui, pinned, footer);
+        scroll_body(ui, pinned, area, footer);
         return false;
     };
     heading(ui);
     let mut changed = false;
-    scroll_body(ui, pinned, |ui| {
+    scroll_body(ui, pinned, area, |ui| {
         let mut groups: Vec<_> = STYLE_GROUPS
             .iter()
             .map(|(name, _)| name.to_string())
@@ -1035,7 +1050,15 @@ pub(super) fn styles(
             }
             ui.key((index, &group), |ui| {
                 ui.collapsible(tr(if group == "Patter" { "Pattern" } else { &group }))
-                    .default_open(style.contains_key(&group))
+                    .open(
+                        view.groups
+                            .entry((
+                                part.as_u64().unwrap_or_default(),
+                                styles_state,
+                                group.clone(),
+                            ))
+                            .or_insert_with(|| style.contains_key(&group)),
+                    )
                     .children(|ui| {
                         ui.column().w_fill().gap(2).children(|ui| {
                             for key in keys {
@@ -1548,6 +1571,7 @@ mod style_tests {
         node: Value,
         modern: bool,
         index: Option<(u64, u64)>,
+        view: InspectorView,
     }
     impl cpui::App for Inspector {
         fn ui(&mut self, ui: &mut Ui<'_>) {
@@ -1559,6 +1583,8 @@ mod style_tests {
                 &Value::Null,
                 &Value::Null,
                 false,
+                &mut None,
+                &mut self.view,
                 &mut |_| {},
             );
         }
@@ -1574,6 +1600,7 @@ mod style_tests {
                     node: old.clone(),
                     modern,
                     index: None,
+                    view: Default::default(),
                 },
             );
             assert!(h.find(Role::Button, "Text").is_none());

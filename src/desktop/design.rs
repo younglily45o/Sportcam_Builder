@@ -58,26 +58,58 @@ impl Studio {
 
     fn inspector_panel(&mut self, ui: &mut Ui<'_>) {
         let surface = ui.theme().surface;
-        let pinned = if self.selection.is_some() && self.show_styles {
+        let styles = self.selection.is_some() && self.show_styles;
+        let pinned = if styles {
             self.preferences.pin_styles_header
         } else {
             self.preferences.pin_properties_header
         };
-        if pinned {
-            ui.column()
-                .fill()
-                .p(12)
-                .bg(surface)
-                .gap(6)
-                .children(|ui| self.inspector(ui, true));
-        } else {
-            ui.scroll()
-                .fill()
-                .p(12)
-                .bg(surface)
-                .gap(6)
-                .children(|ui| self.inspector(ui, false));
-        }
+        let Some(project) = self.project.as_ref() else {
+            return;
+        };
+        let key = (
+            project.manifest_path.clone(),
+            self.screen,
+            self.selection.clone(),
+        );
+        ui.key(("inspector-view", key), |ui| {
+            let mut view = ui.local("view", inspector::InspectorView::default);
+            let mut area = None;
+            ui.key((styles, pinned), |ui| {
+                if pinned {
+                    ui.column()
+                        .fill()
+                        .p(12)
+                        .bg(surface)
+                        .gap(6)
+                        .children(|ui| self.inspector(ui, styles, pinned, &mut area, &mut view));
+                } else {
+                    area = Some(
+                        ui.scroll()
+                            .fill()
+                            .p(12)
+                            .bg(surface)
+                            .gap(6)
+                            .children_with_response(|ui| {
+                                self.inspector(ui, styles, pinned, &mut None, &mut view)
+                            })
+                            .1,
+                    );
+                }
+            });
+            if let Some(area) = area {
+                let offset = &mut view.offsets[usize::from(styles)][usize::from(pinned)];
+                if view.active != Some((styles, pinned)) {
+                    ui.set_scroll_offset(&area, *offset);
+                } else {
+                    *offset = ui.scroll_offset(&area);
+                }
+                view.active = Some((styles, pinned));
+            }
+            ui.local_mut("view", inspector::InspectorView::default, |saved| {
+                *saved = view
+            });
+        });
     }
 
     fn compact_dock(&mut self, ui: &mut Ui<'_>) {
@@ -519,7 +551,14 @@ impl Studio {
         });
     }
 
-    fn inspector(&mut self, ui: &mut Ui<'_>, pinned: bool) {
+    fn inspector(
+        &mut self,
+        ui: &mut Ui<'_>,
+        styles: bool,
+        pinned: bool,
+        area: &mut Option<Response>,
+        view: &mut inspector::InspectorView,
+    ) {
         let tr = translator(ui);
         let Some(project) = &mut self.project else {
             return;
@@ -574,7 +613,7 @@ impl Studio {
                             tabs.item(false, tr("Properties")).icon(IconName::Settings);
                             tabs.item(true, tr("Styles")).icon(IconName::Brush);
                         });
-                    if self.show_styles {
+                    if styles {
                         edited |= inspector::styles(
                             ui,
                             modern,
@@ -583,6 +622,8 @@ impl Studio {
                             &project.manifest["fonts"],
                             &project.manifest["images"],
                             pinned,
+                            area,
+                            view,
                             &mut footer,
                         );
                         return;
@@ -591,7 +632,7 @@ impl Studio {
                     super::panel_heading(ui, IconName::Settings, "Screen properties");
                 }
                 inspector::heading(ui);
-                inspector::scroll_body(ui, pinned, |ui| {
+                inspector::scroll_body(ui, pinned, area, |ui| {
                     for key in [
                         "name",
                         "event callback",
