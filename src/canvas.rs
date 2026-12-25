@@ -573,7 +573,9 @@ impl Canvas {
                 self.pan_start = None;
             }
             let pinch = ui.pinch_on(&response);
-            if (response.hovered() && !self.preview.as_ref().is_some_and(Preview::dropdown_open))
+            if (response.hovered()
+                && !self.editing.disable_wheel_zoom
+                && !self.preview.as_ref().is_some_and(Preview::dropdown_open))
                 || pinch.is_some()
             {
                 let factor = pinch.map_or_else(|| (-ui.input().scroll * 0.004).exp(), |p| p.factor);
@@ -1805,6 +1807,13 @@ mod tests {
         h.ctx.input.middle_down = false;
         h.ctx.input.middle_released = true;
         h.frame();
+        h.app.canvas.editing.disable_wheel_zoom = true;
+        let before = (h.app.canvas.zoom, h.app.canvas.pan);
+        for delta in [-50., 50.] {
+            h.scroll_at(anchor, 0., delta);
+            assert_eq!((h.app.canvas.zoom, h.app.canvas.pan), before);
+        }
+        h.app.canvas.editing.disable_wheel_zoom = false;
         h.scroll_at(anchor, 0.0, -50.0);
         assert!(h.app.canvas.zoom.unwrap() > 1.0);
         h.click(Role::Button, "Fit");
@@ -1896,7 +1905,7 @@ mod tests {
             .unwrap();
             project.screens[0].data["widgets"] = json!([{
                 "widget":"Dropdown","click":true,"dir":direction,"open":true,"arrow":"None",
-                "options":"A\nB","max height":32,"geometry":{"x":45,"y":50,"width":30,"height":12},
+                "options":"A\nB\nC","max height":32,"geometry":{"x":45,"y":50,"width":30,"height":12},
                 "styles":[{"part":64,"state":0,"Background":{"bg_color":"0xee3355"}}]
             }]);
             let mut h = harness(project);
@@ -1910,10 +1919,12 @@ mod tests {
                 "{direction}"
             );
             h.click(Role::Button, "Run");
+            h.app.canvas.editing.disable_wheel_zoom = true;
+            h.scroll_at(at, 0., 24.);
             h.click_at(at);
             assert_eq!(
                 h.app.canvas.preview.as_ref().unwrap().overrides[&vec![0]]["selected"],
-                1,
+                2,
                 "{direction}"
             );
         }

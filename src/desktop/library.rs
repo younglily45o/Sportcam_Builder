@@ -961,6 +961,12 @@ impl Studio {
                     tr("Snap to alignment guides when moving or resizing"),
                 )
                 .changed();
+            changed |= ui
+                .checkbox(
+                    &mut self.preferences.canvas.disable_wheel_zoom,
+                    tr("Disable mouse wheel zoom"),
+                )
+                .changed();
             ui.separator();
             super::panel_heading(ui, IconName::Settings, "Inspector");
             changed |= ui

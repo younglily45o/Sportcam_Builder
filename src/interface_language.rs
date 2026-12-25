@@ -33,6 +33,7 @@ fn chinese(english: &str) -> &str {
         "Design canvas" => "设计画布",
         "Pin properties header" => "属性面板表头置顶",
         "Pin styles header" => "样式面板表头置顶",
+        "Disable mouse wheel zoom" => "禁用鼠标滚轮缩放画布",
         "Keep resizing within the canvas" => "调整控件大小时限制在画布内",
         "Snap to alignment guides when moving or resizing" => {
             "移动或调整大小时吸附并显示对齐参考线"

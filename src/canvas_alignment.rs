@@ -6,6 +6,7 @@ use super::*;
 pub struct CanvasEditing {
     pub limit_resize: bool,
     pub snap_alignment: bool,
+    pub disable_wheel_zoom: bool,
 }
 
 impl Default for CanvasEditing {
@@ -13,6 +14,7 @@ impl Default for CanvasEditing {
         Self {
             limit_resize: true,
             snap_alignment: true,
+            disable_wheel_zoom: false,
         }
     }
 }

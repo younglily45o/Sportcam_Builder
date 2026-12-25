@@ -1576,6 +1576,10 @@ mod tests {
         );
         let saved: Preferences = serde_json::from_slice(&fs::read(&file)?)?;
         assert!(!saved.canvas.limit_resize && !saved.canvas.snap_alignment);
+        assert!(!saved.canvas.disable_wheel_zoom);
+        h.click(Role::CheckBox, "Disable mouse wheel zoom");
+        let saved: Preferences = serde_json::from_slice(&fs::read(&file)?)?;
+        assert!(saved.canvas.disable_wheel_zoom);
         assert!(saved.pin_properties_header && saved.pin_styles_header);
         h.click(Role::CheckBox, "Pin properties header");
         let saved: Preferences = serde_json::from_slice(&fs::read(&file)?)?;
