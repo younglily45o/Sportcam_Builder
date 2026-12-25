@@ -554,7 +554,7 @@ fn props(
 }
 
 pub(super) fn localized_text(w: &Value, key: &str) -> Result<Option<String>> {
-    let text = w.get(key).and_then(Value::as_str).unwrap_or("");
+    let text = w.get(key).and_then(Value::as_str);
     if let Some(id) = w["string id"]
         .as_str()
         .filter(|id| !id.is_empty() && *id != "None")
@@ -562,13 +562,10 @@ pub(super) fn localized_text(w: &Value, key: &str) -> Result<Option<String>> {
         Ok(Some(format!(
             "builder_text(language, {}, {})",
             literal(id)?,
-            literal(text)?
+            literal(text.unwrap_or(""))?
         )))
-    } else if text.is_empty() {
-        // v2 keeps the label or message-box constructor's text in this case.
-        Ok(None)
     } else {
-        Ok(Some(literal(text)?))
+        text.map(literal).transpose()
     }
 }
 
@@ -971,11 +968,12 @@ mod tests {
     }
 
     #[test]
-    fn unbound_empty_text_preserves_constructor_labels() -> Result<()> {
+    fn missing_and_explicitly_empty_text_export_differently() -> Result<()> {
         for key in ["text", "content"] {
             let mut widget = json!({"string id":"None"});
-            widget[key] = json!("");
             assert_eq!(localized_text(&widget, key)?, None);
+            widget[key] = json!("");
+            assert_eq!(localized_text(&widget, key)?.as_deref(), Some("\"\""));
             widget["string id"] = json!("STRID_NULL_");
             assert!(
                 localized_text(&widget, key)?

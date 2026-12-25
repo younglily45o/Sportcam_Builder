@@ -1174,21 +1174,21 @@ impl<'a> Language<'a> {
     }
 
     fn text<'b>(&'b self, widget: &'b Value, fallback: &str) -> &'b str {
-        self.ids
-            .get(string(&widget["string id"]))
-            .and_then(|i| self.translations.get(*i))
-            .and_then(Value::as_str)
-            .unwrap_or_else(|| {
-                let literal = string(&widget[fallback]);
-                if literal.is_empty() && matches!(string(&widget["string id"]), "" | "None") {
-                    match string(&widget["widget"]) {
-                        "Label" => "Text",
-                        "Message box" => "Message",
-                        _ => literal,
-                    }
-                } else {
-                    literal
-                }
+        let id = string(&widget["string id"]);
+        if !matches!(id, "" | "None") {
+            return self
+                .ids
+                .get(id)
+                .and_then(|i| self.translations.get(*i))
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| string(&widget[fallback]));
+        }
+        widget[fallback]
+            .as_str()
+            .unwrap_or_else(|| match string(&widget["widget"]) {
+                "Label" => "Text",
+                "Message box" => "Message",
+                _ => "",
             })
     }
 
@@ -2149,11 +2149,11 @@ mod tests {
                 &json!({"widget":"Label","string id":"None","text":""}),
                 "text"
             ),
-            "Text"
+            ""
         );
         assert_eq!(
             lang.text(&json!({"widget":"Message box","content":""}), "content"),
-            "Message"
+            ""
         );
         assert_eq!(
             lang.text(
@@ -2162,6 +2162,7 @@ mod tests {
             ),
             ""
         );
+        assert_eq!(lang.text(&json!({"widget":"Label"}), "text"), "Text");
         let label = json!({"string id":"YES","font type":"Font_Type1","text":"Yes"});
         assert_eq!(lang.text(&label, "text"), "是");
         assert_eq!(
