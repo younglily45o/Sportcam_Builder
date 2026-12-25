@@ -490,6 +490,7 @@ impl Studio {
                     self.undo(true);
                 }
             });
+            self.canvas.style_preview = self.active_style_preview();
             let Some(p) = &mut self.project else { return };
             let previous = self.selection.clone();
             self.canvas.editing = self.preferences.canvas;
@@ -535,6 +536,10 @@ impl Studio {
         {
             self.selection = None;
         }
+        if self.style_selection != self.selection {
+            self.style_selection.clone_from(&self.selection);
+            self.style_selector = None;
+        }
         let mut edited = false;
         let mut import_error = None;
 
@@ -574,7 +579,7 @@ impl Studio {
                             ui,
                             modern,
                             node,
-                            &mut self.style_index,
+                            &mut self.style_selector,
                             &project.manifest["fonts"],
                             &project.manifest["images"],
                             pinned,

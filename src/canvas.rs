@@ -41,6 +41,8 @@ pub struct ToolboxWidget {
 #[derive(Default)]
 pub struct Canvas {
     pub editing: CanvasEditing,
+    /// Inspector part and state for the selected design widget.
+    pub style_preview: Option<(u64, u64)>,
     light_workspace: bool,
     preview: Option<Preview>,
     playback_start: f64,
@@ -183,6 +185,7 @@ struct Node<'a> {
     children_transform: Transform,
     masks: Vec<ClipMask>,
     widget: &'a Value,
+    styled: Option<Value>,
     path: Vec<usize>,
     rect: Rect,
     clip: Rect,
@@ -277,6 +280,7 @@ fn collect<'a>(
     scale: f32,
     drag: Option<&Drag>,
     preview: Option<&controls::Preview>,
+    inspector: Option<(&[usize], (u64, u64))>,
     nodes: &mut Vec<Node<'a>>,
     rotations: &mut Rotations,
 ) {
@@ -295,10 +299,14 @@ fn collect<'a>(
         let child_parent = preview
             .and_then(|r| r.overrides.get(path))
             .unwrap_or(widget);
-        let down = preview.and_then(|r| r.pressed.as_ref()) == Some(path);
+        let selector = inspector
+            .filter(|(target, _)| *target == path.as_slice())
+            .map(|(_, selector)| selector);
+        let styled = controls::styled_widget(child_parent, selector, preview, path);
+        let child_parent = styled.as_ref().unwrap_or(child_parent);
         let transform = layer
             .transform
-            .compose(rotations.widget(child_parent, rect, scale, down));
+            .compose(rotations.widget(child_parent, rect, scale));
         let children_transform = if rotations.modern {
             transform
         } else {
@@ -313,20 +321,8 @@ fn collect<'a>(
         {
             let locked = layer.locked || flag(&widget["locked"]);
             let opacity = layer.opacity
-                * f32::from(alpha(&style(widget, 0)["Mix"]["opa_scale"], 255))
+                * f32::from(alpha(&style(child_parent, 0)["Mix"]["opa_scale"], 255))
                 / 255.0;
-            nodes.push(Node {
-                transform,
-                parent: layer.transform,
-                children_transform,
-                masks: layer.masks.clone(),
-                widget,
-                path: path.clone(),
-                rect,
-                clip: layer.clip,
-                locked,
-                opacity,
-            });
             let child_bounds = if widget["class"] == "lv_win" {
                 corners_rect(
                     point(
@@ -355,6 +351,19 @@ fn collect<'a>(
                 locked,
                 opacity,
             };
+            nodes.push(Node {
+                transform,
+                parent: layer.transform,
+                children_transform,
+                masks: layer.masks.clone(),
+                widget,
+                styled,
+                path: path.clone(),
+                rect,
+                clip: layer.clip,
+                locked,
+                opacity,
+            });
             collect(
                 items(&widget["children"]),
                 path,
@@ -362,6 +371,7 @@ fn collect<'a>(
                 scale,
                 drag,
                 preview,
+                inspector,
                 nodes,
                 rotations,
             );
@@ -460,6 +470,7 @@ fn visible_nodes<'a>(
     scale: f32,
     drag: Option<&Drag>,
     preview: Option<&controls::Preview>,
+    inspector: Option<(&[usize], (u64, u64))>,
     rotations: &mut Rotations,
 ) -> Vec<Node<'a>> {
     let layer = Layer {
@@ -478,6 +489,7 @@ fn visible_nodes<'a>(
         scale,
         drag,
         preview,
+        inspector,
         &mut nodes,
         rotations,
     );
@@ -660,6 +672,10 @@ impl Canvas {
             scale,
             self.drag.as_ref(),
             self.preview.as_ref(),
+            selected
+                .as_deref()
+                .zip(self.style_preview)
+                .filter(|_| self.preview.is_none()),
             &mut Rotations::new(project, &mut self.images),
         );
         let hit_at = |pointer: Point| nodes.iter().rev().find(|n| n.contains(pointer));
@@ -838,6 +854,10 @@ impl Canvas {
             scale,
             self.drag.as_ref(),
             self.preview.as_ref(),
+            selected
+                .as_deref()
+                .zip(self.style_preview)
+                .filter(|_| self.preview.is_none()),
             &mut Rotations::new(project, &mut self.images),
         );
         let shared = RefCell::new(frame);
@@ -885,18 +905,21 @@ impl Canvas {
         for node in &nodes {
             let mut outer = painter;
             outer.opacity *= node.opacity;
-            let widget = self
-                .preview
+            let widget = node
+                .styled
                 .as_ref()
-                .and_then(|r| r.overrides.get(&node.path))
+                .or_else(|| {
+                    self.preview
+                        .as_ref()
+                        .and_then(|r| r.overrides.get(&node.path))
+                })
                 .unwrap_or(node.widget);
             let down = self
                 .preview
                 .as_ref()
                 .is_some_and(|r| r.pressed.as_ref() == Some(&node.path));
             let kind = string(&widget["widget"]);
-            let merged = controls::state_style(widget, down);
-            let st = merged.as_ref();
+            let st = style(widget, 0);
             let outline = &st["Outline"];
             let outline_width = number(&outline["outline_width"], 0.0) * scale;
             let pad = (number(&outline["outline_pad"], 0.0) * scale + outline_width).max(0.);
@@ -1116,7 +1139,7 @@ impl Canvas {
                     &painter,
                     node.transform.bounds(node.rect),
                     viewport.intersect(display),
-                    node.widget,
+                    node.styled.as_ref().unwrap_or(node.widget),
                     scale,
                     0.,
                 );
@@ -1487,6 +1510,14 @@ fn line_stroke(style: &Value, scale: f32, default_width: f32) -> Stroke {
     )
 }
 
+fn rounded_arc(st: &Value) -> bool {
+    let v = st["Arc"]
+        .get("arc_rounded")
+        .unwrap_or(&st["Line"]["line_rounded"]);
+    v.as_bool()
+        .unwrap_or_else(|| v.as_i64().is_some_and(|n| n != 0))
+}
+
 fn draw_spinner(p: &Painter, rect: Rect, w: &Value, scale: f32) {
     let stroke = |part, width| {
         let st = style(w, part);
@@ -1513,6 +1544,19 @@ fn draw_spinner(p: &Painter, rect: Rect, w: &Value, scale: f32) {
         1.0
     };
     let start = (time.rem_euclid(period) / period) as f32 * std::f32::consts::TAU * direction;
+    if arc <= 0. || radius <= 0. || indicator.width <= 0. {
+        return;
+    }
+    let indicator_style = style(w, 1);
+    if rounded_arc(indicator_style) && arc < std::f32::consts::TAU {
+        for angle in [start, start + arc] {
+            p.circle_filled(
+                rect.center() + Point::angled(angle) * radius,
+                indicator.width / 2.,
+                indicator.color,
+            );
+        }
+    }
     let segments = (arc * radius / 4.0).ceil().clamp(4.0, 90.0) as usize;
     let points = (0..=segments)
         .map(|i| rect.center() + Point::angled(start + arc * i as f32 / segments as f32) * radius)
@@ -1628,6 +1672,7 @@ mod tests {
             &mut Vec::new(),
             &layer,
             2.0,
+            None,
             None,
             None,
             &mut nodes,
@@ -2069,6 +2114,7 @@ mod tests {
             1.,
             None,
             Some(preview),
+            None,
             &mut Rotations::new(&h.app.project, &mut HashMap::new()),
         );
         assert_eq!(nodes[1].rect.left_top(), origin + point(7., 5.));

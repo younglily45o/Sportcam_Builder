@@ -165,38 +165,58 @@ pub fn properties(class: &str) -> Option<Value> {
     properties_for_display(class, 600)
 }
 
+/// Native part IDs stored by the project for each supported widget.
+pub fn style_parts(class: &str) -> &'static [u8] {
+    match class {
+        "lv_animimg" | "lv_lottie" | "lv_span" | "lv_menu" | "lv_btn" | "lv_imgbtn"
+        | "lv_canvas" | "lv_img" | "lv_led" | "lv_label" | "lv_cont" | "lv_line" | "lv_lmeter" => {
+            &[0]
+        }
+        "lv_scale" | "lv_tileview" | "lv_arc" | "lv_gauge" | "lv_slider" | "lv_switch" => {
+            &[0, 1, 2]
+        }
+        "lv_btnmatrix" | "lv_bar" | "lv_cpicker" | "lv_kb" | "lv_spinner" => &[0, 1],
+        "lv_win" | "lv_dropdown" => &[0, 64, 65, 66],
+        "lv_msgbox" => &[0, 64, 65],
+        "lv_page" => &[0, 64, 1, 2],
+        "lv_table" | "lv_textarea" => &[0, 1, 2, 3, 4],
+        "lv_tabview" => &[0, 64, 65, 66, 67],
+        "lv_calendar" | "lv_chart" => &[0, 1, 2, 3],
+        "lv_checkbox" => &[0, 64],
+        "lv_list" => &[0, 1, 64, 2],
+        "lv_roller" | "lv_spinbox" => &[0, 3],
+        _ => &[],
+    }
+}
+
 /// XY is assigned by the insertion action. The drop-down height follows LVGL
 /// 7's 3/4-display-height rule. Other sizes are the builder's initial geometry.
 pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value> {
-    let (width, height, parts, font_parts, mut values): (u32, u32, &[u8], &[u8], Value) =
+    let (width, height, default_font_parts, mut widget_properties): (u32, u32, &[u8], Value) =
         match class {
             "lv_animimg" => (
                 96,
                 96,
-                &[0],
                 &[],
                 json!({"frames":[],"duration ms":1000,"play count":0}),
             ),
             "lv_lottie" => (
                 120,
                 120,
-                &[0],
                 &[],
                 json!({"animation json":"","animation file":""}),
             ),
-            "lv_span" => (180, 64, &[0], &[], json!({"spans":[{"text":"Text"}]})),
-            "lv_menu" => (200, 160, &[0], &[], json!({"title":"Menu","click":true})),
+            "lv_span" => (180, 64, &[], json!({"spans":[{"text":"Text"}]})),
+            "lv_menu" => (200, 160, &[], json!({"title":"Menu","click":true})),
             "lv_scale" => (
                 180,
                 100,
-                &[0, 1, 2],
                 &[],
                 json!({"mode":"Horizontal Bottom","range":{"min":0,"max":100},"ticks":11,"major tick every":5,"show labels":true,"click":false}),
             ),
             "lv_btn" => (
                 100,
                 35,
-                &[0],
                 &[],
                 json!({
                     "checkable": false,
@@ -210,7 +230,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_btnmatrix" => (
                 150,
                 100,
-                &[0, 1],
                 &[],
                 json!({
                     "button's ctrl": [],
@@ -226,7 +245,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_imgbtn" => (
                 100,
                 35,
-                &[0],
                 &[],
                 json!({
                     "checkable": false,
@@ -241,31 +259,22 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
                     "state": "Released"
                 }),
             ),
-            "lv_canvas" => (
-                120,
-                80,
-                &[0],
-                &[],
-                json!({"fill color":"0x306070","click":false}),
-            ),
+            "lv_canvas" => (120, 80, &[], json!({"fill color":"0x306070","click":false})),
             "lv_win" => (
                 220,
                 150,
-                &[0, 64, 65, 66],
                 &[],
                 json!({"title":"Window","header height":32,"scrollbars":"Auto","click":true}),
             ),
             "lv_tileview" => (
                 160,
                 100,
-                &[0, 1, 2],
                 &[],
                 json!({"tile columns":2,"tile rows":1,"active x":0,"active y":0,"animation time":300,"edge flash":false,"click":true}),
             ),
             "lv_arc" => (
                 75,
                 75,
-                &[0, 1, 2],
                 &[],
                 json!({
                     "click": true,
@@ -279,7 +288,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_bar" => (
                 200,
                 30,
-                &[0, 1],
                 &[],
                 json!({
                     "animation state": "On",
@@ -294,7 +302,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_img" => (
                 60,
                 60,
-                &[0],
                 &[],
                 json!({
                     "auto size": true,
@@ -306,7 +313,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_led" => (
                 43,
                 43,
-                &[0],
                 &[],
                 json!({
                     "brightness": 255,
@@ -317,7 +323,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_label" => (
                 29,
                 16,
-                &[0],
                 &[],
                 json!({
                     "align": "Left",
@@ -332,7 +337,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_msgbox" => (
                 200,
                 46,
-                &[0, 64, 65],
                 &[0],
                 json!({
                     "add buttons": [],
@@ -350,7 +354,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_page" => (
                 100,
                 35,
-                &[0, 64, 1, 2],
                 &[0],
                 json!({
                     "click": true,
@@ -364,7 +367,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_table" => (
                 289,
                 197,
-                &[0, 1, 2, 3, 4],
                 &[0],
                 json!({
                     "click": true,
@@ -375,7 +377,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_tabview" => (
                 100,
                 150,
-                &[0, 64, 65, 66, 67],
                 &[66],
                 json!({
                     "add tabs": [],
@@ -390,7 +391,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_textarea" => (
                 100,
                 30,
-                &[0, 1, 2, 3, 4],
                 &[],
                 json!({
                     "click": true,
@@ -410,7 +410,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_calendar" => (
                 250,
                 200,
-                &[0, 1, 2, 3],
                 &[1, 2, 3],
                 json!({
                     "click": true,
@@ -423,7 +422,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_chart" => (
                 200,
                 150,
-                &[0, 1, 2, 3],
                 &[0],
                 json!({
                     "add series": [],
@@ -437,7 +435,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_checkbox" => (
                 116,
                 22,
-                &[0, 64],
                 &[0],
                 json!({
                     "checked": false,
@@ -449,7 +446,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_cpicker" => (
                 100,
                 100,
-                &[0, 1],
                 &[],
                 json!({
                     "click": true,
@@ -465,7 +461,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_cont" => (
                 100,
                 100,
-                &[0],
                 &[],
                 json!({
                     "click": true,
@@ -475,7 +470,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_dropdown" => (
                 100,
                 34,
-                &[0, 64, 65, 66],
                 &[0, 64, 66],
                 json!({
                     "arrow": "Down",
@@ -490,7 +484,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_gauge" => (
                 100,
                 100,
-                &[0, 1, 2],
                 &[0],
                 json!({
                     "click": true,
@@ -503,7 +496,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_kb" => (
                 200,
                 80,
-                &[0, 1],
                 &[1],
                 json!({
                     "assign text area": "None",
@@ -515,7 +507,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_line" => (
                 200,
                 30,
-                &[0],
                 &[],
                 json!({
                     "auto size": true,
@@ -527,7 +518,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_lmeter" => (
                 100,
                 100,
-                &[0],
                 &[],
                 json!({
                     "angle": 0,
@@ -540,7 +530,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_list" => (
                 75,
                 60,
-                &[0, 1, 64, 2],
                 &[0],
                 json!({
                     "click": true,
@@ -552,7 +541,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_roller" => (
                 99,
                 100,
-                &[0, 3],
                 &[0, 3],
                 json!({
                     "align": "Center",
@@ -567,7 +555,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_slider" => (
                 150,
                 25,
-                &[0, 1, 2],
                 &[],
                 json!({
                     "animation state": "On",
@@ -583,7 +570,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
                 80,
                 34,
                 &[0, 3],
-                &[0, 3],
                 json!({
                     "range":{"min":-99999,"max":99999}, "value":0, "digits":5,
                     "separator position":0, "step":1, "rollover":false,
@@ -593,7 +579,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_spinner" => (
                 100,
                 100,
-                &[0, 1],
                 &[],
                 json!({
                     "arc length": 60,
@@ -606,7 +591,6 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             "lv_switch" => (
                 70,
                 35,
-                &[0, 1, 2],
                 &[],
                 json!({
                     "click": true,
@@ -616,12 +600,13 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             ),
             _ => return None,
         };
+    let parts = style_parts(class);
     let mut styles = Vec::with_capacity(parts.len() * 7);
     for &part in parts {
         for state in 0..7 {
             let mut style = json!({"part":part,"state":state});
             if state == 0 {
-                if font_parts.contains(&part) {
+                if default_font_parts.contains(&part) {
                     style["Text"] = json!({"text_font":"montserrat 16 4bpp"});
                 }
                 if part == 0 && class == "lv_tabview" {
@@ -634,9 +619,9 @@ pub fn properties_for_display(class: &str, display_height: u32) -> Option<Value>
             styles.push(style);
         }
     }
-    values["styles"] = Value::Array(styles);
-    values["geometry"] = json!({"x":0,"y":0,"width":width,"height":height});
-    Some(values)
+    widget_properties["styles"] = Value::Array(styles);
+    widget_properties["geometry"] = json!({"x":0,"y":0,"width":width,"height":height});
+    Some(widget_properties)
 }
 
 #[cfg(test)]

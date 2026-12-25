@@ -744,6 +744,88 @@ fn options(class: &str, key: &str) -> Option<&'static str> {
     })
 }
 
+fn applicable_group(class: &str, part: u64, modern: bool, group: &str) -> bool {
+    let arc = matches!(class, "lv_arc" | "lv_spinner") && part <= 1;
+    let scale = class == "lv_scale";
+    let text = matches!(
+        (class, part),
+        ("lv_label" | "lv_span" | "lv_checkbox" | "lv_menu", 0)
+            | (
+                "lv_btn" | "lv_cont" | "lv_obj" | "lv_page" | "lv_list" | "lv_tileview",
+                0 | 64
+            )
+            | ("lv_table", 0..=16)
+            | ("lv_btnmatrix" | "lv_kb", 0 | 1)
+            | ("lv_dropdown", 0 | 64 | 66)
+            | ("lv_textarea", 0 | 3 | 4)
+            | ("lv_spinbox" | "lv_roller", 0 | 3)
+            | ("lv_msgbox", 0 | 64 | 65)
+            | ("lv_calendar", 0..=3)
+            | ("lv_win", 0 | 64 | 65)
+            | ("lv_tabview", 0 | 64..=66)
+            | ("lv_gauge", 0 | 1)
+            | ("lv_scale", 0 | 2)
+            | ("lv_chart", 0)
+    );
+    let line = matches!(
+        (class, part),
+        ("lv_line", 0)
+            | ("lv_chart", 0..=3)
+            | ("lv_lmeter", 0)
+            | ("lv_gauge", 0..=2)
+            | ("lv_scale", 0..=2)
+    );
+    match group {
+        "Text" => text,
+        "Value" => !modern && !arc,
+        "Line" => line || (arc && !modern),
+        "Arc" => modern && arc,
+        "Ticks" => modern && scale && matches!(part, 1 | 2),
+        "Scale" => !modern && matches!(class, "lv_lmeter" | "lv_gauge"),
+        "Image" => {
+            part == 0
+                && matches!(
+                    class,
+                    "lv_img"
+                        | "lv_imgbtn"
+                        | "lv_animimg"
+                        | "lv_lottie"
+                        | "lv_canvas"
+                        | "lv_list"
+                        | "lv_dropdown"
+                )
+        }
+        "Transition" => !modern,
+        "Mix" | "Margin" if arc && part == 1 => false,
+        // These parts draw a stroke or text rather than a styled rectangle.
+        "Background" | "Border" | "Outline" | "Shadow" | "Patter" => {
+            !(arc && part == 1 || scale && part != 0 || class == "lv_textarea" && part == 4)
+        }
+        _ => true,
+    }
+}
+
+fn applicable_key(class: &str, part: u64, modern: bool, key: &str) -> bool {
+    if matches!(class, "lv_arc" | "lv_spinner")
+        && part <= 1
+        && (key.starts_with("line_dash_") || key == "pad_inner")
+    {
+        return false;
+    }
+    if class == "lv_spinner" && part == 0 && matches!(key, "line_rounded" | "arc_rounded") {
+        return false; // The track is a complete circle.
+    }
+    if matches!(key, "text_sel_color" | "text_sel_bg_color") {
+        return !modern && part == 0 && matches!(class, "lv_textarea" | "lv_label");
+    }
+    if !modern {
+        return true;
+    }
+    // These LVGL 7 setters have no equivalent in the editor's 9.6 exporter.
+    !key.ends_with("_blend_mode")
+        && !matches!(key, "mix_size" | "pattern_recolor" | "pattern_recolor_opa")
+}
+
 pub(super) fn scroll_body(ui: &mut Ui<'_>, pinned: bool, body: impl FnOnce(&mut Ui<'_>)) {
     if pinned {
         ui.scroll().fill().gap(6).children(body);
@@ -756,7 +838,7 @@ pub(super) fn styles(
     ui: &mut Ui<'_>,
     modern: bool,
     node: &mut Value,
-    index: &mut usize,
+    selector: &mut Option<(u64, u64)>,
     fonts: &Value,
     images: &Value,
     pinned: bool,
@@ -764,23 +846,29 @@ pub(super) fn styles(
 ) -> bool {
     let tr = translator(ui);
     let class = node["class"].as_str().unwrap_or_default().to_owned();
-    let extra: &[u8] = match class.as_str() {
-        "lv_chart" if modern => &[4],
-        "lv_checkbox" => &[64],
-        "lv_msgbox" => &[64, 65],
-        "lv_arc" => &[2],
-        _ => &[],
+    let supported_part = |part: u8| {
+        !modern || sportcam_builder::export::lvgl96_style_part(&class, part.into()).is_some()
     };
+    let parts = sportcam_builder::widget_catalog::style_parts(&class);
     let existing = node["styles"].as_array();
+    let mut states_by_part = [0u8; 256];
+    for style in existing.into_iter().flatten() {
+        if let Some(id) = style["part"].as_u64().and_then(|n| u8::try_from(n).ok())
+            && let Some(state @ 0..=6) = style["state"].as_u64()
+        {
+            states_by_part[usize::from(id)] |= 1 << state;
+        }
+    }
     let mut additions = Vec::new();
-    for &part in extra {
+    for part in parts
+        .iter()
+        .copied()
+        .chain((modern && class == "lv_chart").then_some(4))
+        .filter(|p| supported_part(*p))
+    {
         for state in 0..7 {
-            if !existing
-                .into_iter()
-                .flatten()
-                .any(|s| s["part"] == part && s["state"] == state)
-            {
-                additions.push(serde_json::json!({"part":part,"state":state}));
+            if states_by_part[usize::from(part)] & (1 << state) == 0 {
+                additions.push(json!({"part":part,"state":state}));
             }
         }
     }
@@ -788,9 +876,6 @@ pub(super) fn styles(
     let temporary = !additions.is_empty();
     let styles = if temporary {
         expanded = existing.cloned().unwrap_or_default();
-        if expanded.is_empty() {
-            expanded.extend((0..7).map(|state| serde_json::json!({"part":0,"state":state})));
-        }
         expanded.extend(additions);
         &mut expanded
     } else if let Some(styles) = node.get_mut("styles").and_then(Value::as_array_mut) {
@@ -803,20 +888,48 @@ pub(super) fn styles(
         scroll_body(ui, pinned, footer);
         return false;
     }
-    *index = (*index).min(styles.len() - 1);
-    let mut part = styles[*index]["part"].clone();
-    let state = styles[*index]["state"].clone();
+
     let mut parts = Vec::new();
     for s in styles.iter() {
-        if !parts.iter().any(|(p, _)| p == &s["part"]) {
-            let label = match (modern, class.as_str(), s["part"].as_u64()) {
-                (true, "lv_chart", Some(4)) => "LV_PART_INDICATOR".to_owned(),
-                (true, "lv_chart", Some(2)) => "LV_PART_ITEMS".to_owned(),
-                _ => part_name(&class, &s["part"]),
+        let Some(id) = s["part"].as_u64().and_then(|n| u8::try_from(n).ok()) else {
+            continue;
+        };
+        if supported_part(id) && !parts.iter().any(|(p, _)| p == &s["part"]) {
+            let label = if modern {
+                let selector =
+                    sportcam_builder::export::lvgl96_style_part(&class, id.into()).unwrap();
+                // Subobjects such as the dropdown list can share a selector with the main widget.
+                if id >= 64 || (class == "lv_calendar" && id == 3) {
+                    format!("{} (LV_PART_{selector})", part_name(&class, &s["part"]))
+                } else {
+                    format!("LV_PART_{selector}")
+                }
+            } else {
+                part_name(&class, &s["part"])
             };
             parts.push((s["part"].clone(), label));
         }
     }
+    let Some((first, _)) = parts.first() else {
+        scroll_body(ui, pinned, footer);
+        return false;
+    };
+    let mut index = selector
+        .and_then(|(p, state)| {
+            styles.iter().position(|s| {
+                s["part"] == p
+                    && s["state"] == state
+                    && parts.iter().any(|(part, _)| part == &s["part"])
+            })
+        })
+        .or_else(|| {
+            styles
+                .iter()
+                .position(|s| s["part"] == 0 && s["state"] == 0)
+        })
+        .unwrap_or_else(|| styles.iter().position(|s| &s["part"] == first).unwrap());
+    let mut part = styles[index]["part"].clone();
+    let state = styles[index]["state"].clone();
     row(ui, "Part", |ui| {
         ui.select(&mut part, &parts)
             .small()
@@ -839,22 +952,24 @@ pub(super) fn styles(
             (i, format!("LV_STATE_{label}"))
         })
         .collect();
-    if styles[*index]["part"] != part {
-        *index = states
+    if styles[index]["part"] != part {
+        index = states
             .iter()
             .find(|(i, _)| styles[*i]["state"] == state)
             .unwrap_or(&states[0])
             .0;
     }
     row(ui, "State", |ui| {
-        ui.select(index, &states)
+        ui.select(&mut index, &states)
             .small()
             .w_fill()
             .aria_label(tr("Style state"))
             .response()
     });
+    *selector = part.as_u64().zip(styles[index]["state"].as_u64());
     let mut add = None;
-    let Some(style) = styles[*index].as_object_mut() else {
+    let mut background_color_edited = false;
+    let Some(style) = styles[index].as_object_mut() else {
         scroll_body(ui, pinned, footer);
         return false;
     };
@@ -891,6 +1006,10 @@ pub(super) fn styles(
                 .map(|(g, _)| g.clone()),
         );
         for group in groups {
+            let id = part.as_u64().unwrap_or(0);
+            if !applicable_group(&class, id, modern, &group) {
+                continue;
+            }
             let mut keys: Vec<_> = STYLE_GROUPS
                 .iter()
                 .find(|(g, _)| *g == group)
@@ -910,7 +1029,11 @@ pub(super) fn styles(
                     }
                 }
             }
-            ui.key((*index, &group), |ui| {
+            keys.retain(|key| applicable_key(&class, id, modern, key));
+            if keys.is_empty() {
+                continue;
+            }
+            ui.key((index, &group), |ui| {
                 ui.collapsible(tr(if group == "Patter" { "Pattern" } else { &group }))
                     .default_open(style.contains_key(&group))
                     .children(|ui| {
@@ -920,7 +1043,11 @@ pub(super) fn styles(
                                     let value = style.get_mut(&group).and_then(|g| g.get_mut(&key));
                                     if let Some(v) = value {
                                         let reset = row(ui, &key, |ui| {
-                                            changed |= style_editor(ui, &key, v, fonts, images);
+                                            if style_editor(ui, &key, v, fonts, images) {
+                                                changed = true;
+                                                background_color_edited |=
+                                                    key == "bg_color" && group == "Background";
+                                            }
                                             ui.button(format_args!("{} {key}", tr("Reset")))
                                                 .icon(IconName::Undo)
                                                 .icon_only()
@@ -968,8 +1095,17 @@ pub(super) fn styles(
             .and_then(|s| s.get(&group)?.get(&key))
             .cloned()
             .unwrap_or_else(|| initial_style_value(&key));
-        styles[*index][&group][&key] = value;
+        background_color_edited |= key == "bg_color" && group == "Background";
+        styles[index][&group][&key] = value;
         changed = true;
+    }
+    if background_color_edited
+        && styles[index]["Background"]["bg_opa"].is_null()
+        && !styles
+            .iter()
+            .any(|s| s["part"] == part && s["state"] == 0 && !s["Background"]["bg_opa"].is_null())
+    {
+        styles[index]["Background"]["bg_opa"] = 255.into();
     }
     if changed && temporary {
         node["styles"] = Value::Array(std::mem::take(styles));
@@ -1401,6 +1537,107 @@ pub(super) fn media_properties(
             .muted();
     }
     Ok(changed)
+}
+
+#[cfg(test)]
+mod style_tests {
+    use super::*;
+    use cpui_test::{Harness, Role, Setup};
+
+    struct Inspector {
+        node: Value,
+        modern: bool,
+        index: Option<(u64, u64)>,
+    }
+    impl cpui::App for Inspector {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            styles(
+                ui,
+                self.modern,
+                &mut self.node,
+                &mut self.index,
+                &Value::Null,
+                &Value::Null,
+                false,
+                &mut |_| {},
+            );
+        }
+    }
+
+    #[test]
+    fn spinner_offers_editable_stroke_on_missing_indicator_and_preserves_old_text() {
+        for modern in [false, true] {
+            let old = json!({"class":"lv_spinner","styles":[{"part":0,"state":0,"Text":{"text_color":"0xff0000"}}]});
+            let mut h = Harness::with(
+                Setup::new().size(860, 1200),
+                Inspector {
+                    node: old.clone(),
+                    modern,
+                    index: None,
+                },
+            );
+            assert!(h.find(Role::Button, "Text").is_none());
+            h.click(Role::ComboBox, "Style part");
+            h.settle();
+            h.click(
+                Role::ListBoxOption,
+                if modern {
+                    "LV_PART_INDICATOR"
+                } else {
+                    "SPINNER_PART_INDIC"
+                },
+            );
+            h.settle();
+            assert_eq!(h.app.node, old);
+            let (group, key) = if modern {
+                ("Arc", "arc_color")
+            } else {
+                ("Line", "line_color")
+            };
+            h.click(Role::Button, group);
+            h.settle();
+            h.click(Role::Button, &format!("Set {key}"));
+            assert_eq!(h.app.node["styles"][0], old["styles"][0]);
+            assert_eq!(
+                h.app.node["styles"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|s| s["part"] == 1 && s["state"] == 0)
+                    .unwrap()[group][key],
+                "0xffffff"
+            );
+        }
+    }
+
+    #[test]
+    fn style_groups_distinguish_widget_parts_and_versions() {
+        for modern in [false, true] {
+            for class in [
+                "lv_img",
+                "lv_imgbtn",
+                "lv_bar",
+                "lv_switch",
+                "lv_slider",
+                "lv_led",
+                "lv_line",
+            ] {
+                assert!(!applicable_group(class, 0, modern, "Text"), "{class}");
+            }
+            assert!(applicable_group("lv_dropdown", 66, modern, "Text"));
+            assert!(!applicable_group("lv_dropdown", 65, modern, "Text"));
+            assert!(applicable_group("lv_checkbox", 0, modern, "Text"));
+            assert!(!applicable_group("lv_checkbox", 64, modern, "Text"));
+            assert!(applicable_group("lv_table", 1, modern, "Text"));
+            assert_eq!(applicable_group("lv_spinner", 1, modern, "Arc"), modern);
+            assert_eq!(applicable_group("lv_spinner", 1, modern, "Line"), !modern);
+            assert!(!applicable_group("lv_spinner", 1, modern, "Background"));
+            assert_eq!(
+                applicable_key("lv_label", 0, modern, "bg_blend_mode"),
+                !modern
+            );
+        }
+    }
 }
 
 #[cfg(test)]

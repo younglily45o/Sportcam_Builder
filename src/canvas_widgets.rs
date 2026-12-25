@@ -252,6 +252,18 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
                 );
                 let radius = (r.size().min_elem() - stroke.width).max(0.0) * 0.5;
                 draw_arc(p, r.center(), radius, start + rotation, sweep, stroke);
+                if (0.001..360.).contains(&sweep)
+                    && stroke.width > 0.
+                    && rounded_arc(style(w, part))
+                {
+                    for angle in [start + rotation, start + rotation + sweep] {
+                        p.circle_filled(
+                            polar(r.center(), radius, angle),
+                            stroke.width / 2.,
+                            stroke.color,
+                        );
+                    }
+                }
                 if part == 1 && flag(&w["adjustable"]) {
                     p.circle_filled(
                         polar(r.center(), radius, end + rotation),

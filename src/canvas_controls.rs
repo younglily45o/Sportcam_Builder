@@ -1,5 +1,4 @@
 use super::*;
-use std::borrow::Cow;
 
 /// Changes made while running the preview belong only to this screen and this run.
 #[derive(Default)]
@@ -8,6 +7,7 @@ pub(super) struct Preview {
     screen: usize,
     pub(super) pressed: Option<Vec<usize>>,
     focused: Option<Vec<usize>>,
+    hovered: Option<Vec<usize>>,
     tile_drag: Option<(Vec<usize>, Point)>,
     dropdown: Option<Vec<usize>>,
     dropdown_scroll: f32,
@@ -29,38 +29,109 @@ pub(super) fn button_state(w: &Value, down: bool) -> String {
     .into()
 }
 
-pub(super) fn state_style(w: &Value, down: bool) -> Cow<'_, Value> {
-    part_style(w, 0, down)
-}
-
-fn part_style(w: &Value, part: u64, down: bool) -> Cow<'_, Value> {
-    let base = style(w, part);
-    let name = string(&w["state"]).to_ascii_lowercase();
-    let checked = name.contains("checked")
-        || flag(&w["checked"])
-        || (w["widget"] == "Switch" && flag(&w["state"]));
-    let indices = [
-        (1, checked),
-        (5, down || name.contains("pressed")),
-        (6, name.contains("disabled") || flag(&w["disabled"])),
-    ];
-    let mut result = Cow::Borrowed(base);
-    for (index, _) in indices.into_iter().filter(|(_, on)| *on) {
-        if let Some(overlay) = items(&w["styles"])
-            .iter()
-            .find(|s| s["part"] == part && s["state"] == index)
-            .and_then(Value::as_object)
-        {
-            for (section, attrs) in overlay {
-                if let Some(attrs) = attrs.as_object() {
-                    for (key, value) in attrs {
-                        result.to_mut()[section][key] = value.clone();
-                    }
+/// Build a transient drawing view, leaving the widget used for editing and input intact.
+pub(super) fn styled_widget(
+    w: &Value,
+    selector: Option<(u64, u64)>,
+    preview: Option<&Preview>,
+    path: &[usize],
+) -> Option<Value> {
+    let mut active = [false; 7];
+    if let Some((_, state)) = selector {
+        if let Some(slot) = active.get_mut(usize::try_from(state).ok()?) {
+            *slot = true;
+        }
+    } else {
+        let name = string(&w["state"]).to_ascii_lowercase();
+        active[1] = name.contains("checked")
+            || flag(&w["checked"])
+            || (w["widget"] == "Switch" && flag(&w["state"]));
+        active[2] = preview.and_then(|p| p.focused.as_deref()) == Some(path);
+        active[4] = preview.and_then(|p| p.hovered.as_deref()) == Some(path);
+        active[5] =
+            name.contains("pressed") || preview.and_then(|p| p.pressed.as_deref()) == Some(path);
+        active[6] = name.contains("disabled") || flag(&w["disabled"]);
+    }
+    let styles = items(&w["styles"]);
+    let open_list =
+        w["widget"] == "Dropdown" && selector.is_some_and(|(p, _)| matches!(p, 64..=66));
+    let stateful = selector.is_some()
+        && matches!(
+            string(&w["widget"]),
+            "Check box" | "Switch" | "Image button"
+        );
+    let mut overrides = std::collections::BTreeMap::new();
+    for (state, _) in active
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, enabled)| **enabled)
+    {
+        for entry in styles.iter().filter(|entry| entry["state"] == state) {
+            let Some(part) = entry["part"].as_u64() else {
+                continue;
+            };
+            for (group, attrs) in entry.as_object()?.iter() {
+                let Some(attrs) = attrs.as_object() else {
+                    continue;
+                };
+                for (key, value) in attrs {
+                    let effective = overrides.entry(part).or_insert_with(|| {
+                        let mut base = style(w, part).clone();
+                        base["part"] = part.into();
+                        base["state"] = 0.into();
+                        base
+                    });
+                    effective[group][key] = value.clone();
                 }
             }
         }
     }
-    result
+    if overrides.is_empty() && !open_list && !stateful {
+        return None;
+    }
+    let mut view = serde_json::Map::new();
+    for (k, v) in w.as_object()? {
+        if k != "children" && k != "styles" {
+            view.insert(k.clone(), v.clone());
+        }
+    }
+    let mut result = Value::Object(view);
+    let mut defaults: Vec<_> = styles
+        .iter()
+        .filter(|s| s["state"] == 0)
+        .map(|s| {
+            s["part"]
+                .as_u64()
+                .and_then(|p| overrides.remove(&p))
+                .unwrap_or_else(|| s.clone())
+        })
+        .collect();
+    defaults.extend(overrides.into_values());
+    result["styles"] = Value::Array(defaults);
+    if open_list {
+        result["open"] = true.into();
+    }
+    if stateful {
+        match string(&w["widget"]) {
+            "Switch" => result["state"] = active[1].into(),
+            "Check box" => result["checked"] = active[1].into(),
+            "Image button" => {
+                result["state"] = if active[6] {
+                    "Disabled"
+                } else if active[5] {
+                    "Pressed"
+                } else if active[1] {
+                    "Checked released"
+                } else {
+                    "Released"
+                }
+                .into()
+            }
+            _ => {}
+        }
+    }
+    Some(result)
 }
 
 fn options(w: &Value) -> Vec<&str> {
@@ -145,7 +216,8 @@ impl Popup {
 }
 
 pub(super) fn initially_open(node: &Node<'_>) -> bool {
-    node.widget["widget"] == "Dropdown" && flag(&node.widget["open"])
+    let w = node.styled.as_ref().unwrap_or(node.widget);
+    w["widget"] == "Dropdown" && flag(&w["open"])
 }
 
 impl Preview {
@@ -227,6 +299,7 @@ impl Preview {
                             .contains("disabled")
                 })
             });
+        self.hovered = hit.map(|n| n.path.clone());
         if hit.is_some() {
             ui.set_cursor(CursorIcon::Pointer);
         }
@@ -509,7 +582,11 @@ impl Preview {
         else {
             return;
         };
-        let w = self.overrides.get(&node.path).unwrap_or(node.widget);
+        let w = node
+            .styled
+            .as_ref()
+            .or_else(|| self.overrides.get(&node.path))
+            .unwrap_or(node.widget);
         paint_dropdown_popup(
             p,
             node.transform.bounds(node.rect),
@@ -644,7 +721,7 @@ pub(super) fn draw(
                 draw_box_defaults(
                     p,
                     rect,
-                    &part_style(w, 1, false),
+                    style(w, 1),
                     scale,
                     Color::hex(0x1985c4),
                     255,
@@ -663,7 +740,7 @@ pub(super) fn draw(
                     point(x - knob, rect.center().y - knob),
                     Point::splat(2. * knob),
                 ),
-                &part_style(w, 2, false),
+                style(w, 2),
                 scale,
                 WHITE,
                 255,

@@ -105,6 +105,21 @@ fn part(class: &str, n: i32) -> Option<&'static str> {
         _ => return None,
     })
 }
+pub(super) fn style_target(class: &str, id: i32) -> Option<(&'static str, &'static str)> {
+    match (class, id) {
+        ("lv_page", 64) => Some(("", "MAIN")),
+        ("lv_win", 64) => Some(("lv_win_get_header", "MAIN")),
+        ("lv_win", 65) => Some(("lv_win_get_content", "MAIN")),
+        ("lv_win", 66) => Some(("lv_win_get_content", "SCROLLBAR")),
+        ("lv_tabview", 64) => Some(("lv_tabview_get_content", "MAIN")),
+        ("lv_tabview", 65) => Some(("lv_tabview_get_tab_bar", "MAIN")),
+        ("lv_dropdown", 64) => Some(("lv_dropdown_get_list", "MAIN")),
+        ("lv_dropdown", 65) => Some(("lv_dropdown_get_list", "SCROLLBAR")),
+        ("lv_dropdown", 66) => Some(("lv_dropdown_get_list", "SELECTED")),
+        ("lv_calendar", 3) => Some(("lv_calendar_get_btnmatrix", "ITEMS")),
+        _ => part(class, id).map(|name| ("", name)),
+    }
+}
 fn styles(
     w: &Value,
     obj: &str,
@@ -128,18 +143,14 @@ fn styles(
                 continue;
             }
             for (key, v) in props.as_object().context("invalid style properties")? {
-                let subobject = match (class, part_id) {
-                    ("lv_page", 64) if page_content.is_some() => Some(("", "MAIN")),
-                    ("lv_win", 64) => Some(("lv_win_get_header", "MAIN")),
-                    ("lv_win", 65) => Some(("lv_win_get_content", "MAIN")),
-                    ("lv_win", 66) => Some(("lv_win_get_content", "SCROLLBAR")),
-                    ("lv_tabview", 64) => Some(("lv_tabview_get_content", "MAIN")),
-                    ("lv_tabview", 65) => Some(("lv_tabview_get_tab_bar", "MAIN")),
-                    ("lv_dropdown", 64) => Some(("lv_dropdown_get_list", "MAIN")),
-                    ("lv_dropdown", 65) => Some(("lv_dropdown_get_list", "SCROLLBAR")),
-                    ("lv_dropdown", 66) => Some(("lv_dropdown_get_list", "SELECTED")),
-                    ("lv_calendar", 3) => Some(("lv_calendar_get_btnmatrix", "ITEMS")),
-                    _ => None,
+                let Some((getter, part)) = style_target(class, part_id)
+                    .filter(|_| class != "lv_page" || part_id != 64 || page_content.is_some())
+                else {
+                    notes.insert(format!(
+                        "Skipped LVGL 7 style part {part_id} on {} ({key})",
+                        field(w, "name")?
+                    ));
+                    continue;
                 };
                 let target;
                 let obj = if class == "lv_page"
@@ -147,21 +158,11 @@ fn styles(
                     && let Some(content) = page_content
                 {
                     content
-                } else if let Some((getter, _)) = subobject {
+                } else if !getter.is_empty() {
                     target = format!("{getter}({obj})");
                     &target
                 } else {
                     obj
-                };
-                let Some(part) = subobject
-                    .map(|(_, part)| part)
-                    .or_else(|| part(class, part_id))
-                else {
-                    notes.insert(format!(
-                        "Skipped LVGL 7 style part {part_id} on {} ({key})",
-                        field(w, "name")?
-                    ));
-                    continue;
                 };
                 let selector = format!("LV_PART_{part} | LV_STATE_{state}");
                 let setter = match key.as_str() {

@@ -130,7 +130,8 @@ pub struct Studio {
     new_height: u32,
     clipboard: Option<Vec<Value>>,
     layer_selection: BTreeSet<Vec<usize>>,
-    style_index: usize,
+    style_selection: Option<Vec<usize>>,
+    style_selector: Option<(u64, u64)>,
     new_screen: Option<(String, bool, OfficialExample)>,
     lang_entry: String,
     widget_filter: String,
@@ -249,7 +250,8 @@ impl Studio {
             new_height: 240,
             clipboard: None,
             layer_selection: BTreeSet::new(),
-            style_index: 0,
+            style_selection: None,
+            style_selector: None,
             new_screen: None,
             lang_entry: String::new(),
             widget_filter: String::new(),
@@ -297,8 +299,17 @@ impl Studio {
         self.status = format!("{e:#}");
         self.error = true;
     }
+    fn active_style_preview(&self) -> Option<(u64, u64)> {
+        if self.show_styles && !self.preview && self.selection == self.style_selection {
+            self.style_selector
+        } else {
+            None
+        }
+    }
     fn clear_selection(&mut self) {
         self.layer_selection.clear();
+        self.style_selection = None;
+        self.style_selector = None;
         self.selection = None;
         self.open_layers = BTreeSet::from([vec![]]);
         self.raw = None;
@@ -1434,6 +1445,7 @@ impl App for Studio {
         if tag == sportcam_builder::canvas::CANVAS_TAG
             && let Some(project) = &self.project
         {
+            self.canvas.style_preview = self.active_style_preview();
             self.canvas
                 .paint(frame, rect, project, self.screen, &self.selection);
         }
@@ -2034,6 +2046,83 @@ mod tests {
                 "styles={styles}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn selecting_a_widget_starts_on_its_main_default_style() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create(&dir.path().join("demo.lvglp"), "demo", 320, 240)?;
+        let screen = &mut project.screens[0].data;
+        let slider = editing::add(screen, &[], "lv_slider", 240)?;
+        let label = editing::add(screen, &[], "lv_label", 240)?;
+        screen["widgets"][1]["styles"]
+            .as_array_mut()
+            .unwrap()
+            .reverse();
+        let mut studio = Studio::new();
+        studio.project = Some(project);
+        studio.selection = Some(slider);
+        studio.show_styles = true;
+        let mut h = Harness::with(Setup::new().size(1400, 1000), studio);
+        h.click(Role::ComboBox, "Style part");
+        h.click(Role::ListBoxOption, "SLIDER_PART_KNOB");
+        h.click(Role::ComboBox, "Style state");
+        h.click(Role::ListBoxOption, "LV_STATE_DISABLED");
+        h.settle();
+        assert_eq!(
+            h.get(Role::ComboBox, "Style state").node.value(),
+            Some("LV_STATE_DISABLED")
+        );
+        h.app.selection = Some(label);
+        h.settle();
+        assert_eq!(
+            h.get(Role::ComboBox, "Style state").node.value(),
+            Some("LV_STATE_DEFAULT")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inspector_state_changes_canvas_pixels_without_changing_widget_state() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create(&dir.path().join("demo.lvglp"), "demo", 160, 120)?;
+        let screen = &mut project.screens[0].data;
+        let path = editing::add(screen, &[], "lv_slider", 120)?;
+        let w = editing::widget_mut(screen, &path).unwrap();
+        w["geometry"] = json!({"x":20,"y":30,"width":100,"height":20});
+        w["value"] = 75.into();
+        let disabled = w["styles"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|s| s["part"] == 1 && s["state"] == 6)
+            .unwrap();
+        disabled["Background"] = json!({"bg_color":"0xf30957","bg_opa":255});
+        let original = screen.clone();
+        let mut studio = Studio::new();
+        studio.project = Some(project);
+        studio.selection = Some(path);
+        studio.show_styles = true;
+        let mut h = Harness::with(Setup::new().size(1400, 1000), studio);
+        let colored = |h: &Harness<Studio>| {
+            h.snapshot()
+                .pixels
+                .iter()
+                .filter(|p| **p & 0xffffff == 0xf30957)
+                .count()
+        };
+        assert_eq!(colored(&h), 0);
+        h.click(Role::ComboBox, "Style part");
+        h.click(Role::ListBoxOption, "SLIDER_PART_INDIC");
+        h.click(Role::ComboBox, "Style state");
+        h.click(Role::ListBoxOption, "LV_STATE_DISABLED");
+        h.settle();
+        assert!(colored(&h) > 50);
+        h.click(Role::RadioButton, "Properties");
+        h.settle();
+        assert_eq!(colored(&h), 0);
+        assert_eq!(h.app.project.as_ref().unwrap().screens[0].data, original);
         Ok(())
     }
 

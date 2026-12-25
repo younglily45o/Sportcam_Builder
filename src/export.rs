@@ -7,6 +7,11 @@ mod fonts;
 mod strings;
 pub mod uiflow;
 mod v9;
+/// LVGL selector used by the 9.6 exporter, including separately styled child objects.
+pub fn lvgl96_style_part(class: &str, id: i32) -> Option<&'static str> {
+    v9::style_target(class, id).map(|(_, part)| part)
+}
+
 mod widgets;
 use crate::project::LvglVersion;
 

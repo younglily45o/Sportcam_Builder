@@ -110,13 +110,11 @@ impl<'a> Rotations<'a> {
         }
     }
 
-    pub fn widget(&mut self, w: &Value, rect: Rect, scale: f32, down: bool) -> Transform {
+    pub fn widget(&mut self, w: &Value, rect: Rect, scale: f32) -> Transform {
         if !self.modern && w["widget"] != "Image" {
             return Transform::IDENTITY;
         }
-        let angle = controls::state_style(w, down)["Mix"]["transform_angle"]
-            .as_i64()
-            .unwrap_or(0);
+        let angle = style(w, 0)["Mix"]["transform_angle"].as_i64().unwrap_or(0);
         if angle.rem_euclid(3600) == 0 {
             return Transform::IDENTITY;
         }
