@@ -3,6 +3,7 @@ use cpui::{Bitmap, IconName, Response, TreeUi, Ui};
 use serde_json::Value;
 use sportcam_builder::interface_language::translator;
 use sportcam_builder::{canvas::ToolboxWidget, editing};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, PartialEq)]
 enum SidePanel {
@@ -314,6 +315,13 @@ impl Studio {
             else {
                 return;
             };
+            if let Some(lead) = &self.selection
+                && !self.layer_selection.contains(lead)
+            {
+                self.layer_selection = BTreeSet::from([lead.clone()]);
+            } else if self.selection.is_none() {
+                self.layer_selection.clear();
+            }
             let mut drag = LayerTreeDrag {
                 screen: self.screen,
                 editing: !self.canvas.is_running(),
@@ -326,6 +334,7 @@ impl Studio {
                 ui.scroll().fill().children(|ui| {
                     let mut chosen = Some(self.selection.clone().unwrap_or_default());
                     ui.tree(&mut chosen)
+                        .selection(&mut self.layer_selection)
                         .expanded(&mut self.open_layers)
                         .children(|tree| {
                             let name = screen.data["name"].as_str().unwrap_or("Screen");
@@ -337,7 +346,13 @@ impl Studio {
                             });
                             drag.row(tree.ui(), &response, &[], name, false, false);
                         });
-                    let selection = drag.context_row.take().or(chosen).filter(|p| !p.is_empty());
+                    self.layer_selection.remove(&Vec::new());
+                    let selection = drag
+                        .context_row
+                        .take()
+                        .or(chosen)
+                        .filter(|p| self.layer_selection.contains(p))
+                        .or_else(|| self.layer_selection.last().cloned());
                     if selection != self.selection {
                         self.selection = selection;
                         self.raw = None;
@@ -349,14 +364,14 @@ impl Studio {
             }
             if let Some((source, target, placement)) = drag.movement {
                 let screen = &mut self.project.as_mut().unwrap().screens[self.screen].data;
-                match editing::move_layer(screen, &source, &target, placement) {
-                    Ok(path) if path != source => {
-                        self.open_layers = std::mem::take(&mut self.open_layers)
-                            .into_iter()
-                            .map(|p| moved_tree_path(p, &source, &path))
-                            .collect();
-                        self.selection = Some(path);
-                        self.reveal_selection();
+                let roots = if self.layer_selection.contains(&source) {
+                    editing::selected_roots(&self.layer_selection)
+                } else {
+                    vec![source]
+                };
+                match move_branches(screen, roots, &target, placement, &mut self.open_layers) {
+                    Ok((paths, true)) => {
+                        self.select_branches(paths);
                         self.raw = None;
                         self.record();
                     }
@@ -365,6 +380,15 @@ impl Studio {
                 }
             }
         });
+    }
+
+    fn select_branches(&mut self, paths: Vec<Vec<usize>>) {
+        self.selection = paths.last().cloned();
+        self.layer_selection = paths.into_iter().collect();
+        for path in &self.layer_selection {
+            self.open_layers
+                .extend((0..path.len()).map(|n| path[..n].to_vec()));
+        }
     }
 
     fn reveal_selection(&mut self) {
@@ -470,12 +494,25 @@ impl Studio {
             let previous = self.selection.clone();
             self.canvas.editing = self.preferences.canvas;
             if self.screen < p.screens.len()
-                && self.canvas.show(ui, p, self.screen, &mut self.selection)
+                && self.canvas.show_with_layers(
+                    ui,
+                    p,
+                    self.screen,
+                    &mut self.selection,
+                    &self.layer_selection,
+                )
             {
                 self.raw = None;
                 self.record();
             }
             if self.selection != previous {
+                if !self
+                    .selection
+                    .as_ref()
+                    .is_some_and(|p| self.layer_selection.contains(p))
+                {
+                    self.layer_selection = self.selection.iter().cloned().collect();
+                }
                 self.reveal_selection();
             }
         });
@@ -698,6 +735,12 @@ impl Studio {
             return;
         }
         let parent = insertion_parent(path, self.as_child);
+        let roots = if self.layer_selection.contains(path) {
+            editing::selected_roots(&self.layer_selection)
+        } else {
+            self.selection.iter().cloned().collect()
+        };
+        let mut batch = None;
         let result = match command {
             WidgetAction::Add(class) => {
                 let height = project.manifest["display"]["resolution"]["height"]
@@ -706,29 +749,53 @@ impl Studio {
                 editing::add(&mut screen.data, parent, class, height).map(Some)
             }
             WidgetAction::Copy => {
-                self.clipboard = editing::widget(&screen.data, path).cloned();
+                match editing::copy_layers(&screen.data, &roots) {
+                    Ok(copies) => self.clipboard = Some(copies),
+                    Err(e) => self.fail(e),
+                }
                 return;
             }
-            WidgetAction::Cut => editing::cut(&mut screen.data, path).map(|widget| {
-                self.clipboard = Some(widget);
-                let (index, parent) = path.split_last().unwrap();
-                self.open_layers = std::mem::take(&mut self.open_layers)
-                    .into_iter()
-                    .filter_map(|mut branch| {
-                        if branch.starts_with(path) {
-                            return None;
+            WidgetAction::Cut | WidgetAction::Remove => {
+                let clipboard = if matches!(command, WidgetAction::Cut) {
+                    match editing::copy_layers(&screen.data, &roots) {
+                        Ok(copies) => Some(copies),
+                        Err(e) => {
+                            self.fail(e);
+                            return;
                         }
-                        if branch.starts_with(parent)
-                            && let Some(i) = branch.get_mut(parent.len())
-                            && *i > *index
-                        {
-                            *i -= 1;
-                        }
-                        Some(branch)
-                    })
-                    .collect();
-                (!parent.is_empty()).then(|| parent.to_vec())
-            }),
+                    }
+                } else {
+                    None
+                };
+                let mut draft = screen.data.clone();
+                let mut open = self.open_layers.clone();
+                let mut next = if matches!(command, WidgetAction::Cut) {
+                    roots
+                        .first()
+                        .and_then(|p| p.split_last())
+                        .map(|(_, parent)| parent.to_vec())
+                        .filter(|p| !p.is_empty())
+                } else {
+                    None
+                };
+                for root in roots.iter().rev() {
+                    if let Err(e) = editing::cut(&mut draft, root) {
+                        self.fail(e);
+                        return;
+                    }
+                    open = open
+                        .into_iter()
+                        .filter_map(|p| after_removal(p, root))
+                        .collect();
+                    next = next.and_then(|p| after_removal(p, root));
+                }
+                if clipboard.is_some() {
+                    self.clipboard = clipboard;
+                }
+                self.open_layers = open;
+                screen.data = draft;
+                Ok(next)
+            }
             WidgetAction::Paste | WidgetAction::PasteInside | WidgetAction::PasteSibling => {
                 let Some(copy) = self.clipboard.as_ref() else {
                     return;
@@ -739,7 +806,7 @@ impl Studio {
                     _ => parent,
                 };
                 let mut unsupported = None;
-                editing::walk(std::slice::from_ref(copy), &mut |w| {
+                editing::walk(copy, &mut |w| {
                     if let Some(class) = w["class"].as_str() {
                         let supported = match version {
                             super::LvglVersion::V9_6 => {
@@ -763,19 +830,53 @@ impl Studio {
                         version.as_str()
                     ))
                 } else {
-                    editing::paste(&mut screen.data, target, copy).map(Some)
+                    editing::paste_branches(&mut screen.data, target, copy).map(|paths| {
+                        let lead = paths.last().cloned();
+                        batch = Some(paths);
+                        lead
+                    })
                 }
             }
-            WidgetAction::Duplicate => editing::duplicate(&mut screen.data, path).map(Some),
-            WidgetAction::Remove => editing::remove(&mut screen.data, path).map(|()| None),
+            WidgetAction::Reorder(delta) if roots.len() > 1 => {
+                reorder_branches(&mut screen.data, roots, delta, &mut self.open_layers).map(
+                    |paths| {
+                        let lead = paths.last().cloned();
+                        batch = Some(paths);
+                        lead
+                    },
+                )
+            }
+            WidgetAction::Duplicate => {
+                editing::duplicate_branches(&mut screen.data, &roots).map(|paths| {
+                    for source in roots.iter().rev() {
+                        // Rebase current expansion paths to the newly inserted siblings.
+                        let original_parent = &source[..source.len() - 1];
+                        let slot = source.last().unwrap() + 1;
+                        self.open_layers = std::mem::take(&mut self.open_layers)
+                            .into_iter()
+                            .map(|mut p| {
+                                if p.starts_with(original_parent)
+                                    && let Some(i) = p.get_mut(original_parent.len())
+                                    && *i >= slot
+                                {
+                                    *i += 1;
+                                }
+                                p
+                            })
+                            .collect();
+                    }
+                    let lead = paths.last().cloned();
+                    batch = Some(paths);
+                    lead
+                })
+            }
             WidgetAction::Reorder(delta) => {
                 editing::reorder(&mut screen.data, path, delta).map(Some)
             }
         };
         match result {
             Ok(path) => {
-                self.selection = path;
-                self.reveal_selection();
+                self.select_branches(batch.unwrap_or_else(|| path.into_iter().collect()));
                 self.raw = None;
                 self.record();
             }
@@ -960,6 +1061,107 @@ impl LayerTreeDrag {
             });
         }
     }
+}
+
+fn after_removal(mut path: Vec<usize>, source: &[usize]) -> Option<Vec<usize>> {
+    if path.starts_with(source) {
+        return None;
+    }
+    let (&old, parent) = source.split_last()?;
+    if path.starts_with(parent)
+        && let Some(i) = path.get_mut(parent.len())
+        && *i > old
+    {
+        *i -= 1;
+    }
+    Some(path)
+}
+
+fn reorder_branches(
+    screen: &mut Value,
+    mut roots: Vec<Vec<usize>>,
+    delta: isize,
+    open: &mut BTreeSet<Vec<usize>>,
+) -> anyhow::Result<Vec<Vec<usize>>> {
+    let mut draft = screen.clone();
+    let mut expanded = open.clone();
+    if delta > 0 {
+        roots.reverse();
+    }
+    for i in 0..roots.len() {
+        let source = roots[i].clone();
+        let mut neighbor = source.clone();
+        let slot = neighbor.last_mut().unwrap();
+        let Some(next) = slot.checked_add_signed(delta) else {
+            continue;
+        };
+        *slot = next;
+        if roots.contains(&neighbor) || editing::widget(&draft, &neighbor).is_none() {
+            continue;
+        }
+        let placement = if delta > 0 {
+            editing::Placement::After
+        } else {
+            editing::Placement::Before
+        };
+        let dest = editing::move_layer(&mut draft, &source, &neighbor, placement)?;
+        for p in &mut roots {
+            *p = moved_tree_path(std::mem::take(p), &source, &dest);
+        }
+        expanded = expanded
+            .into_iter()
+            .map(|p| moved_tree_path(p, &source, &dest))
+            .collect();
+    }
+    anyhow::ensure!(draft != *screen, "Already at the edge of this layer");
+    *screen = draft;
+    *open = expanded;
+    roots.sort();
+    Ok(roots)
+}
+
+fn move_branches(
+    screen: &mut Value,
+    mut roots: Vec<Vec<usize>>,
+    target: &[usize],
+    placement: editing::Placement,
+    open: &mut BTreeSet<Vec<usize>>,
+) -> anyhow::Result<(Vec<Vec<usize>>, bool)> {
+    anyhow::ensure!(
+        !roots.iter().any(|p| target.starts_with(p)),
+        "Cannot move layers onto their own selection"
+    );
+    let mut draft = screen.clone();
+    let mut target = target.to_vec();
+    let mut expanded = open.clone();
+    // Inserting after a fixed sibling works backwards to preserve tree order.
+    let reverse = placement == editing::Placement::After;
+    if reverse {
+        roots.reverse();
+    }
+    for i in 0..roots.len() {
+        let source = roots[i].clone();
+        let dest = editing::move_layer(&mut draft, &source, &target, placement)?;
+        if dest != source {
+            target = moved_tree_path(target, &source, &dest);
+            for p in &mut roots {
+                *p = moved_tree_path(std::mem::take(p), &source, &dest);
+            }
+            expanded = expanded
+                .into_iter()
+                .map(|p| moved_tree_path(p, &source, &dest))
+                .collect();
+        }
+    }
+    if reverse {
+        roots.reverse();
+    }
+    let changed = draft != *screen;
+    if changed {
+        *screen = draft;
+        *open = expanded;
+    }
+    Ok((roots, changed))
 }
 
 // Keep expanded branches attached to their widgets as the two sibling arrays shift.

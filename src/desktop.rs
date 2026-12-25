@@ -128,7 +128,8 @@ pub struct Studio {
     new_palette: Option<(String, Value)>,
     new_width: u32,
     new_height: u32,
-    clipboard: Option<Value>,
+    clipboard: Option<Vec<Value>>,
+    layer_selection: BTreeSet<Vec<usize>>,
     style_index: usize,
     new_screen: Option<(String, bool, OfficialExample)>,
     lang_entry: String,
@@ -247,6 +248,7 @@ impl Studio {
             new_width: 320,
             new_height: 240,
             clipboard: None,
+            layer_selection: BTreeSet::new(),
             style_index: 0,
             new_screen: None,
             lang_entry: String::new(),
@@ -296,6 +298,7 @@ impl Studio {
         self.error = true;
     }
     fn clear_selection(&mut self) {
+        self.layer_selection.clear();
         self.selection = None;
         self.open_layers = BTreeSet::from([vec![]]);
         self.raw = None;
@@ -1831,7 +1834,7 @@ mod tests {
         h.click(Role::TextInput, "text");
         h.key(cpui::Key::SelectAll);
         h.shortcut(Shortcut::command('c'));
-        assert_eq!(h.app.clipboard.as_ref().unwrap()["name"], "label_1");
+        assert_eq!(h.app.clipboard.as_ref().unwrap()[0]["name"], "label_1");
         h.key(cpui::Key::Delete);
         h.ctx.input.text.push_str("New caption");
         h.shortcut(Shortcut::command('v'));
@@ -1894,6 +1897,65 @@ mod tests {
             h.app.project.as_ref().unwrap().screens[0].data,
             saved.screens[0].data
         );
+        Ok(())
+    }
+
+    #[test]
+    fn layer_multiselect_copies_pastes_and_moves_in_visible_order() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut p = Project::create(&tmp.path().join("UI/test.lvglp"), "test", 320, 240)?;
+        let screen = &mut p.screens[0].data;
+        for name in ["A", "B", "C", "D", "E"] {
+            let path = editing::add(screen, &[], "lv_cont", 240)?;
+            editing::widget_mut(screen, &path).unwrap()["name"] = name.into();
+        }
+        let mut studio = Studio::new();
+        studio.project = Some(p);
+        studio.record();
+        let mut h = Harness::with(Setup::new().size(1400, 1000), studio);
+        let click = |h: &mut Harness<Studio>, name: &str, shift, ctrl| {
+            h.ctx.input.shift = shift;
+            h.ctx.input.command = ctrl;
+            h.click(Role::TreeItem, name);
+            h.ctx.input.shift = false;
+            h.ctx.input.command = false;
+            h.settle();
+        };
+        click(&mut h, "A", false, false);
+        click(&mut h, "C", true, false);
+        click(&mut h, "B", false, true);
+        click(&mut h, "D", false, true);
+        assert_eq!(
+            h.app.layer_selection,
+            BTreeSet::from([vec![0], vec![2], vec![3]])
+        );
+        h.secondary_click(Role::TreeItem, "C");
+        h.click(Role::MenuItem, "Copy");
+        assert_eq!(h.app.clipboard.as_ref().unwrap().len(), 3);
+        h.secondary_click(Role::TreeItem, "E");
+        h.click(Role::MenuItem, "Paste inside");
+        h.settle();
+        let children = |h: &Harness<Studio>| {
+            h.app.project.as_ref().unwrap().screens[0].data["widgets"][4]["children"].clone()
+        };
+        let copies = children(&h);
+        assert_eq!(
+            [&copies[0]["name"], &copies[1]["name"], &copies[2]["name"]],
+            [&json!("A_2"), &json!("C_2"), &json!("D_2")]
+        );
+        let revision = h.app.current;
+        let from = h.get(Role::TreeItem, "C_2").center();
+        let to = h.get(Role::TreeItem, "B").center();
+        h.drag_at(from, to);
+        h.settle();
+        assert_eq!(h.app.current, revision + 1);
+        assert!(children(&h).as_array().unwrap().is_empty());
+        assert_eq!(
+            h.app.layer_selection,
+            BTreeSet::from([vec![1, 0], vec![1, 1], vec![1, 2]])
+        );
+        h.shortcut(Shortcut::command('z'));
+        assert_eq!(children(&h), copies);
         Ok(())
     }
 

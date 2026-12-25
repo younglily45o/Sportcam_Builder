@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub use crate::widget_catalog::WIDGETS;
 
@@ -36,6 +36,16 @@ fn children_mut<'a>(screen: &'a mut Value, parent: &[usize]) -> Result<&'a mut V
     node["children"]
         .as_array_mut()
         .context("Invalid children array")
+}
+
+pub fn selected_roots(selection: &BTreeSet<Vec<usize>>) -> Vec<Vec<usize>> {
+    let mut roots: Vec<Vec<usize>> = Vec::new();
+    for path in selection {
+        if !path.is_empty() && !roots.last().is_some_and(|root| path.starts_with(root)) {
+            roots.push(path.clone());
+        }
+    }
+    roots
 }
 
 pub fn walk<'a>(nodes: &'a [Value], visit: &mut impl FnMut(&'a Value)) {
@@ -101,33 +111,113 @@ fn rebind_keyboards(node: &mut Value, text_areas: &HashMap<String, String>) {
     }
 }
 
-fn copy_branch(screen: &Value, widget: &Value) -> Value {
-    let mut copy = widget.clone();
-    let mut text_areas = HashMap::new();
-    rename(&mut copy, &mut names(screen), &mut text_areas);
-    if !text_areas.is_empty() {
-        rebind_keyboards(&mut copy, &text_areas);
+/// Express a copied selection relative to its nearest shared parent so that
+/// pasting branches from different containers preserves their arrangement.
+pub fn copy_layers(screen: &Value, paths: &[Vec<usize>]) -> Result<Vec<Value>> {
+    let first = paths
+        .first()
+        .and_then(|p| p.split_last())
+        .context("Select a widget")?;
+    let mut common = first.1;
+    for p in paths {
+        let (_, parent) = p.split_last().context("Select a widget")?;
+        common = &common[..common
+            .iter()
+            .zip(parent)
+            .take_while(|(a, b)| a == b)
+            .count()];
     }
-    copy
+    let base = read_layer_origin(screen, common, true, false)?;
+    paths
+        .iter()
+        .map(|path| {
+            let mut branch = widget(screen, path)
+                .context("Layer no longer exists")?
+                .clone();
+            if &path[..path.len() - 1] != common {
+                let origin = read_layer_origin(screen, path, false, false)?;
+                for (axis, key) in ["x", "y"].into_iter().enumerate() {
+                    let offset = origin[axis]
+                        .checked_sub(base[axis])
+                        .context("Layer position is out of range")?;
+                    ensure!(
+                        i16::try_from(offset).is_ok(),
+                        "Position outside LVGL coordinate range"
+                    );
+                    ensure!(
+                        branch["geometry"].is_object() || branch["geometry"].is_null(),
+                        "Invalid layer geometry"
+                    );
+                    branch["geometry"][key] = offset.into();
+                }
+            }
+            Ok(branch)
+        })
+        .collect()
 }
 
-pub fn paste(screen: &mut Value, parent: &[usize], clipboard: &Value) -> Result<Vec<usize>> {
+fn copied_branches(screen: &Value, widgets: &[Value]) -> Vec<Value> {
+    let mut copies = widgets.to_vec();
+    let mut used = names(screen);
+    let mut text_areas = HashMap::new();
+    for node in &mut copies {
+        rename(node, &mut used, &mut text_areas);
+    }
+    for node in &mut copies {
+        rebind_keyboards(node, &text_areas);
+    }
+    copies
+}
+
+pub fn paste_branches(
+    screen: &mut Value,
+    parent: &[usize],
+    widgets: &[Value],
+) -> Result<Vec<Vec<usize>>> {
     layer_origin(screen, parent, true)?;
-    let copy = copy_branch(screen, clipboard);
+    let copies = copied_branches(screen, widgets);
     let children = children_mut(screen, parent)?;
-    let mut path = parent.to_vec();
-    path.push(children.len());
-    children.push(copy);
-    Ok(path)
+    let start = children.len();
+    children.extend(copies);
+    Ok((start..children.len())
+        .map(|i| [parent, &[i]].concat())
+        .collect())
+}
+
+pub fn paste(screen: &mut Value, parent: &[usize], widget: &Value) -> Result<Vec<usize>> {
+    Ok(paste_branches(screen, parent, std::slice::from_ref(widget))?.remove(0))
+}
+
+pub fn duplicate_branches(screen: &mut Value, paths: &[Vec<usize>]) -> Result<Vec<Vec<usize>>> {
+    // Capture all roots before inserting so references across branches can be rebound.
+    let branches = paths
+        .iter()
+        .map(|p| widget(screen, p).cloned().context("Select a widget"))
+        .collect::<Result<Vec<_>>>()?;
+    let copies = copied_branches(screen, &branches);
+    let mut draft = screen.clone();
+    let mut inserted: Vec<Vec<usize>> = Vec::new();
+    for (path, copy) in paths.iter().zip(copies).rev() {
+        let (&i, parent) = path.split_last().context("Empty selection")?;
+        let slot = i + 1;
+        children_mut(&mut draft, parent)?.insert(slot, copy);
+        for other in &mut inserted {
+            if other.starts_with(parent)
+                && let Some(n) = other.get_mut(parent.len())
+                && *n >= slot
+            {
+                *n += 1;
+            }
+        }
+        inserted.push([parent, &[slot]].concat());
+    }
+    inserted.reverse();
+    *screen = draft;
+    Ok(inserted)
 }
 
 pub fn duplicate(screen: &mut Value, path: &[usize]) -> Result<Vec<usize>> {
-    let copy = copy_branch(screen, widget(screen, path).context("Select a widget")?);
-    let (&i, parent) = path.split_last().context("Empty selection")?;
-    children_mut(screen, parent)?.insert(i + 1, copy);
-    let mut next = parent.to_vec();
-    next.push(i + 1);
-    Ok(next)
+    Ok(duplicate_branches(screen, &[path.to_vec()])?.remove(0))
 }
 
 pub fn cut(screen: &mut Value, path: &[usize]) -> Result<Value> {
@@ -180,11 +270,20 @@ pub fn content_offset(w: &Value) -> [i64; 2] {
 }
 
 fn layer_origin(screen: &Value, path: &[usize], content: bool) -> Result<[i64; 2]> {
+    read_layer_origin(screen, path, content, true)
+}
+
+fn read_layer_origin(
+    screen: &Value,
+    path: &[usize],
+    content: bool,
+    check_lock: bool,
+) -> Result<[i64; 2]> {
     let mut origin = [0_i64; 2];
     let mut nodes = &screen["widgets"];
     for (depth, &index) in path.iter().enumerate() {
         let node = nodes.get(index).context("Layer no longer exists")?;
-        ensure!(node["locked"] != true, "Layer is locked");
+        ensure!(!check_lock || node["locked"] != true, "Layer is locked");
         for (total, key) in origin.iter_mut().zip(["x", "y"]) {
             let v = &node["geometry"][key];
             if !v.is_null() {
@@ -363,6 +462,25 @@ mod tests {
         );
         assert_eq!(screen["widgets"][0], original["widgets"][0]);
     }
+    #[test]
+    fn batch_copy_preserves_layout_references_and_nested_selection() {
+        let mut screen = json!({"widgets":[
+            {"name":"group","geometry":{"x":30,"y":10},"children":[
+                {"name":"entry","class":"lv_textarea","geometry":{"x":5,"y":2},"children":[{"name":"caption"}]}]},
+            {"name":"keyboard","class":"lv_kb","assign text area":"entry","geometry":{"x":80,"y":20}}]});
+        let roots = selected_roots(&BTreeSet::from([vec![0, 0], vec![0, 0, 0], vec![1]]));
+        let copies = copy_layers(&screen, &roots).unwrap();
+        assert_eq!(copies.len(), 2);
+        assert_eq!(copies[0]["geometry"], json!({"x":35,"y":12}));
+        let pasted = paste_branches(&mut screen, &[], &copies).unwrap();
+        assert_eq!(pasted, [vec![2], vec![3]]);
+        assert_eq!(
+            screen["widgets"][3]["assign text area"],
+            screen["widgets"][2]["name"]
+        );
+        assert_eq!(screen["widgets"][1]["assign text area"], "entry");
+    }
+
     #[test]
     fn paste_rebinds_keyboards_only_to_text_areas_in_the_copied_branch() {
         let branch = json!({"name":"group","children":[

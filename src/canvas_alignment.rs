@@ -38,7 +38,13 @@ fn anchors(rect: Rect, axis: usize) -> [f32; 3] {
 }
 
 impl Alignment {
-    pub fn new(display: Rect, node: &Node, nodes: &[Node], options: CanvasEditing) -> Self {
+    pub fn new(
+        display: Rect,
+        node: &Node,
+        nodes: &[Node],
+        options: CanvasEditing,
+        moving: &[Vec<usize>],
+    ) -> Self {
         let initial = node.transform.bounds(node.rect);
         // An imported widget may already cross the border. Allow it to shrink without
         // snapping its opposite edge to a new position or increasing the overflow.
@@ -59,10 +65,10 @@ impl Alignment {
         if options.snap_alignment {
             for (axis, targets) in result.targets.iter_mut().enumerate() {
                 targets.extend(anchors(display, axis));
-                for other in nodes
-                    .iter()
-                    .filter(|other| !other.path.starts_with(&node.path))
-                {
+                for other in nodes.iter().filter(|other| {
+                    !other.path.starts_with(&node.path)
+                        && !moving.iter().any(|p| other.path.starts_with(p))
+                }) {
                     let rect = other.transform.bounds(other.rect);
                     let visible = rect.intersect(other.clip);
                     if visible.is_positive() {

@@ -66,6 +66,7 @@ struct CachedImage<T> {
 }
 
 struct Drag {
+    companions: Vec<(Vec<usize>, Rect, Transform)>,
     alignment: Alignment,
     screen: usize,
     path: Vec<usize>,
@@ -285,8 +286,8 @@ fn collect<'a>(
         }
         path.push(index);
         let local = drag
-            .filter(|d| d.path == *path)
-            .map_or_else(|| geometry(widget), |d| d.preview);
+            .and_then(|d| d.preview_for(path))
+            .unwrap_or_else(|| geometry(widget));
         let rect = sized_rect(
             layer.origin + local.left_top() * scale,
             local.size() * scale,
@@ -369,11 +370,41 @@ fn collect<'a>(
     }
 }
 
+impl Drag {
+    fn preview_for(&self, path: &[usize]) -> Option<Rect> {
+        if path == self.path {
+            return Some(self.preview);
+        }
+        let (_, initial, parent) = self.companions.iter().find(|(p, _, _)| p == path)?;
+        let delta = self
+            .parent
+            .vector(self.preview.left_top() - self.initial.left_top());
+        Some(initial.translate(parent.inverse().vector(delta).round()))
+    }
+}
+
 fn apply_drag(root: &mut Value, drag: &Drag) -> bool {
     if drag.initial == drag.preview {
         return false;
     }
-    let Some((&first, rest)) = drag.path.split_first() else {
+    if drag.companions.is_empty() {
+        return commit_geometry(root, &drag.path, drag.initial, drag.preview);
+    }
+    let mut draft = root.clone();
+    if !commit_geometry(&mut draft, &drag.path, drag.initial, drag.preview) {
+        return false;
+    }
+    for (path, initial, _) in &drag.companions {
+        if !commit_geometry(&mut draft, path, *initial, drag.preview_for(path).unwrap()) {
+            return false;
+        }
+    }
+    *root = draft;
+    true
+}
+
+fn commit_geometry(root: &mut Value, path: &[usize], initial: Rect, preview: Rect) -> bool {
+    let Some((&first, rest)) = path.split_first() else {
         return false;
     };
     let Some(mut widget) = root.get_mut("widgets").and_then(|a| a.get_mut(first)) else {
@@ -388,17 +419,17 @@ fn apply_drag(root: &mut Value, drag: &Drag) -> bool {
         };
         widget = next;
     }
-    if flag(&widget["locked"]) || flag(&widget["hidden"]) || geometry(widget) != drag.initial {
+    if flag(&widget["locked"]) || flag(&widget["hidden"]) || geometry(widget) != initial {
         return false;
     }
     let Some(g) = widget.get_mut("geometry").and_then(Value::as_object_mut) else {
         return false;
     };
     for (key, old, value) in [
-        ("x", drag.initial.x, drag.preview.x),
-        ("y", drag.initial.y, drag.preview.y),
-        ("width", drag.initial.w, drag.preview.w),
-        ("height", drag.initial.h, drag.preview.h),
+        ("x", initial.x, preview.x),
+        ("y", initial.y, preview.y),
+        ("width", initial.w, preview.w),
+        ("height", initial.h, preview.h),
     ] {
         if old != value {
             g.insert(key.into(), Value::from(value.round() as i64));
@@ -464,6 +495,23 @@ impl Canvas {
         project: &mut Project,
         screen: usize,
         selected: &mut Option<Vec<usize>>,
+    ) -> bool {
+        self.show_with_layers(
+            ui,
+            project,
+            screen,
+            selected,
+            &std::collections::BTreeSet::new(),
+        )
+    }
+
+    pub fn show_with_layers(
+        &mut self,
+        ui: &mut Ui,
+        project: &mut Project,
+        screen: usize,
+        selected: &mut Option<Vec<usize>>,
+        layers: &std::collections::BTreeSet<Vec<usize>>,
     ) -> bool {
         let tr = translator(ui);
         self.light_workspace = !ui.theme().is_dark();
@@ -699,6 +747,23 @@ impl Canvas {
             } else {
                 hit_at(pointer)
             };
+            let group_move = handle.is_none()
+                && layers.len() > 1
+                && node.is_some_and(|n| layers.contains(&n.path));
+            let roots = if group_move {
+                crate::editing::selected_roots(layers)
+            } else {
+                Vec::new()
+            };
+            let node = if group_move {
+                node.and_then(|hit| {
+                    nodes
+                        .iter()
+                        .find(|n| roots.contains(&n.path) && hit.path.starts_with(&n.path))
+                })
+            } else {
+                node
+            };
             if let Some(drag) = &self.drag {
                 ui.set_cursor(
                     drag.handle
@@ -708,8 +773,22 @@ impl Canvas {
                 ui.set_cursor(handle.map_or(CursorIcon::Grab, |h| h.cursor(n.transform)));
                 if ui.input().pressed {
                     let initial = geometry(n.widget);
+                    let companions = roots
+                        .iter()
+                        .filter(|p| **p != n.path)
+                        .map(|path| {
+                            let other = nodes
+                                .iter()
+                                .find(|other| &other.path == path && !other.locked)?;
+                            Some((path.clone(), geometry(other.widget), other.parent))
+                        })
+                        .collect::<Option<Vec<_>>>();
+                    let Some(companions) = companions else {
+                        return false;
+                    };
                     self.drag = Some(Drag {
-                        alignment: Alignment::new(display, n, &nodes, self.editing),
+                        companions,
+                        alignment: Alignment::new(display, n, &nodes, self.editing, &roots),
                         screen,
                         path: n.path.clone(),
                         parent: n.parent,
@@ -1568,6 +1647,7 @@ mod tests {
             "children":[{"geometry":{"x":3,"y":7,"width":18,"height":9,"extra":1}}]}]});
         let initial = geometry(&screen["widgets"][0]["children"][0]);
         let mut drag = Drag {
+            companions: Vec::new(),
             alignment: Alignment::default(),
             screen: 0,
             path: vec![0, 0],
@@ -1606,15 +1686,18 @@ mod tests {
         canvas: Canvas,
         selected: Option<Vec<usize>>,
         changes: usize,
+        layers: std::collections::BTreeSet<Vec<usize>>,
     }
     impl cpui::App for Editor {
         fn ui(&mut self, ui: &mut Ui) {
             ui.column().w_fill().h_fill().children(|ui| {
-                self.changes +=
-                    usize::from(
-                        self.canvas
-                            .show(ui, &mut self.project, 0, &mut self.selected),
-                    );
+                self.changes += usize::from(self.canvas.show_with_layers(
+                    ui,
+                    &mut self.project,
+                    0,
+                    &mut self.selected,
+                    &self.layers,
+                ));
             });
         }
         fn paint(&mut self, tag: u32, frame: &mut cpui::Frame<'_>, rect: Rect) {
@@ -1635,8 +1718,34 @@ mod tests {
                 },
                 selected: None,
                 changes: 0,
+                layers: Default::default(),
             },
         )
+    }
+
+    #[test]
+    fn moving_selected_layers_on_canvas_translates_each_root_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = Project::create(&dir.path().join("test.lvglp"), "test", 100, 100).unwrap();
+        p.screens[0].data["widgets"] = json!([
+          {"widget":"Container","geometry":{"x":5,"y":5,"width":30,"height":30},"children":[{"widget":"Label","geometry":{"x":2,"y":2,"width":5,"height":5}}]},
+          {"widget":"Container","geometry":{"x":50,"y":5,"width":20,"height":20}}
+        ]);
+        let mut h = harness(p);
+        h.app.selected = Some(vec![1]);
+        h.app.layers = [vec![0], vec![0, 0], vec![1]].into_iter().collect();
+        h.app.canvas.editing.snap_alignment = false;
+        let origin = h.get(Role::Image, "Screen canvas").rect().center() - Point::splat(50.);
+        h.drag_at(
+            (origin.x + 60., origin.y + 15.),
+            (origin.x + 66., origin.y + 23.),
+        );
+        let widgets = &h.app.project.screens[0].data["widgets"];
+        assert_eq!(widgets[0]["geometry"]["x"], 11);
+        assert_eq!(widgets[1]["geometry"]["x"], 56);
+        assert_eq!(widgets[0]["geometry"]["y"], 13);
+        assert_eq!(widgets[0]["children"][0]["geometry"]["x"], 2);
+        assert_eq!(h.app.changes, 1);
     }
 
     #[test]
