@@ -38,7 +38,7 @@ sportcam-builder inspect PROJECT
 sportcam-builder copy PROJECT DESTINATION
 sportcam-builder new DESTINATION NAME WIDTH HEIGHT [7|9.6]
 sportcam-builder export PROJECT OUTPUT_DIR [all|screens|images|fonts|palette|languages]
-sportcam-builder export PROJECT OUTPUT_DIR UIFlowLVGL
+sportcam-builder export PROJECT OUTPUT_DIR LVGL_SPORTCAM
 sportcam-builder font-bins PROJECT OUTPUT_DIR
 sportcam-builder language-export PROJECT OUTPUT.xlsx|OUTPUT.csv
 sportcam-builder language-import PROJECT INPUT.xlsx|INPUT.csv
@@ -116,10 +116,9 @@ fn run(args: Vec<OsString>) -> Result<()> {
             sportcam_builder::fontbin::export(&project, Path::new(&args[2]))?
         ),
         "export"
-            if args
-                .get(3)
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s.eq_ignore_ascii_case("UIFlowLVGL")) =>
+            if args.get(3).and_then(|s| s.to_str()).is_some_and(|s| {
+                s.eq_ignore_ascii_case("LVGL_SPORTCAM") || s.eq_ignore_ascii_case("UIFlowLVGL")
+            }) =>
         {
             println!("{}", export::uiflow::export(&project, Path::new(&args[2]))?);
         }

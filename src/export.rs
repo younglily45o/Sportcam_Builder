@@ -123,8 +123,17 @@ fn write_export(
         project.lvgl_version()?
     };
     let stage = crate::publish::stage(destination)?;
-    let dir = stage.path();
+    // Stage the entire tree so a first export can also create the chosen parent.
+    let nested = uiflow
+        && !destination
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("LVGL_SPORTCAM"));
+    let relative_root = if nested { "LVGL_SPORTCAM" } else { "" };
+    let root = output_folder(stage.path(), relative_root)?;
+    let dir = root.as_path();
+    let layout = |generic, camera| if uiflow { camera } else { generic };
     let mut notes = BTreeSet::new();
+    let mut obsolete = Vec::new();
     warn_fields(
         &project.manifest,
         &[
@@ -151,7 +160,7 @@ fn write_export(
     }
     let mut images = assets::Images::new();
     if scope.includes(Scope::Images) {
-        let folder = output_folder(dir, "ui/images")?;
+        let folder = output_folder(dir, layout("ui/images", "Resource/Images"))?;
         images = if modern {
             v9::images(project, &folder, uiflow)?
         } else {
@@ -174,7 +183,7 @@ fn write_export(
     let fonts = if scope.includes(Scope::Fonts) {
         fonts::export(
             project,
-            &output_folder(dir, "ui/fonts")?,
+            &output_folder(dir, layout("ui/fonts", "Resource/Fonts"))?,
             &mut notes,
             version,
             uiflow,
@@ -185,13 +194,13 @@ fn write_export(
     if scope.includes(Scope::Languages) {
         strings::export(
             project.language.as_ref(),
-            &output_folder(dir, "ui/languages")?,
+            &output_folder(dir, layout("ui/languages", "Resource/Languages"))?,
         )?;
     }
     let widget_count = if scope.includes(Scope::Screens) {
         write_screens(
             project,
-            &output_folder(dir, "ui/screens")?,
+            &output_folder(dir, layout("ui/screens", "UIFlowLVGL"))?,
             &images,
             &mut notes,
             modern,
@@ -212,11 +221,11 @@ fn write_export(
         );
     } else {
         fs::write(
-            output_folder(dir, "ui/include")?.join("builder_ui.h"),
+            output_folder(dir, layout("ui/include", ""))?.join("builder_ui.h"),
             if modern { v9::HEADER } else { HEADER },
         )?;
         if uiflow {
-            uiflow::adapter(project, dir, destination)?;
+            obsolete = uiflow::adapter(project, dir, &destination.join(relative_root))?;
         } else if !modern {
             match firmware::validate(project, field(&project.manifest["project"], "name")?, false) {
                 Ok(()) => {
@@ -280,7 +289,7 @@ fn write_export(
         writeln!(report, "- {note}")?;
     }
     fs::write(dir.join("EXPORT.txt"), report)?;
-    crate::publish::directory(dir, destination)?;
+    crate::publish::directory_pruning(stage.path(), destination, &obsolete)?;
     Ok(summary)
 }
 
@@ -335,7 +344,13 @@ fn write_screens(
             widgets::screen(&data, i, images, notes, &palette)
         })
         .with_context(|| format!("export screen {}", screen.path))?;
-        fs::write(dir.join(format!("screen_{i}.c")), code)?;
+        let path = if uiflow {
+            let symbol = uiflow::screen_symbol(name);
+            output_folder(dir, &symbol)?.join(format!("{symbol}.c"))
+        } else {
+            dir.join(format!("screen_{i}.c"))
+        };
+        fs::write(path, code)?;
         count += n;
         writeln!(
             factories,

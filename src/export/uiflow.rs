@@ -1,7 +1,7 @@
 //! LVGL 9.6 firmware entry points, generated from the open editor project.
 use super::*;
 
-pub(super) const GUIDE: &str = "Compile the C files under ui/ and firmware/ with LVGL 9.6.x. Add ui/include, firmware and the directory containing lvgl.h to the include path. Enable the widgets used by the project in lv_conf.h. After display initialization call UIFlowLVGL() and load the desired page with lv_screen_load(page). Each page also exposes page_create(). Event callbacks take lv_event_t *. Keep your callback implementations when merging into another source tree. For an existing Novatek 9.6 plugin, define BUILDER_NOVATEK_API and include the SDK plugin headers and implementation.\n\n";
+pub(super) const GUIDE: &str = "Compile the generated C files under UIFlowLVGL/ and Resource/ with LVGL 9.6.x. Add LVGL_SPORTCAM and the directory containing lvgl.h to the include path. For an SDK with explicit source lists, include UIFlowLVGL/builder_ui.c, Resource/Fonts/fonts.c and Resource/Languages/languages.c along with the generated pages and assets. Enable the widgets used by the project in lv_conf.h. After display initialization call UIFlowLVGL() and load the desired page with lv_screen_load(page). Each page also exposes page_create(). Event callbacks take lv_event_t *. Keep your callback implementations when merging into another source tree. For an existing Novatek 9.6 plugin, define BUILDER_NOVATEK_API and include the SDK plugin headers and implementation.\n\n";
 
 pub fn available(p: &Project) -> bool {
     p.lvgl_version().ok() == Some(LvglVersion::V9_6)
@@ -32,33 +32,178 @@ pub(super) fn screen_symbol(name: &str) -> String {
     symbol
 }
 
-// Existing SDK page headers can also contain hand-written declarations.
-fn public_header(stage: &Path, existing: &Path, generated: &str) -> Result<()> {
-    let include = format!("#include \"{generated}\"");
-    let mut bytes = if existing.try_exists()? {
-        ensure!(
-            crate::project::file_type(existing)?.is_file(),
-            "invalid header {}",
-            existing.display()
-        );
-        fs::read(existing)?
-    } else {
-        Vec::new()
-    };
-    if !bytes
-        .windows(include.len())
-        .any(|part| part == include.as_bytes())
-    {
-        bytes.extend(format!("\n{include}\n").bytes());
+fn read_existing(path: &Path) -> Result<Vec<u8>> {
+    if !path.try_exists()? {
+        return Ok(Vec::new());
     }
-    fs::write(stage, bytes)?;
+    ensure!(
+        crate::project::file_type(path)?.is_file(),
+        "expected a regular file: {}",
+        path.display()
+    );
+    Ok(fs::read(path)?)
+}
+
+// Reinsert the generated section at its original include/marker, preserving SDK bytes around it.
+fn merge_section(path: &Path, legacy: &str, generated: &str, append: bool) -> Result<Vec<u8>> {
+    let previous = read_existing(path)?;
+    let name = path.display();
+    const BEGIN: &str = "/* Sportcam Builder: begin generated section */";
+    const END: &str = "/* Sportcam Builder: end generated section */";
+    let include = format!("#include \"{legacy}\"");
+    let block = format!("{BEGIN}\n{generated}\n{END}\n");
+    let mut result = Vec::new();
+    let mut inserted = false;
+    let mut inside = false;
+    for line in previous.split_inclusive(|&b| b == b'\n') {
+        let text = line.trim_ascii();
+        if text == BEGIN.as_bytes() || text == include.as_bytes() {
+            ensure!(!inserted, "duplicate generated declarations in {name}");
+            result.extend_from_slice(block.as_bytes());
+            inserted = true;
+            inside = text == BEGIN.as_bytes();
+        } else if text == END.as_bytes() {
+            ensure!(inside, "unexpected end of generated declarations in {name}");
+            inside = false;
+        } else if !inside {
+            result.extend_from_slice(line);
+        }
+    }
+    ensure!(!inside, "missing end of generated declarations in {name}");
+    if !inserted && append {
+        if !result.is_empty() && !result.ends_with(b"\n") {
+            result.push(b'\n');
+        }
+        result.extend_from_slice(block.as_bytes());
+    }
+    Ok(result)
+}
+
+fn callback_stub(name: &str) -> String {
+    format!("void {name}(lv_event_t *event) {{ (void)event; }}")
+}
+
+fn page_callbacks(
+    folder: &Path,
+    prior: &Path,
+    name: &str,
+    mut pending: BTreeSet<&str>,
+) -> Result<()> {
+    const FILE_MARK: &str = "/* Sportcam Builder event callbacks */";
+    const PREFIX: &str = "/* Sportcam Builder callback: ";
+    let filename = format!("{name}EventCallback.c");
+    let existing = prior.join(&filename);
+    let previous = read_existing(&existing)?;
+    let legacy = format!("{name}Defaults.inc");
+    let include = format!("#include \"{legacy}\"");
+    let mut result = Vec::new();
+    let mut managed = false;
+    if !existing.try_exists()? {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        writeln_bytes(&mut result, &format!("#include \"{name}.h\""));
+        writeln_bytes(&mut result, FILE_MARK);
+        managed = true;
+    }
+    let mut lines = previous.split_inclusive(|&b| b == b'\n').peekable();
+    while let Some(line) = lines.next() {
+        let text = line.trim_ascii();
+        if text == include.as_bytes() {
+            let old = read_existing(&prior.join(&legacy))?;
+            // An edited legacy include is application code. Inline it verbatim.
+            let pristine = old.split(|&b| b == b'\n').all(|line| {
+                let line = line.trim_ascii();
+                line.is_empty()
+                    || std::str::from_utf8(line)
+                        .ok()
+                        .and_then(|s| s.strip_prefix("void ")?.split_once('('))
+                        .is_some_and(|(cb, _)| {
+                            firmware::identifier(cb) && callback_stub(cb).as_bytes() == line
+                        })
+            });
+            if pristine {
+                writeln_bytes(&mut result, FILE_MARK);
+                managed = true;
+            } else {
+                result.extend_from_slice(&old);
+                result.push(b'\n');
+            }
+            continue;
+        }
+        if text == FILE_MARK.as_bytes() {
+            managed = true;
+        }
+        if let Some(cb) = std::str::from_utf8(text)
+            .ok()
+            .and_then(|s| s.strip_prefix(PREFIX)?.strip_suffix(" */"))
+        {
+            let required = pending.remove(cb);
+            if !required
+                && lines
+                    .peek()
+                    .is_some_and(|next| next.trim_ascii() == callback_stub(cb).as_bytes())
+            {
+                lines.next();
+                continue;
+            }
+        }
+        result.extend_from_slice(line);
+    }
+    if managed {
+        for cb in pending {
+            if !result.ends_with(b"\n") {
+                result.push(b'\n');
+            }
+            writeln_bytes(&mut result, &format!("{PREFIX}{cb} */"));
+            writeln_bytes(&mut result, &callback_stub(cb));
+        }
+    }
+    if result != previous {
+        fs::write(folder.join(filename), result)?;
+    }
     Ok(())
 }
 
-pub(super) fn adapter(p: &Project, dir: &Path, destination: &Path) -> Result<()> {
-    let firmware_dir = output_folder(dir, "firmware")?;
-    let pages = output_folder(&firmware_dir, "UIFlowLVGL")?;
-    let existing = destination.join("firmware/UIFlowLVGL");
+fn writeln_bytes(buffer: &mut Vec<u8>, line: &str) {
+    buffer.extend_from_slice(line.as_bytes());
+    buffer.push(b'\n');
+}
+
+// Retire only byte-identical old output; keep modified companion files for manual review.
+fn retire(
+    path: PathBuf,
+    owner: &Path,
+    generated: &str,
+    obsolete: &mut Vec<(PathBuf, Vec<u8>)>,
+) -> Result<()> {
+    if path.try_exists()?
+        && crate::project::file_type(&path)?.is_file()
+        && fs::read(&path)? == generated.as_bytes()
+    {
+        let include = format!(
+            "#include \"{}\"",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        );
+        if !read_existing(owner)?
+            .split(|&b| b == b'\n')
+            .any(|line| line.trim_ascii() == include.as_bytes())
+        {
+            return Ok(());
+        }
+        obsolete.push((path, generated.as_bytes().to_vec()));
+    }
+    Ok(())
+}
+
+pub(super) fn adapter(
+    p: &Project,
+    dir: &Path,
+    destination: &Path,
+) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+    let mut obsolete = Vec::new();
+    let pages = output_folder(dir, "UIFlowLVGL")?;
+    let existing = destination.join("UIFlowLVGL");
     let mut header = String::from(
         "#pragma once\n#include \"builder_ui.h\"\n#ifdef BUILDER_NOVATEK_API\n#include \"Resource/Plugin/lvgl_plugin.h\"\n#endif\n#ifdef __cplusplus\nextern \"C\" {\n#endif\nvoid UIFlowLVGL(void);\n",
     );
@@ -87,6 +232,16 @@ pub(super) fn adapter(p: &Project, dir: &Path, destination: &Path) -> Result<()>
         let mut c = format!(
             "#include \"UIFlowLVGL/UIFlowLVGL.h\"\n#include \"{name}.h\"\n#include <string.h>\n"
         );
+        let source = folder.join(format!("{name}.c"));
+        let widget_code = fs::read_to_string(&source)?;
+        retire(
+            prior.join("builder_widgets.inc"),
+            &prior.join(format!("{name}.c")),
+            &widget_code,
+            &mut obsolete,
+        )?;
+        c.push_str(&widget_code);
+        c.push('\n');
         let widgets = firmware::all_widgets(&screen.data)?;
         let events: BTreeSet<_> = std::iter::once(&screen.data)
             .chain(widgets.iter().copied())
@@ -134,7 +289,7 @@ pub(super) fn adapter(p: &Project, dir: &Path, destination: &Path) -> Result<()>
             c,
             "static void created(const char *screen, const char *widget, lv_obj_t *object) {{\n{bind}}}\nstatic lv_event_cb_t resolve(const char *callback) {{\n    (void)callback;"
         )?;
-        let mut defaults = String::new();
+        let mut defaults = BTreeSet::new();
         for cb in events {
             writeln!(h, "void {cb}(lv_event_t *event);")?;
             writeln!(
@@ -145,20 +300,23 @@ pub(super) fn adapter(p: &Project, dir: &Path, destination: &Path) -> Result<()>
             if (!root_events.contains(cb) || firmware::event_callback(&screen.data) == Some(cb))
                 && emitted.insert(cb)
             {
-                writeln!(defaults, "void {cb}(lv_event_t *event) {{ (void)event; }}")?;
+                defaults.insert(cb);
             }
         }
-        let definitions = format!("{name}Defaults.inc");
-        if !defaults.is_empty() || prior.join(&definitions).try_exists()? {
-            let stub = format!("{name}EventCallback.c");
-            fs::write(folder.join(&definitions), defaults)?;
-            if !prior.join(&stub).try_exists()? {
-                fs::write(
-                    folder.join(stub),
-                    format!("#include \"{name}.h\"\n#include \"{definitions}\"\n"),
-                )?;
+        let legacy_defaults = prior.join(format!("{name}Defaults.inc"));
+        if legacy_defaults.try_exists()? {
+            let mut stubs = String::new();
+            for cb in &defaults {
+                writeln!(stubs, "{}", callback_stub(cb))?;
             }
+            retire(
+                legacy_defaults,
+                &prior.join(format!("{name}EventCallback.c")),
+                &stubs,
+                &mut obsolete,
+            )?;
         }
+        page_callbacks(&folder, &prior, &name, defaults)?;
         writeln!(
             c,
             "    return NULL;\n}}\nlv_obj_t *{name}_create(void) {{\n    static const builder_hooks_t hooks = {{ .event = resolve, .created = created,\n#ifdef BUILDER_NOVATEK_API\n        .screen = lv_plugin_scr_create,\n#endif\n    }};\n    return builder_screen_create({}, NULL, &hooks);\n}}",
@@ -168,11 +326,16 @@ pub(super) fn adapter(p: &Project, dir: &Path, destination: &Path) -> Result<()>
             h,
             "lv_obj_t *{name}_create(void);\n#ifdef __cplusplus\n}}\n#endif"
         )?;
-        let generated = format!("{name}Widgets.h");
-        fs::write(folder.join(&generated), h)?;
+        retire(
+            prior.join(format!("{name}Widgets.h")),
+            &prior.join(format!("{name}.h")),
+            &h,
+            &mut obsolete,
+        )?;
         let public = format!("{name}.h");
-        public_header(&folder.join(&public), &prior.join(&public), &generated)?;
-        fs::write(folder.join(format!("{name}.c")), c)?;
+        let merged = merge_section(&prior.join(&public), &format!("{name}Widgets.h"), &h, true)?;
+        fs::write(folder.join(public), merged)?;
+        fs::write(source, c)?;
     }
 
     for image in array(&p.manifest, "images")? {
@@ -188,7 +351,7 @@ pub(super) fn adapter(p: &Project, dir: &Path, destination: &Path) -> Result<()>
     firmware::resource_tables(
         p,
         "UIFlowLVGL",
-        &firmware_dir,
+        dir,
         Scope::All,
         true,
         &mut header,
@@ -201,18 +364,86 @@ pub(super) fn adapter(p: &Project, dir: &Path, destination: &Path) -> Result<()>
         entry,
         "#endif\nvoid UIFlowLVGL(void) {{\n#ifdef BUILDER_NOVATEK_API\n    static bool installed;\n    if (!installed) {{\n        lv_plugin_init();\n        if (lv_plugin_install_resource(&lv_plugin_UIFlowLVGL_res) != LV_PLUG_SUCCESS) return;\n        installed = true;\n    }}\n#endif\n{create}}}"
     )?;
-    fs::write(pages.join("UIFlowLVGL_generated.h"), header)?;
-    fs::write(pages.join("UIFlowLVGL_generated.inc"), entry)?;
-    public_header(
-        &pages.join("UIFlowLVGL.h"),
+    retire(
+        existing.join("UIFlowLVGL_generated.h"),
         &existing.join("UIFlowLVGL.h"),
-        "UIFlowLVGL_generated.h",
+        &header,
+        &mut obsolete,
     )?;
-    if !existing.join("UIFlowLVGL.c").try_exists()? {
+    retire(
+        existing.join("UIFlowLVGL_generated.inc"),
+        &existing.join("UIFlowLVGL.c"),
+        &entry,
+        &mut obsolete,
+    )?;
+    fs::write(
+        pages.join("UIFlowLVGL.h"),
+        merge_section(
+            &existing.join("UIFlowLVGL.h"),
+            "UIFlowLVGL_generated.h",
+            &header,
+            true,
+        )?,
+    )?;
+    let main = existing.join("UIFlowLVGL.c");
+    fs::write(
+        pages.join("UIFlowLVGL.c"),
+        merge_section(
+            &main,
+            "UIFlowLVGL_generated.inc",
+            &entry,
+            !main.try_exists()?,
+        )?,
+    )?;
+    Ok(obsolete)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merged_page_keeps_business_code_across_exports() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path();
+        let header = path.join("Photo.h");
         fs::write(
-            pages.join("UIFlowLVGL.c"),
-            "#include \"UIFlowLVGL_generated.inc\"\n",
+            &header,
+            "#include \"PhotoWidgets.h\"\r\nvoid custom(void);\r\n",
         )?;
+        fs::write(
+            &header,
+            merge_section(&header, "PhotoWidgets.h", "int first;", true)?,
+        )?;
+        let next = merge_section(&header, "PhotoWidgets.h", "int second;", true)?;
+        let next = std::str::from_utf8(&next)?;
+        assert!(next.contains("int second;") && next.contains("void custom(void);\r\n"));
+        assert!(!next.contains("PhotoWidgets.h") && !next.contains("first"));
+
+        let callbacks = path.join("PhotoEventCallback.c");
+        fs::write(
+            &callbacks,
+            "#include \"Photo.h\"\n#include \"PhotoDefaults.inc\"\n",
+        )?;
+        fs::write(path.join("PhotoDefaults.inc"), callback_stub("on_open"))?;
+        page_callbacks(path, path, "Photo", BTreeSet::from(["on_open", "on_close"]))?;
+        let initial = fs::read_to_string(&callbacks)?;
+        assert!(!initial.contains("Defaults.inc"));
+        let edited = initial.replace(
+            &callback_stub("on_open"),
+            "void on_open(lv_event_t *event) { business(event); }",
+        );
+        fs::write(&callbacks, edited)?;
+        let events = BTreeSet::from(["on_open", "on_press"]);
+        page_callbacks(path, path, "Photo", events.clone())?;
+        let updated = fs::read_to_string(&callbacks)?;
+        assert!(
+            updated.contains("business(event)") && updated.contains(&callback_stub("on_press"))
+        );
+        assert_eq!(updated.matches("void on_open(").count(), 1);
+        assert!(!updated.contains("on_close"));
+        page_callbacks(path, path, "Photo", events)?;
+        assert_eq!(updated, fs::read_to_string(callbacks)?);
+        Ok(())
     }
-    Ok(())
 }

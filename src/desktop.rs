@@ -493,7 +493,10 @@ impl Studio {
                         .unwrap_or("CameraUI"),
                     format.extension()
                 )),
-            Picker::UIFlowOutput | Picker::Export(_) => FileDialog::open_folder()
+            Picker::UIFlowOutput => {
+                FileDialog::open_folder().title(tr("Choose LVGL_SPORTCAM or its parent folder"))
+            }
+            Picker::Export(_) => FileDialog::open_folder()
                 .title(tr("Choose C output folder (replace matching files)")),
         };
         self.picker = Some(operation);
@@ -725,8 +728,17 @@ impl Studio {
                         .icon(IconName::Code)
                         .response();
                     ui.dropdown_menu(&trigger).children(|ui| {
+                        let camera_export =
+                            self.project.as_ref().is_some_and(export::uiflow::available);
+                        let label = if camera_export {
+                            "Export as LVGL_SPORTCAM…"
+                        } else {
+                            "LVGL_SPORTCAM (requires LVGL 9.6)"
+                        };
+                        if ui.menu_item(tr(label)).disabled(!camera_export).clicked() {
+                            self.pick(ui, Picker::UIFlowOutput);
+                        }
                         for (label, scope) in [
-                            ("Full project", export::Scope::All),
                             ("Screens", export::Scope::Screens),
                             ("Images", export::Scope::Images),
                             ("Fonts", export::Scope::Fonts),
@@ -740,22 +752,9 @@ impl Studio {
                             {
                                 continue;
                             }
-                            let label = if scope == export::Scope::All
-                                && self.project.as_ref().is_some_and(|p| {
-                                    p.lvgl_version().ok() == Some(LvglVersion::V9_6)
-                                }) {
-                                "Generic LVGL (full project)"
-                            } else {
-                                label
-                            };
                             if ui.menu_item(tr(label)).clicked() {
                                 self.export_after_edit = Some(scope);
                             }
-                        }
-                        if self.project.as_ref().is_some_and(export::uiflow::available)
-                            && ui.menu_item("UIFlowLVGL…").clicked()
-                        {
-                            self.pick(ui, Picker::UIFlowOutput);
                         }
                     });
                 }
@@ -2643,16 +2642,48 @@ mod tests {
         )?);
         let mut h = Harness::with(Setup::new().size(1360, 850), studio);
         h.click(Role::Button, "Export C…");
-        h.get(Role::MenuItem, "Generic LVGL (full project)");
-        let (id, _) = h.click(Role::MenuItem, "UIFlowLVGL…").file_dialog.unwrap();
+        let (id, _) = h
+            .click(Role::MenuItem, "Export as LVGL_SPORTCAM…")
+            .file_dialog
+            .unwrap();
         let out = temp.path().join("output");
         h.ctx.input.file_dialog = Some((id, vec![out.clone()]));
         h.frame();
         assert!(
-            out.join("firmware/UIFlowLVGL/UIFlowLVGL.c").is_file(),
+            out.join("LVGL_SPORTCAM/UIFlowLVGL/UIFlowLVGL.c").is_file(),
             "{}",
             h.app.status
         );
+        let camera = out.join("LVGL_SPORTCAM");
+        let project = h.app.project.as_ref().unwrap();
+        let page = project.screens[0].data["name"].as_str().unwrap();
+        let folder = camera.join("UIFlowLVGL").join(page);
+        assert!(!folder.join("builder_widgets.inc").exists());
+        assert!(
+            std::fs::read_to_string(folder.join(format!("{page}.c")))?
+                .contains("lv_obj_t *builder_screen_0(")
+        );
+        assert!(
+            std::fs::read_to_string(folder.join(format!("{page}.h")))?
+                .contains(&format!("{page}_create(void)"))
+        );
+        for file in [
+            "Resource/Images/images.c",
+            "Resource/Fonts/fonts.c",
+            "Resource/Languages/languages.c",
+            "builder_ui.h",
+        ] {
+            assert!(camera.join(file).is_file(), "{file}");
+        }
+        let callback = folder.join(format!("{page}EventCallback.c"));
+        std::fs::write(&callback, "/* application callback */")?;
+        export::uiflow::export(project, &camera)?;
+        assert_eq!(
+            std::fs::read_to_string(callback)?,
+            "/* application callback */"
+        );
+        assert!(!camera.join("LVGL_SPORTCAM").exists());
+        assert!(!out.join("ui").exists() && !out.join("firmware").exists());
         Ok(())
     }
 

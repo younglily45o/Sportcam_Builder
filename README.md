@@ -11,7 +11,7 @@
 1. 在 Releases 的 **Assets** 中下载 `Sportcam-Builder-<版本>-windows-x64-setup.exe`，双击后在安装向导中选择目录。默认安装在 `%LOCALAPPDATA%\Programs\Sportcam Builder`，覆盖安装会带出上次选择的位置。在安装完成页，可以分别勾选「启动 Sportcam Builder」和「创建桌面快捷方式」，点击「完成」后生效。也可以从开始菜单打开编辑器。早期版本提供 ZIP，可解压后运行。
 2. 点击 **New** 新建工程，或点击 **Open** 打开已有的 `.sqlite` 或 `.lvglp` 工程。也可以把工程文件拖入窗口。
 3. 在 **Design → Widget box** 中拖一个控件到画布。拖动时，绿色边框标出松手后接收它的父控件。选中控件后，在 **Properties** 调整属性，在 **Styles** 设置外观。
-4. 按 `Ctrl+S` 保存。点击 **Run** 在画布中试用控件，或选择 **Export C… → Full project**，选择代码和资源的导出目录。
+4. 按 `Ctrl+S` 保存。点击 **Run** 在画布中试用控件，或选择 **导出 C… → 导出为 LVGL_SPORTCAM…**，选择代码和资源的导出目录。
 
 安装目录中的 `sportcam-editor.exe` 提供图形编辑界面，`sportcam-builder.exe` 保留命令行和双击打开工程的入口。移动安装位置时，重新运行安装包并选择新目录，向导会更新开始菜单快捷方式，保留用户工程。
 
@@ -60,21 +60,24 @@ LVGL 9.6 工程默认使用 16 bpp。全量导出后，将 `ui/` 下的 C 文件
 
 ## UIFlowLVGL 导出（LVGL 9.6）
 
-打开 9.6 工程，选择 **导出 C… → UIFlowLVGL…**，指定输出目录即可。此入口也支持原版相机的 `UIFlowLVGL.lvglp` 及其 SQLite 副本。编辑器直接用 Rust 生成页面、图片、字体和语言表，可离线使用。命令行入口为：
+打开 9.6 工程，选择 **导出 C… → 导出为 LVGL_SPORTCAM…**，指定输出目录即可。此入口也支持原版相机的 `UIFlowLVGL.lvglp` 及其 SQLite 副本。编辑器直接用 Rust 生成页面、图片、字体和语言表，可离线使用。命令行入口为：
 
 ```sh
-sportcam-builder export Camera.sqlite output UIFlowLVGL
+sportcam-builder export Camera.sqlite output LVGL_SPORTCAM
 ```
 
-- `firmware/UIFlowLVGL/` 包含总入口和每页的创建函数、控件句柄、事件回调。在 `<页面名>EventCallback.c` 中用业务回调实现替换默认回调的 include。重复导出到同一目录会保留这个文件和页面头文件中的业务声明。
-- `ui/` 包含 LVGL 9.6 页面构造代码与资源。编译 `ui/`、`firmware/` 下的 C 文件，将 `ui/include`、`firmware` 和包含 `lvgl.h` 的目录加入头文件路径。初始化显示后调用 `UIFlowLVGL()`，再用 `lv_screen_load(页面变量)` 显示首页。
-- 对接已有联咏 9.6 固件插件时，定义 `BUILDER_NOVATEK_API` 并编译 `firmware/Resource/Languages/` 中的语言表。向有手写代码的 SDK 合并首次导出时，保留其业务回调、初始化逻辑和已有声明。使用 SDK 自带的设计文件再生成规则时，还需同步设计源或调整构建规则。
+输出目录中会生成 `LVGL_SPORTCAM/`。也可以直接选择已有的 `LVGL_SPORTCAM/` 合并导出。
+
+- `UIFlowLVGL/<页面名>/` 中的 `<页面名>.c` 包含页面和控件创建代码，`<页面名>.h` 包含公共声明，有回调时生成 `<页面名>EventCallback.c`。可直接修改回调函数体；保留函数上方的标记，重复导出会补充新回调并保留已修改的实现。手写声明放在头文件的生成标记外。已有 SDK 的手写回调文件仍由业务代码维护。覆盖旧导出时，与本次生成内容逐字节一致的旧辅助文件会一并移除；内容有差异的旧文件保留，便于核对手工改动。
+- `Resource/Images/`、`Resource/Fonts/`、`Resource/Languages/` 分别包含图片、字体和语言表。公共头文件 `builder_ui.h` 放在 `LVGL_SPORTCAM/` 根目录。
+- 将根目录及包含 `lvgl.h` 的目录加入头文件路径，编译导出的 C 文件。手工列举源文件的 SDK 还需纳入 `UIFlowLVGL/builder_ui.c`、`Resource/Fonts/fonts.c`、`Resource/Languages/languages.c` 和项目对应的资源及页面。对接联咏插件时定义 `BUILDER_NOVATEK_API`。使用 SDK 的设计文件再生成规则时，需同步设计源或调整规则，避免构建时覆盖页面。
+- 从旧版导出迁移时，请先将 `firmware/UIFlowLVGL/` 中手改的回调、头文件及入口合并到新目录的 `UIFlowLVGL/`，再导出。编译时使用新目录中的文件，避免重复定义。
 
 ## LVGL 7 固件导出
 
 C 代码和 BIN 字体均可重复导出到已有目录，只覆盖本次生成的同名文件。
 
-**Export C…** 支持全量导出，也可单独导出页面、图片、字体、调色板或语言表。导出完成后，查看输出目录中的 `EXPORT.txt`，核对字体缺字、资源转换和控件属性提示。工具箱中标为 **Requires newer LVGL** 的控件需要更高版本的 LVGL。
+**导出 C…** 可单独导出页面、图片、字体、调色板或语言表。导出完成后，查看输出目录中的 `EXPORT.txt`，核对字体缺字、资源转换和控件属性提示。工具箱中标为 **Requires newer LVGL** 的控件需要更高版本的 LVGL。
 
 | 导出路径                                         | 内容                                                                     |
 | ------------------------------------------------ | ------------------------------------------------------------------------ |

@@ -185,7 +185,16 @@ pub(super) fn export(
             let data = fs::read(&path).with_context(|| format!("read font {}", path.display()))?;
             let font = FontRef::try_from_slice(&data)
                 .with_context(|| format!("parse {}", path.display()))?;
-            let mut file = BufWriter::new(fs::File::create(dir.join(format!("font_{i}.c")))?);
+            let filename = if native_only {
+                ensure!(
+                    !symbol.eq_ignore_ascii_case("fonts"),
+                    "font filename conflicts with fonts.c"
+                );
+                format!("{symbol}.c")
+            } else {
+                format!("font_{i}.c")
+            };
+            let mut file = BufWriter::new(fs::File::create(dir.join(filename))?);
             writeln!(
                 file,
                 "#include \"builder_ui.h\"\n#define BUILDER_FONT {symbol}"

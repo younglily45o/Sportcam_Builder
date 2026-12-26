@@ -50,6 +50,14 @@ pub(crate) fn stage(destination: &Path) -> Result<TempDir> {
 }
 
 pub(crate) fn directory(stage: &Path, destination: &Path) -> Result<()> {
+    directory_pruning(stage, destination, &[])
+}
+
+pub(crate) fn directory_pruning(
+    stage: &Path,
+    destination: &Path,
+    obsolete: &[(PathBuf, Vec<u8>)],
+) -> Result<()> {
     let key = if entry_exists(destination)? {
         destination.canonicalize()?
     } else {
@@ -62,10 +70,18 @@ pub(crate) fn directory(stage: &Path, destination: &Path) -> Result<()> {
             .join(destination.file_name().context("missing directory name")?)
     };
     let _lock = lock(&key)?;
-    directory_locked(stage, destination)
+    publish_overlay(stage, destination, obsolete)
 }
 
 pub(crate) fn directory_locked(stage: &Path, destination: &Path) -> Result<()> {
+    publish_overlay(stage, destination, &[])
+}
+
+fn publish_overlay(
+    stage: &Path,
+    destination: &Path,
+    obsolete: &[(PathBuf, Vec<u8>)],
+) -> Result<()> {
     if entry_exists(destination)? {
         ensure!(
             file_type(destination)?.is_dir(),
@@ -74,8 +90,18 @@ pub(crate) fn directory_locked(stage: &Path, destination: &Path) -> Result<()> {
         );
         let mut writes = Vec::new();
         let mut created = Vec::new();
-        let result = prepare_overlay(stage, destination, &mut writes, &mut created)
-            .and_then(|()| commit(writes, || Ok(())));
+        let result =
+            prepare_overlay(stage, destination, &mut writes, &mut created).and_then(|()| {
+                for (path, expected) in obsolete {
+                    if entry_exists(path)?
+                        && file_type(path)?.is_file()
+                        && fs::read(path)? == *expected
+                    {
+                        writes.push(Pending::remove(path.clone())?);
+                    }
+                }
+                commit(writes, || Ok(()))
+            });
         if result.is_err() {
             for dir in created.into_iter().rev() {
                 // Concurrent, unrelated files may now occupy this directory.
