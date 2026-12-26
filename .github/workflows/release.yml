@@ -35,7 +35,13 @@ jobs:
           if ("v$version" -cne $tag) { throw "Tag does not match Cargo.toml" }
           "tag=$tag" >> $env:GITHUB_OUTPUT
       - name: Test editor
-        run: cargo test --locked --release --features split-editor --target x86_64-pc-windows-msvc
+        shell: pwsh
+        run: |
+          cargo test --locked --release --features split-editor --target x86_64-pc-windows-msvc 2>&1 | Tee-Object -Variable testOutput
+          if ($LASTEXITCODE -ne 0) {
+            $testOutput | Select-String 'FAILED|panicked at|^error|^assertion' | ForEach-Object { Write-Output "::error::$_" }
+            exit 1
+          }
       - name: Build Windows x64
         run: cargo build --locked --release --features split-editor --target x86_64-pc-windows-msvc
       - uses: actions/upload-artifact@v4
