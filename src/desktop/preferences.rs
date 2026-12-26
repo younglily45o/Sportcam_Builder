@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sportcam_builder::interface_language::InterfaceLanguage;
 use std::{
+    collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
 };
@@ -47,6 +48,8 @@ pub(super) struct Preferences {
     pub accent: AccentColor,
     pub language: InterfaceLanguage,
     pub recent: Vec<PathBuf>,
+    pub(super) positions: BTreeMap<PathBuf, super::WorkspacePosition>,
+    pub(super) last_settings_tab: super::SettingsTab,
     pub reopen_last: bool,
     pub autosave_minutes: u8,
     pub undo_limit: usize,
@@ -62,7 +65,9 @@ impl Default for Preferences {
             accent: AccentColor::default(),
             language: InterfaceLanguage::default(),
             recent: vec![],
-            reopen_last: false,
+            positions: BTreeMap::new(),
+            last_settings_tab: super::SettingsTab::General,
+            reopen_last: true,
             autosave_minutes: 0,
             undo_limit: 24,
         }
@@ -108,5 +113,6 @@ impl Preferences {
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.into());
         self.recent.truncate(10);
+        self.positions.retain(|key, _| self.recent.contains(key));
     }
 }

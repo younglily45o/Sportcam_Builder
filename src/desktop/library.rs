@@ -766,6 +766,16 @@ impl Studio {
                     let warning = ui.theme().warning;
                     ui.text(tr("Modified")).text_color(warning);
                 }
+                // The welcome screen temporarily falls back to General when Display is unavailable.
+                let fallback = self.project.is_none()
+                    && self.preferences.last_settings_tab == SettingsTab::Display
+                    && tab == SettingsTab::General;
+                if self.preferences.last_settings_tab != tab && !fallback {
+                    self.preferences.last_settings_tab = tab;
+                    if let Err(e) = self.preferences.save() {
+                        self.fail(e.context("Could not save the settings section"));
+                    }
+                }
                 self.settings_tab = if ui.button(tr("Back")).outline().clicked() {
                     None
                 } else {
@@ -901,6 +911,7 @@ impl Studio {
                     .clicked()
                 {
                     self.preferences.recent.clear();
+                    self.preferences.positions.clear();
                     changed = true;
                 }
             });

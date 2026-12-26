@@ -22,18 +22,25 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Page {
     Design,
     Resources,
     Languages,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum SettingsTab {
     General,
     Display,
     About,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WorkspacePosition {
+    screen: Option<String>,
+    page: Page,
+    settings: Option<SettingsTab>,
 }
 
 struct Revision {
@@ -330,17 +337,45 @@ impl Studio {
             self.current = self.history.len() - 1;
         }
     }
+    fn remember_position(&mut self) {
+        if let Some(p) = &self.project
+            && self.preferences.recent.contains(&p.manifest_path)
+        {
+            self.preferences.positions.insert(
+                p.manifest_path.clone(),
+                WorkspacePosition {
+                    screen: p.screens.get(self.screen).map(|s| s.path.clone()),
+                    page: self.page,
+                    settings: self.settings_tab,
+                },
+            );
+        }
+    }
+
+    fn save_position(&mut self) {
+        if self.project.is_some() {
+            self.remember_position();
+            if let Err(e) = self.preferences.save() {
+                self.fail(e.context("Could not save the last workspace position"));
+            }
+        }
+    }
     fn replace(&mut self, p: Project) {
+        self.remember_position();
         self.preferences.opened(&p.manifest_path);
         let prefs_result = self.preferences.save();
+        let position = self.preferences.positions.get(&p.manifest_path);
+        self.screen = position
+            .and_then(|pos| pos.screen.as_ref())
+            .and_then(|path| p.screens.iter().position(|s| &s.path == path))
+            .unwrap_or(0);
+        self.page = position.map_or(Page::Design, |pos| pos.page);
+        self.settings_tab = position.and_then(|pos| pos.settings);
         self.project = Some(p);
-        self.screen = 0;
         self.clear_selection();
         self.canvas = Canvas::default();
         self.asset_selection = library::ResourceSelection::single(0);
         self.language_index = 0;
-        self.page = Page::Design;
-        self.settings_tab = None;
         self.history.clear();
         self.current = 0;
         self.record();
@@ -384,10 +419,12 @@ impl Studio {
                 },
             ),
             Action::Close => {
+                self.save_position();
                 *self = Self::new();
                 return;
             }
             Action::Quit => {
+                self.save_position();
                 self.quitting = true;
                 return;
             }
@@ -405,6 +442,9 @@ impl Studio {
         }
     }
     fn save(&mut self, destination: Option<&Path>) -> bool {
+        if destination.is_some() {
+            self.remember_position();
+        }
         let Some(p) = &mut self.project else {
             return false;
         };
@@ -423,6 +463,7 @@ impl Studio {
                 let msg = format!("Saved {}", p.manifest_path.display());
                 if copy {
                     self.preferences.opened(&p.manifest_path);
+                    self.remember_position();
                 }
                 self.tell(msg);
                 self.last_autosave = Instant::now();
@@ -793,7 +834,12 @@ impl Studio {
                     self.settings_tab = if self.settings_tab.is_some() {
                         None
                     } else {
-                        Some(SettingsTab::General)
+                        let tab = self.preferences.last_settings_tab;
+                        Some(if tab == SettingsTab::Display && !has_project {
+                            SettingsTab::General
+                        } else {
+                            tab
+                        })
                     };
                 }
                 if has_project {
@@ -1451,7 +1497,10 @@ impl App for Studio {
     }
 
     fn close_requested(&mut self, _: cpui::Window) -> bool {
-        if self.quitting || !self.dirty() {
+        if self.quitting {
+            true
+        } else if !self.dirty() {
+            self.save_position();
             true
         } else {
             self.pending = Some(Action::Quit);
@@ -1543,6 +1592,7 @@ mod tests {
         let mut studio = Studio::new();
         studio.preferences = Preferences {
             file: Some(prefs_file.clone()),
+            reopen_last: false,
             recent: vec![project_path.clone()],
             ..Default::default()
         };
@@ -1635,6 +1685,8 @@ mod tests {
         h.click(Role::RadioButton, "语言表");
         h.get(Role::Button, "导出 Excel…");
         h.click(Role::Button, "设置");
+        h.get(Role::Button, "检查更新");
+        h.click(Role::RadioButton, "常规");
         h.click(Role::RadioButton, "English");
         h.settle();
         h.click(Role::Button, "Back");
@@ -1646,7 +1698,42 @@ mod tests {
     }
 
     #[test]
-    fn reopening_the_last_project_is_opt_in_and_an_explicit_path_takes_priority() -> Result<()> {
+    fn settings_restore_the_last_section_after_restart_and_project_open() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("settings.json");
+        let mut studio = Studio::new();
+        studio.preferences = Preferences {
+            file: Some(file.clone()),
+            ..Default::default()
+        };
+        let path = dir.path().join("Camera.sqlite");
+        studio.replace(Project::create(&path, "Camera", 320, 240)?);
+        let mut h = Harness::with(Setup::new().size(1000, 850), studio);
+        h.click(Role::Button, "Settings");
+        h.click(Role::RadioButton, "Display & project");
+        h.click(Role::Button, "Settings");
+        assert!(h.app.settings_tab.is_none());
+        h.click(Role::Button, "Settings");
+        assert!(h.app.settings_tab == Some(SettingsTab::Display));
+        h.click(Role::Button, "Back");
+
+        let mut studio = Studio::new();
+        studio.preferences = serde_json::from_slice(&fs::read(&file)?)?;
+        studio.preferences.file = Some(file);
+        let mut h = Harness::with(Setup::new().size(1000, 850), studio);
+        h.click(Role::Button, "Settings");
+        assert!(h.app.settings_tab == Some(SettingsTab::General));
+        h.click(Role::Button, "Back");
+        h.app.perform(Action::Open(path));
+        h.settle();
+        h.click(Role::Button, "Settings");
+        assert!(h.app.settings_tab == Some(SettingsTab::Display));
+        assert!(!h.app.dirty());
+        Ok(())
+    }
+
+    #[test]
+    fn disabling_reopen_shows_welcome_and_an_explicit_path_takes_priority() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let first =
             Project::create(&dir.path().join("First.sqlite"), "First", 320, 240)?.manifest_path;
@@ -1655,6 +1742,7 @@ mod tests {
         let mut studio = Studio::new();
         studio.preferences = Preferences {
             file: Some(dir.path().join("settings.json")),
+            reopen_last: false,
             recent: vec![first.clone()],
             ..Default::default()
         };
@@ -1665,6 +1753,43 @@ mod tests {
         assert_eq!(studio.project.as_ref().unwrap().manifest_path, first);
         studio.open_at_startup(Some(second.clone()));
         assert_eq!(studio.project.as_ref().unwrap().manifest_path, second);
+        Ok(())
+    }
+
+    #[test]
+    fn restart_restores_the_screen_by_path_and_workspace_tab() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("settings.json");
+        let path = dir.path().join("Camera.sqlite");
+        let mut first = Studio::new();
+        first.preferences = Preferences {
+            file: Some(file.clone()),
+            ..Default::default()
+        };
+        first.replace(Project::create(&path, "Camera", 320, 240)?);
+        first.new_page("Playback", None)?;
+        first.new_page("Menu", None)?;
+        assert!(first.save(None));
+        first.screen = 1;
+        first.page = Page::Languages;
+        assert!(first.close_requested(cpui::Window::MAIN));
+
+        let mut p = Project::open(&path)?;
+        p.screens.swap(1, 2);
+        p.save()?;
+        let mut second = Studio::new();
+        second.preferences = serde_json::from_slice(&fs::read(&file)?)?;
+        second.preferences.file = Some(file.clone());
+        second.open_at_startup(None);
+        assert_eq!(second.screen, 2);
+        assert!(second.page == Page::Languages && !second.dirty());
+        second.perform(Action::Quit);
+
+        let mut p = Project::open(&path)?;
+        p.screens.pop();
+        p.save()?;
+        second.perform(Action::Open(path));
+        assert_eq!(second.screen, 0);
         Ok(())
     }
 
