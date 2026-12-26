@@ -79,8 +79,12 @@ fn merge_section(path: &Path, legacy: &str, generated: &str, append: bool) -> Re
     Ok(result)
 }
 
-fn callback_stub(name: &str) -> String {
+fn legacy_callback_stub(name: &str) -> String {
     format!("void {name}(lv_event_t *event) {{ (void)event; }}")
+}
+
+fn callback_stub(name: &str) -> String {
+    format!("void {name}(lv_event_t *event)\n{{\n\t(void)event;\n}}")
 }
 
 fn page_callbacks(
@@ -119,7 +123,7 @@ fn page_callbacks(
                         .ok()
                         .and_then(|s| s.strip_prefix("void ")?.split_once('('))
                         .is_some_and(|(cb, _)| {
-                            firmware::identifier(cb) && callback_stub(cb).as_bytes() == line
+                            firmware::identifier(cb) && legacy_callback_stub(cb).as_bytes() == line
                         })
             });
             if pristine {
@@ -139,12 +143,28 @@ fn page_callbacks(
             .and_then(|s| s.strip_prefix(PREFIX)?.strip_suffix(" */"))
         {
             let required = pending.remove(cb);
-            if !required
-                && lines
-                    .peek()
-                    .is_some_and(|next| next.trim_ascii() == callback_stub(cb).as_bytes())
+            // Replace only untouched default bodies, including the previous single-line form.
+            let mut probe = lines.clone();
+            let stub = callback_stub(cb);
+            let recognized = if lines
+                .peek()
+                .is_some_and(|next| next.trim_ascii() == legacy_callback_stub(cb).as_bytes())
             {
-                lines.next();
+                probe.next();
+                true
+            } else {
+                stub.lines().all(|expected| {
+                    probe
+                        .next()
+                        .is_some_and(|line| line.trim_ascii() == expected.trim().as_bytes())
+                })
+            };
+            if recognized {
+                lines = probe;
+                if required {
+                    result.extend_from_slice(line);
+                    writeln_bytes(&mut result, &stub);
+                }
                 continue;
             }
         }
@@ -216,7 +236,7 @@ pub(super) fn adapter(
         .filter_map(|s| firmware::event_callback(&s.data))
         .collect();
     let mut emitted = BTreeSet::new();
-    for screen in &p.screens {
+    for (index, screen) in p.screens.iter().enumerate() {
         let raw = field(&screen.data, "name")?;
         let name = screen_symbol(raw);
         let folder = output_folder(&pages, &name)?;
@@ -228,10 +248,10 @@ pub(super) fn adapter(
         writeln!(entry, "lv_obj_t *{name};")?;
         writeln!(create, "    if (!{name}) {name} = {name}_create();")?;
         let mut h = String::from(
-            "#pragma once\n#include \"builder_ui.h\"\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n",
+            "#pragma once\n\n/* Includes */\n#include \"builder_ui.h\"\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n/* Widget handles */\n",
         );
-        let mut c = format!(
-            "#include \"UIFlowLVGL/UIFlowLVGL.h\"\n#include \"{name}.h\"\n#include <string.h>\n"
+        let mut c = String::from(
+            "/* Generated page implementation. */\n#include \"UIFlowLVGL/UIFlowLVGL.h\"\n#include <string.h>\n\n/* Widget handles */\n",
         );
         let source = folder.join(format!("{name}.c"));
         let widget_code = fs::read_to_string(&source)?;
@@ -241,8 +261,6 @@ pub(super) fn adapter(
             &widget_code,
             &mut obsolete,
         )?;
-        c.push_str(&widget_code);
-        c.push('\n');
         let widgets = firmware::all_widgets(&screen.data)?;
         let events: BTreeSet<_> = std::iter::once(&screen.data)
             .chain(widgets.iter().copied())
@@ -287,9 +305,10 @@ pub(super) fn adapter(
         }
         writeln!(
             c,
-            "static void created(const char *screen, const char *widget, lv_obj_t *object) {{\n{bind}}}\nstatic lv_event_cb_t resolve(const char *callback) {{\n    (void)callback;"
+            "\nstatic void created(const char *screen, const char *widget, lv_obj_t *object)\n{{\n{bind}}}\n\nstatic lv_event_cb_t resolve(const char *callback)\n{{\n    (void)callback;"
         )?;
         let mut defaults = BTreeSet::new();
+        h.push_str("\n/* Event callbacks */\n");
         for cb in events {
             writeln!(h, "void {cb}(lv_event_t *event);")?;
             writeln!(
@@ -307,7 +326,7 @@ pub(super) fn adapter(
         if legacy_defaults.try_exists()? {
             let mut stubs = String::new();
             for cb in &defaults {
-                writeln!(stubs, "{}", callback_stub(cb))?;
+                writeln!(stubs, "{}", legacy_callback_stub(cb))?;
             }
             retire(
                 legacy_defaults,
@@ -317,14 +336,19 @@ pub(super) fn adapter(
             )?;
         }
         page_callbacks(&folder, &prior, &name, defaults)?;
+        c.push_str("    return NULL;\n}\n\n/* Page construction */\n");
+        c.push_str(
+            widget_code
+                .strip_prefix("#include \"builder_ui.h\"\n\n")
+                .unwrap_or(&widget_code),
+        );
         writeln!(
             c,
-            "    return NULL;\n}}\nlv_obj_t *{name}_create(void) {{\n    static const builder_hooks_t hooks = {{ .event = resolve, .created = created,\n        .screen = lv_plugin_scr_create,\n    }};\n    if (lv_plugin_prepare_resource(&lv_plugin_UIFlowLVGL_res) != LV_PLUG_SUCCESS) return NULL;\n    return builder_screen_create({}, NULL, &hooks);\n}}",
-            literal(raw)?
+            "\nlv_obj_t *{name}_create(void)\n{{\n    static const builder_hooks_t hooks = {{\n        .event = resolve,\n        .created = created,\n        .screen = lv_plugin_scr_create,\n    }};\n\n    if (lv_plugin_prepare_resource(&lv_plugin_UIFlowLVGL_res) != LV_PLUG_SUCCESS) return NULL;\n    return builder_screen_{index}(NULL, &hooks);\n}}"
         )?;
         writeln!(
             h,
-            "lv_obj_t *{name}_create(void);\n#ifdef __cplusplus\n}}\n#endif"
+            "\n/* Page creation */\nlv_obj_t *{name}_create(void);\n\n#ifdef __cplusplus\n}}\n#endif"
         )?;
         retire(
             prior.join(format!("{name}Widgets.h")),
@@ -335,7 +359,15 @@ pub(super) fn adapter(
         let public = format!("{name}.h");
         let merged = merge_section(&prior.join(&public), &format!("{name}Widgets.h"), &h, true)?;
         fs::write(folder.join(public), merged)?;
-        fs::write(source, c)?;
+        let mut formatted = String::with_capacity(c.len());
+        for line in c.lines() {
+            let spaces = line.len() - line.trim_start_matches(' ').len();
+            for _ in 0..spaces / 4 {
+                formatted.push('\t');
+            }
+            writeln!(formatted, "{}", &line[spaces / 4 * 4..])?;
+        }
+        fs::write(source, formatted)?;
     }
 
     for image in array(&p.manifest, "images")? {
@@ -423,7 +455,10 @@ mod tests {
             &callbacks,
             "#include \"Photo.h\"\n#include \"PhotoDefaults.inc\"\n",
         )?;
-        fs::write(path.join("PhotoDefaults.inc"), callback_stub("on_open"))?;
+        fs::write(
+            path.join("PhotoDefaults.inc"),
+            legacy_callback_stub("on_open"),
+        )?;
         page_callbacks(path, path, "Photo", BTreeSet::from(["on_open", "on_close"]))?;
         let initial = fs::read_to_string(&callbacks)?;
         assert!(!initial.contains("Defaults.inc"));

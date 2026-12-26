@@ -223,7 +223,7 @@ fn styles(
                     "text_font" => {
                         writeln!(
                             c,
-                            "    {{ const lv_font_t *f = builder_font({}, hooks); if (f) lv_obj_set_style_text_font({obj}, f, {selector}); }}",
+                            "    {{\n        const lv_font_t *font = builder_font({}, hooks);\n        if (font) lv_obj_set_style_text_font({obj}, font, {selector});\n    }}",
                             literal(v.as_str().context("invalid font")?)?
                         )?;
                         continue;
@@ -256,6 +256,7 @@ struct Factory<'a> {
     uiflow: bool,
     body: String,
     bindings: String,
+    style_functions: String,
     areas: std::collections::BTreeMap<String, String>,
     keyboards: Vec<(String, String)>,
 }
@@ -264,7 +265,7 @@ impl Factory<'_> {
         if let Some(cb) = w["event callback"].as_str().filter(|s| !s.is_empty()) {
             writeln!(
                 self.bindings,
-                "    if (hooks && hooks->event) {{ lv_event_cb_t cb = hooks->event({}); if (cb) lv_obj_add_event_cb({obj}, cb, LV_EVENT_ALL, NULL); }}",
+                "    if (hooks && hooks->event) {{\n        lv_event_cb_t cb = hooks->event({});\n        if (cb) lv_obj_add_event_cb({obj}, cb, LV_EVENT_ALL, NULL);\n    }}",
                 literal(cb)?
             )?;
         }
@@ -285,7 +286,12 @@ impl Factory<'_> {
         self.has_canvas |= class == "lv_canvas"
             || (class == "lv_lottie"
                 && w["animation json"].as_str().is_some_and(|s| !s.is_empty()));
-        let obj = format!("w{}", self.count);
+        let obj = if self.uiflow {
+            self.body.push('\n');
+            format!("widget_{}_{}", self.count, name.to_ascii_lowercase())
+        } else {
+            format!("w{}", self.count)
+        };
         let mut ctor = crate::widget_catalog::lvgl96_constructor(class)
             .with_context(|| format!("{name}: unsupported LVGL 9.6 widget {class}"))?;
         if class == "lv_img" && w["source"].as_str().and_then(|s| self.images.get(s)) == Some(&true)
@@ -362,15 +368,39 @@ impl Factory<'_> {
             self.keyboards.push((obj.clone(), target.into()));
         }
         props(w, &obj, ctor, self.images, self.notes, c)?;
-        styles(
-            w,
-            &obj,
-            self.notes,
-            c,
-            content.as_deref(),
-            self.uiflow,
-            self.images,
-        )?;
+        if self.uiflow {
+            let mut body = String::new();
+            styles(
+                w,
+                "object",
+                self.notes,
+                &mut body,
+                content.as_ref().map(|_| "content"),
+                true,
+                self.images,
+            )?;
+            if !body.is_empty() {
+                let content_param = if content.is_some() {
+                    ", lv_obj_t *content"
+                } else {
+                    ""
+                };
+                let content_arg = content
+                    .as_ref()
+                    .map_or(String::new(), |var| format!(", {var}"));
+                writeln!(
+                    self.style_functions,
+                    "static void builder_style_{obj}(lv_obj_t *object{content_param}, const builder_hooks_t *hooks)\n{{\n    (void)object;\n    (void)hooks;"
+                )?;
+                if content.is_some() {
+                    self.style_functions.push_str("    (void)content;\n");
+                }
+                writeln!(self.style_functions, "{body}}}\n")?;
+                writeln!(c, "    builder_style_{obj}({obj}{content_arg}, hooks);")?;
+            }
+        } else {
+            styles(w, &obj, self.notes, c, None, false, self.images)?;
+        }
         if existing.is_none() && w["fit image size"] == true {
             let g = &w["geometry"];
             writeln!(
@@ -403,9 +433,10 @@ pub(super) fn screen(
         has_drag: false,
         uiflow,
         body: format!(
-            "lv_obj_t *builder_screen_{i}(const char *language, const builder_hooks_t *hooks) {{\n    (void)language;\n    lv_obj_t *root = hooks && hooks->screen ? hooks->screen() : lv_obj_create(NULL);\n    if (!root) return NULL;\n"
+            "lv_obj_t *builder_screen_{i}(const char *language, const builder_hooks_t *hooks)\n{{\n    (void)language;\n    lv_obj_t *root = hooks && hooks->screen ? hooks->screen() : lv_obj_create(NULL);\n    if (!root) return NULL;\n"
         ),
         bindings: String::new(),
+        style_functions: String::new(),
         areas: Default::default(),
         keyboards: Vec::new(),
     };
@@ -449,7 +480,11 @@ pub(super) fn screen(
         source.push_str("static void builder_drag(lv_event_t *event) {\n    lv_indev_t *indev = lv_indev_active();\n    if (!indev) return;\n    lv_obj_t *obj = lv_event_get_current_target_obj(event);\n    lv_point_t delta;\n    lv_indev_get_vect(indev, &delta);\n    lv_obj_set_pos(obj, lv_obj_get_x(obj) + delta.x, lv_obj_get_y(obj) + delta.y);\n}\n");
     }
     if f.has_canvas {
-        source.push_str("static void builder_free_canvas(lv_event_t *e) { lv_draw_buf_destroy(lv_event_get_user_data(e)); }\n");
+        source.push_str("static void builder_free_canvas(lv_event_t *e)\n{\n    lv_draw_buf_destroy(lv_event_get_user_data(e));\n}\n");
+    }
+    if !f.style_functions.is_empty() {
+        source.push_str("/* Widget styles */\n");
+        source.push_str(&f.style_functions);
     }
     source.push_str(&f.body);
     Ok((source, f.count))
@@ -466,7 +501,7 @@ fn bind_language_font(w: &Value, obj: &str, c: &mut String) -> Result<()> {
             .parse::<u16>()?;
         writeln!(
             c,
-            "    {{ const lv_font_t *f = builder_font(builder_language_font(language, {}, {index}), hooks); if (f) lv_obj_set_style_text_font({obj}, f, LV_PART_MAIN); }}",
+            "    {{\n        const lv_font_t *font = builder_font(builder_language_font(language, {}, {index}), hooks);\n        if (font) lv_obj_set_style_text_font({obj}, font, LV_PART_MAIN);\n    }}",
             literal(w["string id"].as_str().unwrap_or(""))?
         )?;
     }
