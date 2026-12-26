@@ -502,10 +502,8 @@ impl Project {
             root,
             manifest_file,
             screens: vec![first],
-            // Native New writes five initial font names even when the selected
-            // max font type differs (verified with both 3 and 7).
             language: Some(json!({"fixed language string id": [],
-                "font names": [vec!["montserrat 16 4bpp";5]],
+                "font names": [vec![crate::fonts::DEFAULT_FONT; options.max_font_types]],
                 "languages": [{"English":[""]}], "max font type": options.max_font_types, "string id": ["STRING_1"]})),
             originals: BTreeMap::new(),
             imports: BTreeMap::new(),
@@ -1764,7 +1762,10 @@ mod tests {
         );
         let lang = p.language.unwrap();
         assert_eq!(lang["max font type"], 3);
-        assert_eq!(lang["font names"], json!([vec!["montserrat 16 4bpp"; 5]]));
+        assert_eq!(
+            lang["font names"],
+            json!([vec![crate::fonts::DEFAULT_FONT; 3]])
+        );
         let palette = json!([{"color":{"alpha":255,"red":32,"green":64,"blue":128},"index":0}]);
         let opts = NewProjectOptions {
             palette: Some(&palette),

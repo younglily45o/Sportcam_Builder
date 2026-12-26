@@ -4,7 +4,14 @@ use super::*;
 const ACCENT: Color = Color::hex(0x0093e9);
 const TRACK: Color = Color::hex(0x555555);
 
-pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> bool {
+pub(super) fn draw(
+    fonts: &mut ProjectFonts,
+    p: &Painter,
+    r: Rect,
+    w: &Value,
+    st: &Value,
+    scale: f32,
+) -> bool {
     let ink = color(&st["Text"]["text_color"], WHITE);
     match string(&w["widget"]) {
         "Canvas" => {
@@ -344,6 +351,7 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
                         height,
                     );
                     controls::row_text(
+                        fonts,
                         p,
                         area.shrink(2. * scale),
                         string(&cell["text"]),
@@ -398,7 +406,7 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
                         };
                         let buttons = style(w, 66);
                         draw_box_defaults(p, *cell, buttons, scale, bg, 255, 0.);
-                        controls::row_text(p, *cell, name, scale, buttons, st, "Center");
+                        controls::row_text(fonts, p, *cell, name, scale, buttons, st, "Center");
                     }
                 }
                 // Page children are painted by the parent-relative layout pass.
@@ -424,6 +432,7 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
                     2. * scale,
                 );
                 controls::row_text(
+                    fonts,
                     p,
                     cell,
                     title,
@@ -467,20 +476,27 @@ pub(super) fn draw(p: &Painter, r: Rect, w: &Value, st: &Value, scale: f32) -> b
                 source.to_string()
             };
             if content.is_positive() {
-                let size = (font_size(string(&st["Text"]["text_font"])) * scale).clamp(0.5, 512.0);
-                let mode = if flag(&w["one line mode"]) {
-                    ""
-                } else {
-                    "Break"
-                };
-                p.paragraph(
+                fonts.draw(
+                    p,
                     content,
-                    &text,
-                    Font::ui(size),
-                    ink,
-                    string(&w["text align"]),
-                    mode,
-                    None,
+                    string(&st["Text"]["text_font"]),
+                    scale,
+                    |p, content, font| {
+                        let mode = if flag(&w["one line mode"]) {
+                            ""
+                        } else {
+                            "Break"
+                        };
+                        p.paragraph(
+                            content,
+                            &text,
+                            font,
+                            ink,
+                            string(&w["text align"]),
+                            mode,
+                            None,
+                        );
+                    },
                 );
             }
         }
@@ -537,7 +553,7 @@ fn txt(p: &Painter, at: Point, align: TextAnchor, text: &str, scale: f32, ink: C
         at,
         align,
         text,
-        Font::ui((16.0 * scale).clamp(0.5, 512.0)),
+        Font::new(cpui::FontKind::Custom(0), (16.0 * scale).clamp(0.5, 512.0)),
         ink,
     );
 }

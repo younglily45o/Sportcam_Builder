@@ -139,7 +139,10 @@ mod tests {
             updated["languages"],
             json!([{"ZH":["新"]},{"EN":["new"]},{"JA":[""]}])
         );
-        assert_eq!(updated["font names"], json!([["中文"], ["English"], [""]]));
+        assert_eq!(
+            updated["font names"],
+            json!([["中文"], ["English"], [crate::fonts::DEFAULT_FONT]])
+        );
         book.worksheet_from_index(0)?.write_formula(1, 3, "=1+1")?;
         book.save(&path)?;
         assert!(

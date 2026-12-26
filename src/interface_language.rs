@@ -213,6 +213,7 @@ fn chinese(english: &str) -> &str {
         "Screens" => "页面",
         "Images" => "图片",
         "Fonts" => "字体",
+        "Built-in font" => "内置字体",
         "Switch to light theme" => "切换到浅色主题",
         "Switch to dark theme" => "切换到深色主题",
         "Remove" => "移除",

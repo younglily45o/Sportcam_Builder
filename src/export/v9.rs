@@ -433,7 +433,7 @@ pub(super) fn screen(
         has_drag: false,
         uiflow,
         body: format!(
-            "lv_obj_t *builder_screen_{i}(const char *language, const builder_hooks_t *hooks)\n{{\n    (void)language;\n    lv_obj_t *root = hooks && hooks->screen ? hooks->screen() : lv_obj_create(NULL);\n    if (!root) return NULL;\n"
+            "lv_obj_t *builder_screen_{i}(const char *language, const builder_hooks_t *hooks)\n{{\n    (void)language;\n    lv_obj_t *root = hooks && hooks->screen ? hooks->screen() : lv_obj_create(NULL);\n    if (!root) return NULL;\n    lv_obj_set_style_text_font(root, builder_font(\"montserrat 16 4bpp\", hooks), LV_PART_MAIN);\n"
         ),
         bindings: String::new(),
         style_functions: String::new(),

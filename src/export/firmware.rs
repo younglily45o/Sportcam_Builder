@@ -383,27 +383,12 @@ pub(super) fn resource_tables(
     )?;
 
     let mut font_table = String::from("    {NULL},\n");
-    for (index, (conf, symbol)) in [
-        ("LV_FONT_MONTSERRAT_16", "lv_font_montserrat_16"),
-        (
-            "LV_FONT_DEJAVU_16_PERSIAN_HEBREW",
-            "lv_font_dejavu_persian_hebrew_16",
-        ),
-    ]
-    .iter()
-    .enumerate()
-    {
-        writeln!(
-            h,
-            "#define LV_PLUGIN_FONT_ID_{} {}",
-            symbol.to_ascii_uppercase(),
-            index + 1
-        )?;
-        writeln!(
-            font_table,
-            "#if {conf}\n    {{ &{symbol} }},\n#else\n    {{ NULL }},\n#endif"
-        )?;
-    }
+    // Keep ID 2 reserved so previously generated IDs for imported faces remain stable.
+    writeln!(
+        h,
+        "extern const lv_font_t sportcam_builtin_font;\n#define LV_PLUGIN_FONT_ID_LV_FONT_MONTSERRAT_16 1"
+    )?;
+    font_table.push_str("    { &sportcam_builtin_font },\n    { NULL },\n");
     let mut font_ids = BTreeMap::new();
     for (i, f) in array(&p.manifest, "fonts")?.iter().enumerate() {
         let key = font_key(f)?;

@@ -1192,29 +1192,13 @@ fn style_editor(
     if let Value::String(font) = value
         && key.ends_with("_font")
     {
-        let mut names: Vec<String> = (8..=48)
-            .step_by(2)
-            .map(|size| format!("montserrat {size} 4bpp"))
-            .collect();
-        for f in fonts.as_array().into_iter().flatten() {
-            if let (Some(name), Some(size), Some(bpp)) =
-                (f["name"].as_str(), f["size"].as_u64(), f["bpp"].as_u64())
-            {
-                names.push(format!(
-                    "{name} {size} {bpp}bpp{}",
-                    if f["compressed"] == true {
-                        " compressed"
-                    } else {
-                        ""
-                    }
-                ));
-            }
-        }
-        if !names.contains(font) {
-            names.push(font.clone());
-        }
+        let names = sportcam_builder::fonts::choices(fonts);
         let options: Vec<_> = names.iter().map(|s| (s.as_str(), s.as_str())).collect();
-        let mut picked = font.as_str();
+        let mut picked = if names.contains(font) {
+            font.as_str()
+        } else {
+            sportcam_builder::fonts::DEFAULT_FONT
+        };
         if ui
             .select(&mut picked, &options)
             .small()

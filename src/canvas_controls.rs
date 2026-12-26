@@ -574,7 +574,14 @@ impl Preview {
         }
     }
 
-    pub(super) fn paint_popup(&self, p: &Painter, nodes: &[Node<'_>], scale: f32, clip: Rect) {
+    pub(super) fn paint_popup(
+        &self,
+        fonts: &mut ProjectFonts,
+        p: &Painter,
+        nodes: &[Node<'_>],
+        scale: f32,
+        clip: Rect,
+    ) {
         let Some(node) = self
             .dropdown
             .as_ref()
@@ -588,6 +595,7 @@ impl Preview {
             .or_else(|| self.overrides.get(&node.path))
             .unwrap_or(node.widget);
         paint_dropdown_popup(
+            fonts,
             p,
             node.transform.bounds(node.rect),
             clip,
@@ -599,6 +607,7 @@ impl Preview {
 }
 
 pub(super) fn paint_dropdown_popup(
+    fonts: &mut ProjectFonts,
     p: &Painter,
     rect: Rect,
     clip: Rect,
@@ -634,7 +643,7 @@ pub(super) fn paint_dropdown_popup(
         } else {
             list
         };
-        row_text(&painter, row, choice, scale, st, list, "Center");
+        row_text(fonts, &painter, row, choice, scale, st, list, "Center");
     }
 }
 
@@ -655,6 +664,7 @@ fn commit_text(w: &mut Value, text: String) {
 }
 
 pub(super) fn row_text(
+    fonts: &mut ProjectFonts,
     p: &Painter,
     r: Rect,
     text: &str,
@@ -667,24 +677,26 @@ pub(super) fn row_text(
         return;
     }
     let attr = |key: &str| st["Text"].get(key).unwrap_or(&base["Text"][key]);
-    let font = Font::ui((font_size(string(attr("text_font"))) * scale).clamp(0.5, 512.));
-    let ink = colored(attr("text_color"), WHITE, alpha(attr("text_opa"), 255));
-    let width = p.frame.borrow_mut().measure(font, text);
-    let x = match align {
-        "Left" => r.x,
-        "Right" => r.right() - width,
-        _ => r.center().x - width / 2.,
-    };
-    p.with_clip_rect(r).text(
-        point(x, r.center().y),
-        TextAnchor::LeftCenter,
-        text,
-        font,
-        ink,
-    );
+    fonts.draw(p, r, string(attr("text_font")), scale, |p, r, font| {
+        let ink = colored(attr("text_color"), WHITE, alpha(attr("text_opa"), 255));
+        let width = p.frame.borrow_mut().measure(font, text);
+        let x = match align {
+            "Left" => r.x,
+            "Right" => r.right() - width,
+            _ => r.center().x - width / 2.,
+        };
+        p.with_clip_rect(r).text(
+            point(x, r.center().y),
+            TextAnchor::LeftCenter,
+            text,
+            font,
+            ink,
+        );
+    });
 }
 
 pub(super) fn draw(
+    fonts: &mut ProjectFonts,
     p: &Painter,
     rect: Rect,
     w: &Value,
@@ -712,7 +724,7 @@ pub(super) fn draw(
                 point(mark.right() + 4.0 * scale, rect.y),
                 rect.right_bottom(),
             );
-            row_text(p, label, lang.text(w, "text"), scale, st, st, "Left");
+            row_text(fonts, p, label, lang.text(w, "text"), scale, st, st, "Left");
         }
         "Switch" => {
             let checked = flag(&w["state"]);
@@ -763,6 +775,7 @@ pub(super) fn draw(
                     point(rect.w - inset, rect.h),
                 );
                 row_text(
+                    fonts,
                     p,
                     label,
                     w["button label"]
@@ -816,6 +829,7 @@ pub(super) fn draw(
                         idx
                     } as usize;
                     row_text(
+                        fonts,
                         p,
                         r,
                         items.get(idx).copied().unwrap_or(""),

@@ -49,7 +49,8 @@ impl ProjectFonts {
             .iter()
             .filter_map(|f| {
                 Some((
-                    f["name"].as_str()?.to_owned(),
+                    crate::fonts::registered_name(f)
+                        .or_else(|| f["name"].as_str().map(str::to_owned))?,
                     f["file path"].as_str()?.to_owned(),
                 ))
             })
@@ -61,8 +62,12 @@ impl ProjectFonts {
         }
         let base = base_fonts();
         let mut sets = vec![base.clone()];
+        let builtin = sets[0].add(FontStack::proportional(vec![FontSpec::Bytes(
+            crate::fonts::MONTSERRAT,
+        )]));
         let mut paths = HashMap::new();
         self.faces.clear();
+        self.faces.insert(String::new(), (0, builtin));
         for (name, rel) in &sources {
             let Ok(path) = project.resource_path(rel) else {
                 continue;
@@ -110,13 +115,27 @@ impl ProjectFonts {
         scale: f32,
         draw: impl Fn(&Painter, Rect, Font),
     ) {
-        let name = description
-            .split_ascii_whitespace()
-            .take_while(|s| s.parse::<u32>().is_err())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let (index, kind) = self.faces.get(&name).copied().unwrap_or((0, FontKind::Ui));
-        let font = Font::new(kind, (font_size(description) * scale).clamp(0.5, 512.0));
+        // Older registrations can contain only a family and a file path.
+        let family = description
+            .strip_suffix(" compressed")
+            .unwrap_or(description);
+        let family = family
+            .rsplit_once(' ')
+            .filter(|(_, bpp)| bpp.ends_with("bpp"))
+            .map_or(family, |(prefix, _)| prefix);
+        let family = family.rsplit_once(' ').map_or(family, |(name, _)| name);
+        let (index, kind, size) = if let Some(&(index, kind)) = self
+            .faces
+            .get(description)
+            .or_else(|| self.faces.get(family))
+            .filter(|_| !family.is_empty())
+        {
+            (index, kind, font_size(description))
+        } else {
+            let (index, kind) = self.faces.get("").copied().unwrap_or((0, FontKind::Ui));
+            (index, kind, 16.0)
+        };
+        let font = Font::new(kind, (size * scale).clamp(0.5, 512.0));
         if index == 0 {
             draw(painter, rect, font);
             return;

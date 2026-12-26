@@ -266,6 +266,13 @@ impl Studio {
                 }
             });
             ui.separator();
+            if !is_image {
+                ui.text(format!(
+                    "{} · {}",
+                    sportcam_builder::fonts::DEFAULT_FONT,
+                    tr("Built-in font")
+                ));
+            }
             if let Some(entries) = p.manifest[key].as_array() {
                 let mut columns = vec![
                     TableColumn::new(tr("Resource")).w(230).sortable(),
@@ -610,6 +617,9 @@ impl Studio {
                         .get_mut(self.language_index)
                         .and_then(Value::as_array_mut)
                     {
+                        let names = sportcam_builder::fonts::choices(&p.manifest["fonts"]);
+                        let options: Vec<_> =
+                            names.iter().map(|s| (s.as_str(), s.as_str())).collect();
                         let count = fonts.len();
                         ui.key(("font-slots", self.language_index), |ui| {
                             ui.list(count)
@@ -617,16 +627,20 @@ impl Studio {
                                 .h((count.min(3) * 34) as f32)
                                 .show(|ui, i| {
                                     if let Some(value) = fonts[i].as_str() {
-                                        let mut name = value.to_owned();
+                                        let mut name = names
+                                            .iter()
+                                            .find(|s| s.as_str() == value)
+                                            .map(String::as_str)
+                                            .unwrap_or(sportcam_builder::fonts::DEFAULT_FONT);
                                         ui.row().fill().gap(8).items_center().children(|ui| {
                                             ui.text(format_args!("{} {i}", tr("Font"))).w(70);
                                             if ui
-                                                .text_input(&mut name)
+                                                .select(&mut name, &options)
                                                 .w(270)
                                                 .aria_label(format_args!("{} {i}", tr("Font")))
                                                 .changed()
                                             {
-                                                fonts[i] = name.into();
+                                                fonts[i] = name.to_owned().into();
                                                 changed = true;
                                             }
                                         });

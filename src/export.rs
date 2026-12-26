@@ -470,7 +470,7 @@ and preserve any application edits before replacing templates.
 Select either your previous generated UI and resources or this export to avoid duplicate symbols.
 By default the native rasterizer emits uncompressed fonts without kerning or hinting.
 Set LV_FONT_CONV to the converter executable or JS entry point to use its rasterizer and compression.
-Unresolved font names use the current LVGL theme or a matching enabled built-in font.
+Unregistered font names fall back to Sportcam Builder’s embedded Montserrat 16 4bpp.
 "#;
 
 #[cfg(test)]

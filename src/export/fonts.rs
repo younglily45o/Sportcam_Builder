@@ -129,7 +129,7 @@ pub(super) fn export(
     native_only: bool,
 ) -> Result<usize> {
     let mut names = BTreeSet::new();
-    let mut declarations = String::from("#include \"builder_ui.h\"\n#include <string.h>\n");
+    let mut declarations = String::from("#include <string.h>\n");
     let mut matches = String::new();
     for (i, spec) in array(&project.manifest, "fonts")?.iter().enumerate() {
         let name = field(spec, "name")?;
@@ -233,17 +233,27 @@ pub(super) fn export(
             literal(&key)?
         )?;
     }
-    for size in (8..=48).step_by(2) {
-        writeln!(
-            matches,
-            "#if LV_FONT_MONTSERRAT_{size}\n    if (strcmp(name, \"montserrat {size} 4bpp\") == 0) return &lv_font_montserrat_{size};\n#endif"
-        )?;
-    }
+    let mut file = BufWriter::new(fs::File::create(dir.join("fonts.c"))?);
+    writeln!(
+        file,
+        "#include \"builder_ui.h\"\n#define BUILDER_FONT sportcam_builtin_font"
+    )?;
+    let font = FontRef::try_from_slice(crate::fonts::MONTSERRAT)?;
+    let chars = font
+        .codepoint_ids()
+        .map(|(_, ch)| ch)
+        .filter(|ch| !ch.is_control())
+        .collect();
+    rasterize(&font, 16, 4, &chars, version, &mut file)?;
+    fs::write(dir.join("Montserrat-OFL.txt"), crate::fonts::LICENSE)?;
+    names.insert(crate::fonts::DEFAULT_FONT.to_owned());
+
     writeln!(
         declarations,
-        "const lv_font_t *builder_font(const char *name, const builder_hooks_t *hooks) {{\n    if (!name) return NULL;\n    if (hooks && hooks->font) {{\n        const lv_font_t *override = hooks->font(name);\n        if (override) return override;\n    }}\n{matches}    return NULL;\n}}"
+        "const lv_font_t *builder_font(const char *name, const builder_hooks_t *hooks) {{\n    if (!name) return NULL;\n    if (hooks && hooks->font) {{\n        const lv_font_t *override = hooks->font(name);\n        if (override) return override;\n    }}\n{matches}    return &sportcam_builtin_font;\n}}"
     )?;
-    fs::write(dir.join("fonts.c"), declarations)?;
+    file.write_all(declarations.as_bytes())?;
+    file.flush()?;
     if let Some(lang) = &project.language {
         let mut absent = BTreeSet::new();
         for row in array(lang, "font names")? {
@@ -251,7 +261,6 @@ pub(super) fn export(
                 if let Some(font) = s.as_str()
                     && !font.is_empty()
                     && !names.contains(font)
-                    && !font.starts_with("montserrat ")
                 {
                     absent.insert(font);
                 }
@@ -259,7 +268,7 @@ pub(super) fn export(
         }
         if !absent.is_empty() {
             notes.insert(format!(
-                "These language font names require hooks.font or fall back to widget style: {}",
+                "These language font names fall back to the built-in Montserrat 16 4bpp unless overridden by hooks.font: {}",
                 absent.into_iter().collect::<Vec<_>>().join(", ")
             ));
         }

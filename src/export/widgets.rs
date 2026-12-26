@@ -855,7 +855,7 @@ pub(super) fn screen(
     };
     writeln!(
         s.init,
-        "lv_obj_t *builder_screen_{i}(const char *language, const builder_hooks_t *hooks) {{\n    (void)language;\n    lv_obj_t *root = (hooks && hooks->screen) ? hooks->screen() : lv_obj_create(NULL, NULL);\n    if (!root) return NULL;"
+        "lv_obj_t *builder_screen_{i}(const char *language, const builder_hooks_t *hooks) {{\n    (void)language;\n    lv_obj_t *root = (hooks && hooks->screen) ? hooks->screen() : lv_obj_create(NULL, NULL);\n    if (!root) return NULL;\n    lv_obj_set_style_local_text_font(root, 0, LV_STATE_DEFAULT, builder_font(\"montserrat 16 4bpp\", hooks));"
     )?;
     if let Some(col) = data.get("screen color") {
         writeln!(

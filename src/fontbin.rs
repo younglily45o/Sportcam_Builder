@@ -179,10 +179,21 @@ pub fn export(project: &Project, destination: &Path) -> Result<String> {
         );
         empty_ranges += convert_font(project, spec, &stage.path().join(&filename), false)?;
     }
+    let builtin = format!("{}.bin", crate::fonts::DEFAULT_FONT);
+    if seen.insert(builtin.clone()) {
+        fs::write(
+            stage.path().join(builtin),
+            include_bytes!("../assets/fonts/montserrat-16-4bpp.bin"),
+        )?;
+    }
+    fs::write(
+        stage.path().join("Montserrat-OFL.txt"),
+        crate::fonts::LICENSE,
+    )?;
     publish::directory(stage.path(), destination)?;
     Ok(format!(
         "Exported {} BIN fonts, skipped {empty_ranges} intervals with no glyphs in the selected face.",
-        fonts.len()
+        seen.len()
     ))
 }
 

@@ -1112,8 +1112,15 @@ impl Canvas {
                             |p, rect, font| draw_message(p, rect, widget, &lang, scale, font),
                         ),
                         "Container" | "Button" => {}
-                        _ if controls::draw(&p, rect, widget, st, scale, &lang)
-                            || widgets::draw(&p, rect, widget, st, scale) => {}
+                        _ if controls::draw(
+                            &mut self.fonts,
+                            &p,
+                            rect,
+                            widget,
+                            st,
+                            scale,
+                            &lang,
+                        ) || widgets::draw(&mut self.fonts, &p, rect, widget, st, scale) => {}
                         _ => {
                             p.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, GRAY), Edge::Inside);
                             p.text(
@@ -1136,6 +1143,7 @@ impl Canvas {
         if self.preview.is_none() {
             for node in nodes.iter().filter(|n| controls::initially_open(n)) {
                 controls::paint_dropdown_popup(
+                    &mut self.fonts,
                     &painter,
                     node.transform.bounds(node.rect),
                     viewport.intersect(display),
@@ -1146,7 +1154,13 @@ impl Canvas {
             }
         }
         if let Some(preview) = self.preview.as_ref() {
-            preview.paint_popup(&painter, &nodes, scale, viewport.intersect(display));
+            preview.paint_popup(
+                &mut self.fonts,
+                &painter,
+                &nodes,
+                scale,
+                viewport.intersect(display),
+            );
         } else if let Some(path) = &self.drop_outline {
             let ink = Color::hex(0x44edba);
             if let Some(node) = nodes.iter().find(|n| &n.path == path) {
@@ -1315,6 +1329,7 @@ impl<'a> Language<'a> {
 
 fn font_size(name: &str) -> f32 {
     name.split_ascii_whitespace()
+        .rev()
         .find_map(|token| token.parse::<f32>().ok())
         .filter(|n| n.is_finite())
         .unwrap_or(16.0)

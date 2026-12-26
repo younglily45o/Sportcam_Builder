@@ -79,7 +79,7 @@ fn import_records(
             old.get(name)
                 .and_then(|&i| old_fonts?.get(i))
                 .cloned()
-                .unwrap_or_else(|| json!(vec![""; font_count])),
+                .unwrap_or_else(|| json!(vec![crate::fonts::DEFAULT_FONT; font_count])),
         );
     }
     let mut next = table.clone();
@@ -180,11 +180,7 @@ pub fn add_column(table: &mut Value, code: &str) -> Result<()> {
         .len();
     let slots = table["max font type"].as_u64().unwrap_or(0);
     ensure!(slots <= 1024, "Invalid font type count");
-    let fonts = table["font names"]
-        .as_array()
-        .and_then(|x| x.first())
-        .cloned()
-        .unwrap_or_else(|| json!(vec!["montserrat 16 4bpp"; slots as usize]));
+    let fonts = json!(vec![crate::fonts::DEFAULT_FONT; slots as usize]);
     let mut next = table.clone();
     next["languages"]
         .as_array_mut()
