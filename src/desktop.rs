@@ -2668,6 +2668,10 @@ mod tests {
                 .contains(&format!("{page}_create(void)"))
         );
         for file in [
+            "Resource/Plugin/lvgl_plugin.h",
+            "Resource/Plugin/lv_plugin_common.c",
+            "Resource/Plugin/lv_plugin_menu.c",
+            "Resource/Plugin/lv_ui_scale.c",
             "Resource/Images/images.c",
             "Resource/Fonts/fonts.c",
             "Resource/Languages/languages.c",
@@ -2675,6 +2679,9 @@ mod tests {
         ] {
             assert!(camera.join(file).is_file(), "{file}");
         }
+        let layout = std::fs::read_to_string(camera.join("Resource/Plugin/lv_ui_layout.h"))?;
+        assert!(layout.contains("#define LV_UI_DESIGN_WIDTH 720\n"));
+        assert!(layout.contains("#define LV_UI_DESIGN_HEIGHT 540\n"));
         let callback = folder.join(format!("{page}EventCallback.c"));
         std::fs::write(&callback, "/* application callback */")?;
         export::uiflow::export(project, &camera)?;

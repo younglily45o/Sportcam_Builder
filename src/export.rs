@@ -158,13 +158,27 @@ fn write_export(
             include_bytes!("../assets/LVGL-EXAMPLES-LICENSE.txt"),
         )?;
     }
+    let adapter = if modern {
+        None
+    } else {
+        Some(firmware::validate(
+            project,
+            field(&project.manifest["project"], "name")?,
+            false,
+        ))
+    };
     let mut images = assets::Images::new();
     if scope.includes(Scope::Images) {
         let folder = output_folder(dir, layout("ui/images", "Resource/Images"))?;
         images = if modern {
             v9::images(project, &folder, uiflow)?
         } else {
-            assets::export(project, &folder, &mut notes)?
+            assets::export(
+                project,
+                &folder,
+                &mut notes,
+                adapter.as_ref().is_some_and(Result::is_ok),
+            )?
         };
     } else if scope == Scope::Screens {
         for spec in array(&project.manifest, "images")? {
@@ -226,13 +240,12 @@ fn write_export(
         )?;
         if uiflow {
             obsolete = uiflow::adapter(project, dir, &destination.join(relative_root))?;
-        } else if !modern {
-            match firmware::validate(project, field(&project.manifest["project"], "name")?, false) {
+        } else if let Some(adapter) = adapter {
+            match adapter {
                 Ok(()) => {
                     firmware::write_adapter(project, dir, scope)?;
-                    #[cfg(v2_plugin_templates)]
                     if scope == Scope::All {
-                        write_plugin_templates(dir)?;
+                        write_plugin_templates(&dir.join("firmware"), version, project)?;
                     }
                 }
                 Err(error) => {
@@ -293,23 +306,48 @@ fn write_export(
     Ok(summary)
 }
 
-#[cfg(v2_plugin_templates)]
-fn write_plugin_templates(dir: &Path) -> Result<()> {
-    let target = dir.join("firmware/Resource/Plugin");
-    fs::create_dir_all(&target)?;
-    macro_rules! template {
-        ($name:literal) => {
-            fs::write(
-                target.join($name),
-                include_bytes!(concat!(env!("OUT_DIR"), "/", $name)),
-            )?;
+fn write_plugin_templates(root: &Path, version: LvglVersion, project: &Project) -> Result<()> {
+    let target = output_folder(root, "Resource/Plugin")?;
+    macro_rules! files {
+        ($version:literal, $($file:literal),+) => {
+            $(fs::write(target.join($file), include_bytes!(concat!("../assets/plugin/", $version, "/", $file)))?;)+
         };
     }
-    template!("lv_plugin_common.c");
-    template!("lv_plugin_common.h");
-    template!("lv_plugin_menu.c");
-    template!("lv_plugin_menu.h");
-    template!("lvgl_plugin.h");
+    match version {
+        LvglVersion::V9_6 => {
+            files!(
+                "lvgl96",
+                "lvgl_plugin.h",
+                "lv_plugin_common.h",
+                "lv_plugin_common.c",
+                "lv_plugin_menu.h",
+                "lv_plugin_menu.c",
+                "lv_ui_scale.h",
+                "lv_ui_scale.c"
+            );
+            let resolution = &project.manifest["display"]["resolution"];
+            let width = number(resolution, "width")?;
+            let height = number(resolution, "height")?;
+            ensure!(
+                width > 0 && height > 0,
+                "invalid project display resolution"
+            );
+            let layout = include_str!("../assets/plugin/lvgl96/lv_ui_layout.h")
+                .replace("@WIDTH@", &width.to_string())
+                .replace("@HEIGHT@", &height.to_string());
+            fs::write(target.join("lv_ui_layout.h"), layout)?;
+        }
+        LvglVersion::V7 => {
+            files!(
+                "lvgl7",
+                "lvgl_plugin.h",
+                "lv_plugin_common.h",
+                "lv_plugin_common.c",
+                "lv_plugin_menu.h",
+                "lv_plugin_menu.c"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -419,12 +457,10 @@ indices, 16-bit targets use little-endian RGB565, 24-bit targets use RGB565 + al
 For indexed display output, use the project's firmware/Resource/Palette/palette.c on the board.
 Define LV_IMG_USE_RAW_DATA=1 to embed the original PNG/JPEG streams instead; initialize the corresponding Novatek 7.11.2+ decoders.
 If firmware/ is present, it contains Novatek screen factories, resource tables and the aggregate project entry point.
-To use the adapter compile the ui/ and firmware/ C sources with -DBUILDER_NOVATEK_API.
-Add ui/include/ and firmware/ to include paths. A full export built with the v2.00.6
-templates includes firmware/Resource/Plugin; compile its two C sources, or link one copy
-from your SDK instead. On POSIX targets compiling these templates under strict C99, enable
-strdup with -D_POSIX_C_SOURCE=200809L. For builds without plugin templates, include the SDK
-directory containing Resource/Plugin/lvgl_plugin.h and link its runtime. With application-owned callbacks, leave
+To use the adapter compile the ui/ and firmware/ C sources together.
+Add ui/include/ and firmware/ to include paths. A full firmware export includes firmware/Resource/Plugin.
+Compile its two C sources once. On POSIX targets compiling under strict C99, enable
+strdup with -D_POSIX_C_SOURCE=200809L. With application-owned callbacks, leave
 BUILDER_DEFAULT_CALLBACKS unset. For the generated defaults, compile the *EventCallback.c files beside their screen sources
 in firmware/<project>/<screen>/ with -DBUILDER_DEFAULT_CALLBACKS=1 to supply all screen and widget callback implementations.
 The screen defaults wait for non-Enter key release on the active input device. Widget defaults
@@ -481,6 +517,14 @@ mod tests {
             );
         }
         assert!(!full.join("firmware/default_callbacks").exists());
+        assert!(
+            full.join("firmware/Resource/Plugin/lv_plugin_common.c")
+                .is_file()
+        );
+        assert!(
+            full.join("firmware/Resource/Plugin/lv_plugin_menu.c")
+                .is_file()
+        );
         assert!(full.join("firmware/Demo/Demo.h").is_file());
         assert!(full.join("ui/screens/builder_ui.c").is_file());
         assert!(fs::read_dir(&full)?.all(|entry| {

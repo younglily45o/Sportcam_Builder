@@ -315,9 +315,7 @@ pub(super) fn write_adapter(p: &Project, dir: &Path, scope: Scope) -> Result<()>
     let mut h = format!(
         "#ifndef {guard}\n#define {guard}\n#include \"Resource/Plugin/lvgl_plugin.h\"\n#ifdef __cplusplus\nextern \"C\" {{\n#endif\n"
     );
-    let mut c = format!(
-        "#include \"{project}/{project}.h\"\n#ifndef BUILDER_NOVATEK_API\n#error Compile_the_firmware_adapter_and_images_with_BUILDER_NOVATEK_API\n#endif\n"
-    );
+    let mut c = format!("#include \"{project}/{project}.h\"\n");
     let mut creation = String::new();
     let root_events = p
         .screens
@@ -492,9 +490,6 @@ pub(super) fn resource_tables(
                 writeln!(data, "    {{ {encoded}, {size} }},")?;
             }
             data.push_str("};\n");
-            if modern {
-                data = format!("#ifdef BUILDER_NOVATEK_API\n{data}#endif\n");
-            }
             fs::write(language_dir.join(format!("Language_{name}.c")), data)?;
         }
         let list = font_rows.get(i).and_then(Value::as_array);

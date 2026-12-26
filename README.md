@@ -70,7 +70,7 @@ sportcam-builder export Camera.sqlite output LVGL_SPORTCAM
 
 - `UIFlowLVGL/<页面名>/` 中的 `<页面名>.c` 包含页面和控件创建代码，`<页面名>.h` 包含公共声明，有回调时生成 `<页面名>EventCallback.c`。可直接修改回调函数体；保留函数上方的标记，重复导出会补充新回调并保留已修改的实现。手写声明放在头文件的生成标记外。已有 SDK 的手写回调文件仍由业务代码维护。覆盖旧导出时，与本次生成内容逐字节一致的旧辅助文件会一并移除；内容有差异的旧文件保留，便于核对手工改动。
 - `Resource/Images/`、`Resource/Fonts/`、`Resource/Languages/` 分别包含图片、字体和语言表。公共头文件 `builder_ui.h` 放在 `LVGL_SPORTCAM/` 根目录。
-- 将根目录及包含 `lvgl.h` 的目录加入头文件路径，编译导出的 C 文件。手工列举源文件的 SDK 还需纳入 `UIFlowLVGL/builder_ui.c`、`Resource/Fonts/fonts.c`、`Resource/Languages/languages.c` 和项目对应的资源及页面。对接联咏插件时定义 `BUILDER_NOVATEK_API`。使用 SDK 的设计文件再生成规则时，需同步设计源或调整规则，避免构建时覆盖页面。
+- 将根目录及包含 `lvgl.h` 的目录加入头文件路径，编译导出的 C 文件。手工列举源文件的 SDK 还需纳入 `UIFlowLVGL/builder_ui.c`、`Resource/Fonts/fonts.c`、`Resource/Languages/languages.c` 和项目对应的资源及页面。`Resource/Plugin/` 随工程导出；编译其中的 `lv_plugin_common.c`、`lv_plugin_menu.c` 和 `lv_ui_scale.c` 各一次。显示初始化后调用 `UIFlowLVGL()`，用 `lv_plugin_scr_open(页面变量, NULL)` 打开首页。使用 SDK 的设计文件再生成规则时，需同步设计源或调整规则，避免构建时覆盖页面。
 - 从旧版导出迁移时，请先将 `firmware/UIFlowLVGL/` 中手改的回调、头文件及入口合并到新目录的 `UIFlowLVGL/`，再导出。编译时使用新目录中的文件，避免重复定义。
 
 ## LVGL 7 固件导出
@@ -89,7 +89,9 @@ C 代码和 BIN 字体均可重复导出到已有目录，只覆盖本次生成�
 | `firmware/Resource/`                           | 按工程和导出范围生成的 SDK 资源                                          |
 | `EXPORT.txt`                                   | 本次导出统计、编译说明和提示                                             |
 
-独立预览需递归编译 `ui/` 下的 C 文件，并将 `ui/include/` 加入头文件搜索路径。接入联咏 SDK 时，还要编译对应的 `firmware/` 源文件，加入 `firmware/` 头文件路径并定义 `BUILDER_NOVATEK_API`。使用生成的默认回调时，编译页面目录中的 `*EventCallback.c` 并定义 `BUILDER_DEFAULT_CALLBACKS=1`。从旧目录迁移时，先保留自行修改的回调，再从编译列表中移除 `firmware/default_callbacks/` 的旧文件，以免重复定义。
+LVGL 7 全量固件导出包含 `firmware/Resource/Plugin/` 下的公共接口、菜单和对应的两个 C 源文件。
+
+独立预览需递归编译 `ui/` 下的 C 文件，并将 `ui/include/` 加入头文件搜索路径。接入联咏 SDK 时，还要编译对应的 `firmware/` 源文件，加入 `firmware/` 头文件路径。使用生成的默认回调时，编译页面目录中的 `*EventCallback.c` 并定义 `BUILDER_DEFAULT_CALLBACKS=1`。从旧目录迁移时，先保留自行修改的回调，再从编译列表中移除 `firmware/default_callbacks/` 的旧文件，以免重复定义。
 
 从 v0.1.0 的平铺目录迁移时，先全量导出到新目录，再更新固件构建的源码和头文件路径。之后可将单项导出按相对路径覆盖到同一工程的完整导出中。删除或重命名页面、资源后，重新全量导出可避免残留旧的 C 文件。
 
@@ -109,6 +111,8 @@ cargo run --locked --release
 ```
 
 发布版使用 `cargo build --locked --release --features split-editor` 构建两个可执行文件，放在同一目录即可运行。两个组件通过启动参数传递工程路径，共用工程读写和导出代码。
+
+插件模板保存在 `assets/plugin/`。按目标 LVGL 版本选择模板。9.6 导出使用工程中的控件坐标和图片尺寸。需要按显示尺寸换算坐标时，调用 `lv_ui_scale_x/y`；设计宽高取自工程，显示宽高取自 LVGL 的默认显示器。应用可通过 `lv_plugin_set_string_lookup` 注册额外的字符串查询函数；回调返回的字符串应在使用期间保持有效。Plugin 使用 LVGL 的 Label、Button、Image、Imagebutton 和 Msgbox，在目标的 `lv_conf.h` 中启用这些控件。覆盖现有 SDK 目录时，同名插件源文件也会更新。
 
 桌面界面使用 CPUI。其版权声明与许可证见 [CPUI-LICENSE.txt](assets/CPUI-LICENSE.txt)。
 

@@ -1,7 +1,7 @@
 //! LVGL 9.6 firmware entry points, generated from the open editor project.
 use super::*;
 
-pub(super) const GUIDE: &str = "Compile the generated C files under UIFlowLVGL/ and Resource/ with LVGL 9.6.x. Add LVGL_SPORTCAM and the directory containing lvgl.h to the include path. For an SDK with explicit source lists, include UIFlowLVGL/builder_ui.c, Resource/Fonts/fonts.c and Resource/Languages/languages.c along with the generated pages and assets. Enable the widgets used by the project in lv_conf.h. After display initialization call UIFlowLVGL() and load the desired page with lv_screen_load(page). Each page also exposes page_create(). Event callbacks take lv_event_t *. Keep your callback implementations when merging into another source tree. For an existing Novatek 9.6 plugin, define BUILDER_NOVATEK_API and include the SDK plugin headers and implementation.\n\n";
+pub(super) const GUIDE: &str = "Compile the generated C files under UIFlowLVGL/ and Resource/ with LVGL 9.6.x. Add LVGL_SPORTCAM and the directory containing lvgl.h to the include path. For an SDK with explicit source lists, include UIFlowLVGL/builder_ui.c, Resource/Fonts/fonts.c and Resource/Languages/languages.c along with the generated pages and assets. Enable the widgets used by the project in lv_conf.h. After display initialization call UIFlowLVGL() and open the desired page with lv_plugin_scr_open(page, NULL). Each page also exposes page_create(). Event callbacks take lv_event_t *. Keep your callback implementations when merging into another source tree. Compile Resource/Plugin/lv_plugin_common.c, lv_plugin_menu.c and lv_ui_scale.c once. The exported plugin initializes the screen manager and installs the project resource tables.\n\n";
 
 pub fn available(p: &Project) -> bool {
     p.lvgl_version().ok() == Some(LvglVersion::V9_6)
@@ -201,11 +201,12 @@ pub(super) fn adapter(
     dir: &Path,
     destination: &Path,
 ) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+    write_plugin_templates(dir, LvglVersion::V9_6, p)?;
     let mut obsolete = Vec::new();
     let pages = output_folder(dir, "UIFlowLVGL")?;
     let existing = destination.join("UIFlowLVGL");
     let mut header = String::from(
-        "#pragma once\n#include \"builder_ui.h\"\n#ifdef BUILDER_NOVATEK_API\n#include \"Resource/Plugin/lvgl_plugin.h\"\n#endif\n#ifdef __cplusplus\nextern \"C\" {\n#endif\nvoid UIFlowLVGL(void);\n",
+        "#pragma once\n#include \"builder_ui.h\"\n#include \"Resource/Plugin/lvgl_plugin.h\"\n#ifdef __cplusplus\nextern \"C\" {\n#endif\nvoid UIFlowLVGL(void);\n",
     );
     let mut entry = String::from("#include \"UIFlowLVGL.h\"\n");
     let mut create = String::new();
@@ -259,7 +260,7 @@ pub(super) fn adapter(
                 literal(widget)?
             )?;
             if w["class"] == "lv_label" {
-                bind.push_str("#ifdef BUILDER_NOVATEK_API\n        lv_plugin_label_allocate_ext_attr(object);\n");
+                bind.push_str("        lv_plugin_label_allocate_ext_attr(object);\n");
                 if let Some(id) = w["string id"].as_str().filter(|id| {
                     !id.is_empty()
                         && *id != "None"
@@ -281,7 +282,6 @@ pub(super) fn adapter(
                         "        lv_plugin_label_set_font_type(object, (LV_PLUGIN_LANGUAGE_FONT_TYPE){n});"
                     )?;
                 }
-                bind.push_str("#endif\n");
             }
             bind.push_str("        return;\n    }\n");
         }
@@ -319,7 +319,7 @@ pub(super) fn adapter(
         page_callbacks(&folder, &prior, &name, defaults)?;
         writeln!(
             c,
-            "    return NULL;\n}}\nlv_obj_t *{name}_create(void) {{\n    static const builder_hooks_t hooks = {{ .event = resolve, .created = created,\n#ifdef BUILDER_NOVATEK_API\n        .screen = lv_plugin_scr_create,\n#endif\n    }};\n    return builder_screen_create({}, NULL, &hooks);\n}}",
+            "    return NULL;\n}}\nlv_obj_t *{name}_create(void) {{\n    static const builder_hooks_t hooks = {{ .event = resolve, .created = created,\n        .screen = lv_plugin_scr_create,\n    }};\n    if (lv_plugin_prepare_resource(&lv_plugin_UIFlowLVGL_res) != LV_PLUG_SUCCESS) return NULL;\n    return builder_screen_create({}, NULL, &hooks);\n}}",
             literal(raw)?
         )?;
         writeln!(
@@ -346,8 +346,6 @@ pub(super) fn adapter(
         let symbol = firmware::resource_symbol(&firmware::font_key(font)?);
         writeln!(header, "extern const lv_font_t {symbol};")?;
     }
-    header.push_str("#ifdef BUILDER_NOVATEK_API\n");
-    entry.push_str("#ifdef BUILDER_NOVATEK_API\n");
     firmware::resource_tables(
         p,
         "UIFlowLVGL",
@@ -358,11 +356,11 @@ pub(super) fn adapter(
         &mut entry,
     )?;
     header.push_str(
-        "extern lv_plugin_res_t lv_plugin_UIFlowLVGL_res;\n#endif\n#ifdef __cplusplus\n}\n#endif\n",
+        "extern lv_plugin_res_t lv_plugin_UIFlowLVGL_res;\n#ifdef __cplusplus\n}\n#endif\n",
     );
     writeln!(
         entry,
-        "#endif\nvoid UIFlowLVGL(void) {{\n#ifdef BUILDER_NOVATEK_API\n    static bool installed;\n    if (!installed) {{\n        lv_plugin_init();\n        if (lv_plugin_install_resource(&lv_plugin_UIFlowLVGL_res) != LV_PLUG_SUCCESS) return;\n        installed = true;\n    }}\n#endif\n{create}}}"
+        "void UIFlowLVGL(void) {{\n    if (lv_plugin_prepare_resource(&lv_plugin_UIFlowLVGL_res) != LV_PLUG_SUCCESS) return;\n{create}}}"
     )?;
     retire(
         existing.join("UIFlowLVGL_generated.h"),

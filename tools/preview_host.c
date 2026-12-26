@@ -17,7 +17,7 @@
 #include "preview_palette.h"
 #endif
 
-/* The V29B roller calls the camera sound service during navigation. */
+/* Some LVGL 7 SDK roller implementations call the platform sound service. */
 void gxsound_play_again(void) {}
 void gxsound_continue_play_mode(bool enabled) { (void)enabled; }
 void UISound_PlayContinueStart(int index) { (void)index; }

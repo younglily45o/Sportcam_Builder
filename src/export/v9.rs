@@ -53,14 +53,9 @@ pub(super) fn images(project: &Project, dir: &Path, uiflow: bool) -> Result<asse
             } else {
                 ("static ", format!("gif_{i}"))
             };
-            let flags = if uiflow {
-                ".flags = LV_IMAGE_FLAGS_USER1, "
-            } else {
-                ""
-            };
             writeln!(
                 f,
-                ";\n{storage}const lv_image_dsc_t {symbol} = {{ .header = {{ .magic = LV_IMAGE_HEADER_MAGIC, {flags}.cf = LV_COLOR_FORMAT_{format}, .w = {w}, .h = {h}, .stride = {stride} }}, .data_size = sizeof(data_{i}_{suffix})-1, .data = data_{i}_{suffix} }};"
+                ";\n{storage}const lv_image_dsc_t {symbol} = {{ .header = {{ .magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_{format}, .w = {w}, .h = {h}, .stride = {stride} }}, .data_size = sizeof(data_{i}_{suffix})-1, .data = data_{i}_{suffix} }};"
             )?;
         }
         let key = literal(name)?;

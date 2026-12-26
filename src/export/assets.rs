@@ -77,6 +77,7 @@ pub(super) fn export(
     project: &Project,
     dir: &Path,
     notes: &mut BTreeSet<String>,
+    firmware_symbols: bool,
 ) -> Result<Images> {
     let depth = number(&project.manifest["display"], "color depth")?;
     ensure!(
@@ -121,7 +122,7 @@ pub(super) fn export(
         );
         writeln!(
             file,
-            "static const LV_ATTRIBUTE_MEM_ALIGN uint8_t pixels_{i}[] ="
+            "static const LV_ATTRIBUTE_MEM_ALIGN uint8_t builder_pixels_{i}[] ="
         )?;
         let raw_switch = matches!(format, image::ImageFormat::Png | image::ImageFormat::Jpeg);
         let bitmap = image::ImageReader::open(&path)?
@@ -155,37 +156,34 @@ pub(super) fn export(
         } else {
             native_cf.to_owned()
         };
+        let (storage, descriptor) = if firmware_symbols {
+            ("", firmware::resource_symbol(name))
+        } else {
+            ("static ", format!("builder_image_{i}"))
+        };
         writeln!(
             file,
-            ";\n#define IMAGE_DESCRIPTOR_{i} {{ .header = {{ .cf = {cf}, .w = {w}, .h = {h} }}, .data_size = sizeof(pixels_{i})-1, .data = pixels_{i} }}\nstatic const lv_img_dsc_t image_{i} = IMAGE_DESCRIPTOR_{i};"
+            ";\n{storage}const lv_img_dsc_t {descriptor} = {{ .header = {{ .cf = {cf}, .w = {w}, .h = {h} }}, .data_size = sizeof(builder_pixels_{i})-1, .data = builder_pixels_{i} }};"
         )?;
-        // Firmware code refers to these descriptors directly as well as by plugin ID.
-        let symbol = firmware::resource_symbol(name);
-        if firmware::identifier(&symbol) {
-            writeln!(
-                file,
-                "#ifdef BUILDER_NOVATEK_API\nconst lv_img_dsc_t {symbol} = IMAGE_DESCRIPTOR_{i};\n#endif"
-            )?;
-        }
         writeln!(
             table,
-            "    if (strcmp(name, {}) == 0) return &image_{i};",
+            "    if (strcmp(name, {}) == 0) return &{descriptor};",
             literal(name)?
         )?;
         if gif {
             // LVGL 7 image buttons draw a still descriptor for each button state.
             writeln!(
                 file,
-                "static const LV_ATTRIBUTE_MEM_ALIGN uint8_t frame_pixels_{i}[] ="
+                "static const LV_ATTRIBUTE_MEM_ALIGN uint8_t builder_frame_pixels_{i}[] ="
             )?;
             native_pixels(&mut file, &bitmap, &palette)?;
             writeln!(
                 file,
-                ";\nstatic const lv_img_dsc_t button_frame_{i} = {{ .header = {{ .cf = {native_cf}, .w = {w}, .h = {h} }}, .data_size = sizeof(frame_pixels_{i})-1, .data = frame_pixels_{i} }};"
+                ";\nstatic const lv_img_dsc_t builder_button_frame_{i} = {{ .header = {{ .cf = {native_cf}, .w = {w}, .h = {h} }}, .data_size = sizeof(builder_frame_pixels_{i})-1, .data = builder_frame_pixels_{i} }};"
             )?;
             writeln!(
                 button_frames,
-                "    if (strcmp(name, {}) == 0) return &button_frame_{i};",
+                "    if (strcmp(name, {}) == 0) return &builder_button_frame_{i};",
                 literal(name)?
             )?;
         }
