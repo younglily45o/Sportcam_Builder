@@ -19,7 +19,7 @@ pub struct Screen {
     pub data: Value,
 }
 
-pub const DEFAULT_SCREEN_COLOR: &str = "0xffffff";
+pub const DEFAULT_SCREEN_COLOR: &str = "0x000000";
 
 pub fn default_screen_color(display: &Value) -> Result<String> {
     let Some(value) = display.get("default screen color") else {
@@ -1758,7 +1758,7 @@ mod tests {
         assert_eq!(p.screens[0].path, "Custom.Landing.lvglscr");
         assert_eq!(
             p.screens[0].data,
-            json!({"name":"Landing","event callback":"","screen color":"0xffffff","widgets":[]})
+            json!({"name":"Landing","event callback":"","screen color":"0x000000","widgets":[]})
         );
         let lang = p.language.unwrap();
         assert_eq!(lang["max font type"], 3);

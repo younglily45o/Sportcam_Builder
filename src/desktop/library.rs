@@ -1547,7 +1547,7 @@ mod tests {
                     field
                         .node
                         .value()
-                        .is_some_and(|text| text.eq_ignore_ascii_case("#ffffff"))
+                        .is_some_and(|text| text.eq_ignore_ascii_case("#000000"))
                 })
                 .context("Missing RGB hex input in the open color picker")?;
             h.click_at(hex.center());
