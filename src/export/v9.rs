@@ -115,17 +115,24 @@ pub(super) fn style_target(class: &str, id: i32) -> Option<(&'static str, &'stat
         _ => part(class, id).map(|name| ("", name)),
     }
 }
+#[derive(Default)]
+struct PageStyles {
+    declarations: String,
+    initialization: String,
+}
+
 fn styles(
     w: &Value,
     obj: &str,
     notes: &mut BTreeSet<String>,
     c: &mut String,
     page_content: Option<&str>,
-    uiflow: bool,
+    mut shared: Option<&mut PageStyles>,
     images: &assets::Images,
 ) -> Result<()> {
+    let uiflow = shared.is_some();
     let class = field(w, "class")?;
-    for style in array(w, "styles")? {
+    for (index, style) in array(w, "styles")?.iter().enumerate() {
         let part_id = number(style, "part")?;
         let state = usize::try_from(number(style, "state")?)?;
         let state = [
@@ -133,6 +140,8 @@ fn styles(
         ]
         .get(state)
         .context("invalid style state")?;
+        let symbol = format!("{obj}_p{part_id}_{}_{}", state.to_ascii_lowercase(), index);
+        let mut initialized = false;
         for (group, props) in style.as_object().context("invalid style")? {
             if matches!(group.as_str(), "part" | "state") {
                 continue;
@@ -175,14 +184,6 @@ fn styles(
                     "transform_zoom" => "transform_scale",
                     s => s,
                 };
-                if setter == "pad_inner" {
-                    let n = v.as_i64().context("invalid padding")?;
-                    writeln!(
-                        c,
-                        "    lv_obj_set_style_pad_row({obj}, {n}, {selector});\n    lv_obj_set_style_pad_column({obj}, {n}, {selector});"
-                    )?;
-                    continue;
-                }
                 let val = match setter {
                     "bg_image_src" => {
                         let name = v.as_str().context("invalid pattern image")?;
@@ -202,7 +203,7 @@ fn styles(
                     "bg_color" | "bg_grad_color" | "border_color" | "outline_color"
                     | "shadow_color" | "text_color" | "line_color" | "image_recolor"
                     | "arc_color" => rgb(v)?,
-                    "radius" | "opa" | "bg_opa" | "bg_grad_dir" | "bg_main_stop"
+                    "pad_inner" | "radius" | "opa" | "bg_opa" | "bg_grad_dir" | "bg_main_stop"
                     | "bg_grad_stop" | "border_width" | "border_side" | "border_opa"
                     | "outline_width" | "outline_pad" | "outline_opa" | "shadow_width"
                     | "shadow_offset_x" | "shadow_offset_y" | "shadow_spread" | "shadow_opa"
@@ -220,6 +221,10 @@ fn styles(
                         .or_else(|| v.as_i64().map(|i| i != 0))
                         .context("invalid style flag")?
                         .to_string(),
+                    "text_font" if uiflow => format!(
+                        "builder_font({}, NULL)",
+                        literal(v.as_str().context("invalid font")?)?
+                    ),
                     "text_font" => {
                         writeln!(
                             c,
@@ -236,10 +241,43 @@ fn styles(
                         continue;
                     }
                 };
-                writeln!(
-                    c,
-                    "    lv_obj_set_style_{setter}({obj}, {val}, {selector});"
-                )?;
+                let properties = if setter == "pad_inner" {
+                    &["pad_row", "pad_column"][..]
+                } else {
+                    std::slice::from_ref(&setter)
+                };
+                for &property in properties {
+                    if let Some(page) = shared.as_deref_mut() {
+                        if !initialized {
+                            writeln!(page.declarations, "static lv_style_t {symbol};")?;
+                            writeln!(page.initialization, "\n    lv_style_init(&{symbol});")?;
+                            writeln!(c, "    lv_obj_add_style({obj}, &{symbol}, {selector});")?;
+                            initialized = true;
+                        }
+                        writeln!(
+                            page.initialization,
+                            "    lv_style_set_{property}(&{symbol}, {val});"
+                        )?;
+                        // Geometry, constructors or widget properties can set local values first.
+                        writeln!(
+                            c,
+                            "    lv_obj_remove_local_style_prop({obj}, LV_STYLE_{}, {selector});",
+                            property.to_ascii_uppercase()
+                        )?;
+                        if property == "text_font" {
+                            writeln!(
+                                c,
+                                "    if (hooks && hooks->font) lv_obj_set_style_text_font({obj}, builder_font({}, hooks), {selector});",
+                                literal(v.as_str().context("invalid font")?)?
+                            )?;
+                        }
+                    } else {
+                        writeln!(
+                            c,
+                            "    lv_obj_set_style_{property}({obj}, {val}, {selector});"
+                        )?;
+                    }
+                }
             }
         }
     }
@@ -256,12 +294,50 @@ struct Factory<'a> {
     uiflow: bool,
     body: String,
     bindings: String,
-    style_functions: String,
+    native_bindings: String,
+    page_styles: PageStyles,
     areas: std::collections::BTreeMap<String, String>,
     keyboards: Vec<(String, String)>,
 }
 impl Factory<'_> {
     fn bind(&mut self, w: &Value, obj: &str, name: Option<&str>) -> Result<()> {
+        if self.uiflow {
+            let code = &mut self.native_bindings;
+            if let Some(cb) = firmware::event_callback(w) {
+                writeln!(
+                    code,
+                    "        lv_obj_add_event_cb({obj}, {cb}, LV_EVENT_ALL, NULL);"
+                )?;
+            }
+            if let Some(name) = name {
+                let handle = firmware::handle(&uiflow::screen_symbol(self.name), name);
+                writeln!(code, "        {handle} = {obj};")?;
+                if w["class"] == "lv_label" {
+                    writeln!(code, "        lv_plugin_label_allocate_ext_attr({obj});")?;
+                    if let Some(id) = w["string id"].as_str().filter(|s| {
+                        !s.is_empty()
+                            && *s != "None"
+                            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    }) {
+                        let id = id.to_ascii_uppercase();
+                        writeln!(
+                            code,
+                            "#ifdef LV_PLUGIN_STRING_ID_{id}\n        lv_plugin_label_set_text({obj}, LV_PLUGIN_STRING_ID_{id});\n#endif"
+                        )?;
+                    }
+                    if let Some(n) = w["font type"]
+                        .as_str()
+                        .and_then(|s| s.strip_prefix("Font_Type"))
+                    {
+                        let n: u16 = n.parse()?;
+                        writeln!(
+                            code,
+                            "        lv_plugin_label_set_font_type({obj}, (LV_PLUGIN_LANGUAGE_FONT_TYPE){n});"
+                        )?;
+                    }
+                }
+            }
+        }
         if let Some(cb) = w["event callback"].as_str().filter(|s| !s.is_empty()) {
             writeln!(
                 self.bindings,
@@ -368,39 +444,15 @@ impl Factory<'_> {
             self.keyboards.push((obj.clone(), target.into()));
         }
         props(w, &obj, ctor, self.images, self.notes, c)?;
-        if self.uiflow {
-            let mut body = String::new();
-            styles(
-                w,
-                "object",
-                self.notes,
-                &mut body,
-                content.as_ref().map(|_| "content"),
-                true,
-                self.images,
-            )?;
-            if !body.is_empty() {
-                let content_param = if content.is_some() {
-                    ", lv_obj_t *content"
-                } else {
-                    ""
-                };
-                let content_arg = content
-                    .as_ref()
-                    .map_or(String::new(), |var| format!(", {var}"));
-                writeln!(
-                    self.style_functions,
-                    "static void builder_style_{obj}(lv_obj_t *object{content_param}, const builder_hooks_t *hooks)\n{{\n    (void)object;\n    (void)hooks;"
-                )?;
-                if content.is_some() {
-                    self.style_functions.push_str("    (void)content;\n");
-                }
-                writeln!(self.style_functions, "{body}}}\n")?;
-                writeln!(c, "    builder_style_{obj}({obj}{content_arg}, hooks);")?;
-            }
-        } else {
-            styles(w, &obj, self.notes, c, None, false, self.images)?;
-        }
+        styles(
+            w,
+            &obj,
+            self.notes,
+            c,
+            content.as_deref(),
+            self.uiflow.then_some(&mut self.page_styles),
+            self.images,
+        )?;
         if existing.is_none() && w["fit image size"] == true {
             let g = &w["geometry"];
             writeln!(
@@ -432,11 +484,18 @@ pub(super) fn screen(
         has_canvas: false,
         has_drag: false,
         uiflow,
-        body: format!(
-            "lv_obj_t *builder_screen_{i}(const char *language, const builder_hooks_t *hooks)\n{{\n    (void)language;\n    lv_obj_t *root = hooks && hooks->screen ? hooks->screen() : lv_obj_create(NULL);\n    if (!root) return NULL;\n    lv_obj_set_style_text_font(root, builder_font(\"montserrat 16 4bpp\", hooks), LV_PART_MAIN);\n"
-        ),
+        body: if uiflow {
+            String::from(
+                "static lv_obj_t *create_widgets(lv_obj_t *root, const char *language, const builder_hooks_t *hooks, bool bind_plugin)\n{\n    (void)language;\n    if (!root) return NULL;\n    lv_obj_set_style_text_font(root, builder_font(\"montserrat 16 4bpp\", hooks), LV_PART_MAIN);\n",
+            )
+        } else {
+            format!(
+                "lv_obj_t *builder_screen_{i}(const char *language, const builder_hooks_t *hooks)\n{{\n    (void)language;\n    lv_obj_t *root = hooks && hooks->screen ? hooks->screen() : lv_obj_create(NULL);\n    if (!root) return NULL;\n    lv_obj_set_style_text_font(root, builder_font(\"montserrat 16 4bpp\", hooks), LV_PART_MAIN);\n"
+            )
+        },
         bindings: String::new(),
-        style_functions: String::new(),
+        native_bindings: String::new(),
+        page_styles: PageStyles::default(),
         areas: Default::default(),
         keyboards: Vec::new(),
     };
@@ -468,7 +527,17 @@ pub(super) fn screen(
                 .with_context(|| format!("unknown keyboard target {target}"))?
         )?;
     }
-    f.body.push_str(&f.bindings);
+    if uiflow {
+        f.body.push_str("    if (bind_plugin) {\n");
+        f.body.push_str(&f.native_bindings);
+        f.body.push_str("    } else {\n");
+        for line in f.bindings.lines() {
+            writeln!(f.body, "    {line}")?;
+        }
+        f.body.push_str("    }\n");
+    } else {
+        f.body.push_str(&f.bindings);
+    }
     f.body.push_str("    return root;\n");
     if f.count > 0 {
         f.body
@@ -482,11 +551,21 @@ pub(super) fn screen(
     if f.has_canvas {
         source.push_str("static void builder_free_canvas(lv_event_t *e)\n{\n    lv_draw_buf_destroy(lv_event_get_user_data(e));\n}\n");
     }
-    if !f.style_functions.is_empty() {
-        source.push_str("/* Widget styles */\n");
-        source.push_str(&f.style_functions);
+    if uiflow {
+        source.push_str(&f.page_styles.declarations);
+        writeln!(
+            source,
+            "\nstatic void init_styles(void)\n{{\n    static bool initialized;\n    if (initialized) return;\n    initialized = true;\n{}}}\n",
+            f.page_styles.initialization
+        )?;
     }
     source.push_str(&f.body);
+    if uiflow {
+        writeln!(
+            source,
+            "\nlv_obj_t *builder_screen_{i}(const char *language, const builder_hooks_t *hooks)\n{{\n    init_styles();\n    lv_obj_t *root = hooks && hooks->screen ? hooks->screen() : lv_obj_create(NULL);\n    return create_widgets(root, language, hooks, false);\n}}"
+        )?;
+    }
     Ok((source, f.count))
 }
 

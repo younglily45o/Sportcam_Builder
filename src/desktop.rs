@@ -2765,6 +2765,12 @@ mod tests {
                 ..Default::default()
             },
         )?);
+        let screen = &mut studio.project.as_mut().unwrap().screens[0].data;
+        editing::add(screen, &[], "lv_label", 240)?;
+        screen["widgets"][0]["styles"] = json!([
+            {"part":0, "state":0, "Text":{"text_color":"0x123456"}},
+            {"part":0, "state":5, "Text":{"text_color":"0xabcdef"}}
+        ]);
         let mut h = Harness::with(Setup::new().size(1360, 850), studio);
         h.click(Role::Button, "Export C…");
         let (id, _) = h
@@ -2784,10 +2790,20 @@ mod tests {
         let page = project.screens[0].data["name"].as_str().unwrap();
         let folder = camera.join("UIFlowLVGL").join(page);
         assert!(!folder.join("builder_widgets.inc").exists());
+        let source = std::fs::read_to_string(folder.join(format!("{page}.c")))?;
+        assert!(source.contains("static void init_styles(void)"));
+        assert!(source.contains("static lv_style_t "));
+        assert!(source.contains("lv_style_set_text_color("));
+        assert!(source.contains("lv_obj_add_style(") && source.contains("LV_STATE_PRESSED"));
+        let constructor = source
+            .split_once(&format!("lv_obj_t *{page}_create(void)"))
+            .unwrap()
+            .1;
         assert!(
-            std::fs::read_to_string(folder.join(format!("{page}.c")))?
-                .contains("lv_obj_t *builder_screen_0(")
+            constructor.contains("init_styles();")
+                && constructor.contains("lv_plugin_scr_create()")
         );
+        assert!(source.contains("lv_obj_t *builder_screen_0("));
         assert!(
             std::fs::read_to_string(folder.join(format!("{page}.h")))?
                 .contains(&format!("{page}_create(void)"))

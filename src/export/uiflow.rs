@@ -236,7 +236,7 @@ pub(super) fn adapter(
         .filter_map(|s| firmware::event_callback(&s.data))
         .collect();
     let mut emitted = BTreeSet::new();
-    for (index, screen) in p.screens.iter().enumerate() {
+    for screen in &p.screens {
         let raw = field(&screen.data, "name")?;
         let name = screen_symbol(raw);
         let folder = output_folder(&pages, &name)?;
@@ -266,56 +266,15 @@ pub(super) fn adapter(
             .chain(widgets.iter().copied())
             .filter_map(firmware::event_callback)
             .collect();
-        let mut bind = String::from("    (void)screen; (void)object;\n    if (!widget) return;\n");
         for w in widgets {
-            let widget = field(w, "name")?;
-            let handle = firmware::handle(&name, widget);
+            let handle = firmware::handle(&name, field(w, "name")?);
             writeln!(h, "extern lv_obj_t *{handle};")?;
             writeln!(c, "lv_obj_t *{handle};")?;
-            writeln!(
-                bind,
-                "    if (strcmp(widget, {}) == 0) {{\n        {handle} = object;",
-                literal(widget)?
-            )?;
-            if w["class"] == "lv_label" {
-                bind.push_str("        lv_plugin_label_allocate_ext_attr(object);\n");
-                if let Some(id) = w["string id"].as_str().filter(|id| {
-                    !id.is_empty()
-                        && *id != "None"
-                        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                }) {
-                    let id = id.to_ascii_uppercase();
-                    writeln!(
-                        bind,
-                        "#ifdef LV_PLUGIN_STRING_ID_{id}\n        lv_plugin_label_set_text(object, LV_PLUGIN_STRING_ID_{id});\n#endif"
-                    )?;
-                }
-                if let Some(n) = w["font type"]
-                    .as_str()
-                    .and_then(|s| s.strip_prefix("Font_Type"))
-                {
-                    let n: u16 = n.parse()?;
-                    writeln!(
-                        bind,
-                        "        lv_plugin_label_set_font_type(object, (LV_PLUGIN_LANGUAGE_FONT_TYPE){n});"
-                    )?;
-                }
-            }
-            bind.push_str("        return;\n    }\n");
         }
-        writeln!(
-            c,
-            "\nstatic void created(const char *screen, const char *widget, lv_obj_t *object)\n{{\n{bind}}}\n\nstatic lv_event_cb_t resolve(const char *callback)\n{{\n    (void)callback;"
-        )?;
         let mut defaults = BTreeSet::new();
         h.push_str("\n/* Event callbacks */\n");
         for cb in events {
             writeln!(h, "void {cb}(lv_event_t *event);")?;
-            writeln!(
-                c,
-                "    if (strcmp(callback, {}) == 0) return {cb};",
-                literal(cb)?
-            )?;
             if (!root_events.contains(cb) || firmware::event_callback(&screen.data) == Some(cb))
                 && emitted.insert(cb)
             {
@@ -336,7 +295,7 @@ pub(super) fn adapter(
             )?;
         }
         page_callbacks(&folder, &prior, &name, defaults)?;
-        c.push_str("    return NULL;\n}\n\n/* Page construction */\n");
+        c.push_str("\n/* Page construction */\n");
         c.push_str(
             widget_code
                 .strip_prefix("#include \"builder_ui.h\"\n\n")
@@ -344,7 +303,7 @@ pub(super) fn adapter(
         );
         writeln!(
             c,
-            "\nlv_obj_t *{name}_create(void)\n{{\n    static const builder_hooks_t hooks = {{\n        .event = resolve,\n        .created = created,\n        .screen = lv_plugin_scr_create,\n    }};\n\n    if (lv_plugin_prepare_resource(&lv_plugin_UIFlowLVGL_res) != LV_PLUG_SUCCESS) return NULL;\n    return builder_screen_{index}(NULL, &hooks);\n}}"
+            "\nlv_obj_t *{name}_create(void)\n{{\n    if (lv_plugin_prepare_resource(&lv_plugin_UIFlowLVGL_res) != LV_PLUG_SUCCESS) return NULL;\n    init_styles();\n    lv_obj_t *root = lv_plugin_scr_create();\n    return create_widgets(root, NULL, NULL, true);\n}}"
         )?;
         writeln!(
             h,
