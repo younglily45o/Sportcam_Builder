@@ -741,7 +741,7 @@ impl Canvas {
                 let size = self.fonts.measure_lines(
                     lang.font(widget, st, "font type"),
                     scale,
-                    lang.text(widget, "text"),
+                    &LabelText::new(lang.text(widget, "text"), flag(&widget["recolor"])).text,
                     &st["Text"],
                 )?;
                 self.label_sizes.insert(path.to_vec(), size);
@@ -1743,8 +1743,8 @@ fn draw_label(
     scroll_text: Option<Point>,
 ) {
     let content = inner_rect(rect, st, scale);
-    let text = lang.text(w, "text");
-    if text.is_empty() || !content.is_positive() {
+    let label = LabelText::new(lang.text(w, "text"), flag(&w["recolor"]));
+    if label.text.is_empty() || !content.is_positive() {
         return;
     }
     let size = font.size;
@@ -1760,15 +1760,16 @@ fn draw_label(
         .map(|space| (size + space as f32 * scale).max(1.0));
     let p = p.with_clip_rect(content);
     let draw = |bounds| {
-        p.paragraph(
+        p.colored_paragraph(
             bounds,
-            text,
+            &label.text,
             font,
             ink,
             string(&w["align"]),
             string(&w["long mode"]),
             line_height,
             text_style["text_decor"].as_u64().unwrap_or(0),
+            &label.colors,
         )
     };
     let Some(text_size) = scroll_text else {
@@ -2766,6 +2767,35 @@ mod tests {
             [pixel(12), pixel(13), pixel(14), pixel(21), pixel(22)],
             [0x00ff00, 0xff0000, 0x00ff00, 0xff0000, 0x001122]
         );
+    }
+
+    #[test]
+    fn recolor_label_draws_colored_glyphs_and_measures_only_visible_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut project =
+            Project::create(&dir.path().join("Colors.lvglp"), "Colors", 160, 80).unwrap();
+        project.screens[0].data["widgets"] = json!([{"widget":"Label","text":"#FF0000 abc# xyz",
+            "recolor":true,"long mode":"Expand","geometry":{"x":0,"y":0,"width":16,"height":24}}]);
+        let mut h = harness(project);
+        let red_pixels = |h: &Harness<Editor>| {
+            h.snapshot()
+                .pixels
+                .iter()
+                .filter(|&&p| (p & 0xff0000) > 0x800000 && p & 0xffff == 0)
+                .count()
+        };
+        let marked = red_pixels(&h);
+        let width = h.app.canvas.label_sizes[&vec![0]].x;
+        h.app.project.screens[0].data["widgets"][0]["recolor"] = false.into();
+        h.settle();
+        assert!(red_pixels(&h) < marked);
+        assert!(h.app.canvas.label_sizes[&vec![0]].x > width);
+        h.app.project.screens[0].data["widgets"][0]["text"] = "abc xyz".into();
+        h.settle();
+        assert_eq!(h.app.canvas.label_sizes[&vec![0]].x, width);
+        let escaped = LabelText::new("## #00FF00 韩文\n한글#.", true);
+        assert_eq!(escaped.text, "# 韩文\n한글.");
+        assert_eq!(&escaped.text[escaped.colors[0].0.clone()], "韩文\n한글");
     }
 
     #[test]

@@ -5,6 +5,56 @@ use std::{
     ops::{Add, Div, Mul, Sub},
 };
 
+/// Byte ranges refer to the visible UTF-8 text after removing LVGL color commands.
+pub(super) struct LabelText<'a> {
+    pub text: std::borrow::Cow<'a, str>,
+    pub colors: Vec<(std::ops::Range<usize>, Color)>,
+}
+
+impl<'a> LabelText<'a> {
+    pub fn new(source: &'a str, recolor: bool) -> Self {
+        if !recolor || !source.contains('#') {
+            return Self {
+                text: source.into(),
+                colors: Vec::new(),
+            };
+        }
+        let mut visible = String::with_capacity(source.len());
+        let mut colors = Vec::new();
+        let mut rest = source;
+        while let Some((plain, command)) = rest.split_once('#') {
+            visible.push_str(plain);
+            let Some(end) = command.find(['#', ' ']) else {
+                rest = "";
+                break;
+            };
+            if command.as_bytes()[end] == b'#' {
+                visible.push('#');
+                rest = &command[end + 1..];
+                continue;
+            }
+            let parameter = &command[..end];
+            let body = &command[end + 1..];
+            let (colored, tail) = body.split_once('#').unwrap_or((body, ""));
+            let start = visible.len();
+            visible.push_str(colored);
+            if !colored.is_empty()
+                && parameter.len() == 6
+                && parameter.bytes().all(|b| b.is_ascii_hexdigit())
+                && let Ok(rgb) = u32::from_str_radix(parameter, 16)
+            {
+                colors.push((start..visible.len(), Color::hex(rgb)));
+            }
+            rest = tail;
+        }
+        visible.push_str(rest);
+        Self {
+            text: visible.into(),
+            colors,
+        }
+    }
+}
+
 pub(super) const BLACK: Color = Color::hex(0);
 pub(super) const WHITE: Color = Color::hex(0xffffff);
 pub(super) const GRAY: Color = Color::hex(0x808080);
@@ -283,6 +333,32 @@ impl Painter<'_, '_, '_> {
         line_height: Option<f32>,
         decoration: u64,
     ) {
+        self.colored_paragraph(
+            bounds,
+            text,
+            font,
+            color,
+            align,
+            mode,
+            line_height,
+            decoration,
+            &[],
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn colored_paragraph(
+        &self,
+        bounds: Rect,
+        text: &str,
+        font: Font,
+        color: Color,
+        align: &str,
+        mode: &str,
+        line_height: Option<f32>,
+        decoration: u64,
+        colors: &[(std::ops::Range<usize>, Color)],
+    ) {
         let clip = self.clip.intersect(bounds);
         if !clip.is_positive() {
             return;
@@ -294,7 +370,10 @@ impl Painter<'_, '_, '_> {
             .max(1.0);
         let mut y = bounds.y;
         let mut lines = text.split('\n').peekable();
+        let mut next_start = 0;
         while let Some(mut rest) = lines.next() {
+            let mut start = next_start;
+            next_start += rest.len() + 1;
             loop {
                 if y >= clip.bottom() {
                     return;
@@ -319,7 +398,46 @@ impl Painter<'_, '_, '_> {
                 };
                 let baseline = y + metrics.ascent;
                 if y + step >= clip.y {
-                    let end_x = frame.text(font, (x, baseline), line, self.ink(color), clip);
+                    let end = start + line.len();
+                    let mut cursor = start;
+                    let mut end_x = x;
+                    let first = colors.partition_point(|(range, _)| range.end <= start);
+                    for (range, tint) in colors[first..]
+                        .iter()
+                        .take_while(|(range, _)| range.start < end)
+                    {
+                        let from = range.start.max(start);
+                        let to = range.end.min(end);
+                        if cursor < from {
+                            end_x = frame.text_in(
+                                font,
+                                (end_x, baseline),
+                                line,
+                                cursor - start..from - start,
+                                self.ink(color),
+                                clip,
+                            );
+                        }
+                        end_x = frame.text_in(
+                            font,
+                            (end_x, baseline),
+                            line,
+                            from - start..to - start,
+                            self.ink(tint.alpha(color.a)),
+                            clip,
+                        );
+                        cursor = to;
+                    }
+                    if cursor < end {
+                        end_x = frame.text_in(
+                            font,
+                            (end_x, baseline),
+                            line,
+                            cursor - start..end - start,
+                            self.ink(color),
+                            clip,
+                        );
+                    }
                     if ellipsis {
                         frame.text(font, (end_x, baseline), suffix, self.ink(color), clip);
                     }
@@ -341,7 +459,9 @@ impl Painter<'_, '_, '_> {
                 if remaining.is_empty() {
                     break;
                 }
-                rest = remaining.trim_start_matches([' ', '\t']);
+                let next = remaining.trim_start_matches([' ', '\t']);
+                start += rest.len() - next.len();
+                rest = next;
             }
         }
     }
