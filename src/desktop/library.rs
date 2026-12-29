@@ -613,6 +613,59 @@ impl Studio {
                             }
                         }
                     });
+                    let slot_count = table["max font type"].as_u64().unwrap_or(0) as usize;
+                    ui.row().gap(8).items_center().children(|ui| {
+                        if ui
+                            .button(tr("Add font type"))
+                            .disabled(slot_count >= 255)
+                            .clicked()
+                        {
+                            match language::resize_font_types(table, slot_count + 1) {
+                                Ok(()) => changed = true,
+                                Err(e) => msg = Some(Err(e)),
+                            }
+                        }
+                        if ui
+                            .button(tr("Delete font type"))
+                            .disabled(slot_count <= 1)
+                            .clicked()
+                        {
+                            let last = slot_count - 1;
+                            let target = format!("Font_Type{last}");
+                            let mut used = false;
+                            for screen in &p.screens {
+                                if let Some(nodes) = screen.data["widgets"].as_array() {
+                                    editing::walk(nodes, &mut |widget| {
+                                        used |= widget.as_object().is_some_and(|fields| {
+                                            fields.iter().any(|(key, value)| {
+                                                (key == "font type"
+                                                    || key.starts_with("font type("))
+                                                    && value.as_str() == Some(target.as_str())
+                                            })
+                                        });
+                                    });
+                                }
+                            }
+                            if used {
+                                msg = Some(Err(anyhow::anyhow!(
+                                    "{} {target}",
+                                    tr("A widget still uses this font type:")
+                                )));
+                            } else {
+                                match language::resize_font_types(table, last) {
+                                    Ok(()) => changed = true,
+                                    Err(e) => msg = Some(Err(e)),
+                                }
+                            }
+                        }
+                        if slot_count > 0 {
+                            ui.text(format!(
+                                "{} Font_Type{}",
+                                tr("Last font type:"),
+                                slot_count - 1
+                            ));
+                        }
+                    });
                     if let Some(fonts) = table["font names"]
                         .get_mut(self.language_index)
                         .and_then(Value::as_array_mut)
@@ -624,7 +677,7 @@ impl Studio {
                         ui.key(("font-slots", self.language_index), |ui| {
                             ui.list(count)
                                 .row_height(34)
-                                .h((count.min(3) * 34) as f32)
+                                .h((count.min(5) * 34) as f32)
                                 .show(|ui, i| {
                                     if let Some(value) = fonts[i].as_str() {
                                         let mut name = names

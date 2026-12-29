@@ -1652,6 +1652,35 @@ mod tests {
     }
 
     #[test]
+    fn language_font_type_buttons_preserve_referenced_slots() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create(&dir.path().join("slots.sqlite"), "slots", 100, 100)?;
+        let screen = &mut project.screens[0].data;
+        let container = editing::add(screen, &[], "lv_cont", 100)?;
+        let label = editing::add(screen, &container, "lv_label", 100)?;
+        editing::widget_mut(screen, &label).unwrap()["font type"] = "Font_Type4".into();
+        let mut studio = Studio::new();
+        studio.project = Some(project);
+        studio.page = Page::Languages;
+        studio.record();
+        let mut h = Harness::with(Setup::new().size(1360, 850), studio);
+        h.click(Role::Button, "Languages and string IDs");
+        let count = |h: &Harness<Studio>| {
+            h.app.project.as_ref().unwrap().language.as_ref().unwrap()["max font type"]
+                .as_u64()
+                .unwrap()
+        };
+        h.click(Role::Button, "Add font type");
+        assert_eq!(count(&h), 6);
+        h.click(Role::Button, "Delete font type");
+        assert_eq!(count(&h), 5);
+        h.click(Role::Button, "Delete font type");
+        assert_eq!(count(&h), 5);
+        assert!(h.app.status.contains("Font_Type4"));
+        Ok(())
+    }
+
+    #[test]
     fn settings_language_switches_live_and_about_works_without_a_project() -> Result<()> {
         use sportcam_builder::interface_language::InterfaceLanguage;
         let dir = tempfile::tempdir()?;

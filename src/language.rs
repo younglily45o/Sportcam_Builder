@@ -167,6 +167,53 @@ fn csv_quotes_lines_empty_language_and_metadata_round_trip() {
 }
 
 /// Add a language without shifting existing font slots or translating blank cells.
+/// Change only the trailing slot, keeping existing Font_Type indices stable.
+pub fn resize_font_types(table: &mut Value, count: usize) -> Result<()> {
+    ensure!(
+        (1..=255).contains(&count),
+        "Font type count must be 1 to 255"
+    );
+    let previous = table["max font type"].as_u64().unwrap_or(0) as usize;
+    ensure!(
+        previous.abs_diff(count) == 1,
+        "Change one font type at a time"
+    );
+    let languages = codes(table)?.len();
+    let mut columns = match table.get("font names") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(value) => value.as_array().context("Invalid font columns")?.clone(),
+    };
+    ensure!(columns.len() <= languages, "Invalid font columns");
+    columns.resize_with(languages, || json!([]));
+    for column in &mut columns {
+        let slots = column.as_array_mut().context("Invalid font slots")?;
+        ensure!(slots.len() <= previous, "Invalid font type count");
+        slots.resize_with(count, || Value::from(crate::fonts::DEFAULT_FONT));
+    }
+    table["font names"] = Value::Array(columns);
+    table["max font type"] = count.into();
+    Ok(())
+}
+
+#[test]
+fn font_types_resize_across_languages_without_renumbering() {
+    let mut table =
+        json!({"max font type":2,"languages":[{"EN":[]},{"KO":[]}],"font names":[["A","B"],[]]});
+    resize_font_types(&mut table, 3).unwrap();
+    assert_eq!(
+        table["font names"],
+        json!([
+            ["A", "B", crate::fonts::DEFAULT_FONT],
+            vec![crate::fonts::DEFAULT_FONT; 3]
+        ])
+    );
+    resize_font_types(&mut table, 2).unwrap();
+    assert_eq!(table["font names"][0], json!(["A", "B"]));
+    assert_eq!(table["font names"][1].as_array().unwrap().len(), 2);
+    resize_font_types(&mut table, 1).unwrap();
+    assert!(resize_font_types(&mut table, 0).is_err());
+}
+
 pub fn add_column(table: &mut Value, code: &str) -> Result<()> {
     let code = code.trim();
     ensure!(!code.is_empty(), "Enter a language name");
