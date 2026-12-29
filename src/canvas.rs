@@ -49,6 +49,7 @@ pub struct Canvas {
     lottie: HashMap<Vec<usize>, media::LottiePreview>,
     last_fit: Option<f32>,
     fonts: ProjectFonts,
+    label_sizes: HashMap<Vec<usize>, Point>,
     rotation_surface: RotationSurface,
     time: f64,
     wheel_resize: Option<alignment::WheelResize>,
@@ -187,6 +188,7 @@ struct Node<'a> {
     masks: Vec<ClipMask>,
     widget: &'a Value,
     styled: Option<Value>,
+    scroll_text: Option<Point>,
     path: Vec<usize>,
     rect: Rect,
     clip: Rect,
@@ -298,6 +300,7 @@ fn collect<'a>(
     inspector: Option<(&[usize], (u64, u64))>,
     nodes: &mut Vec<Node<'a>>,
     rotations: &mut Rotations,
+    label_size: &mut impl FnMut(&[usize], &Value) -> Option<Point>,
 ) {
     for (index, widget) in widgets.iter().enumerate() {
         if flag(&widget["hidden"]) {
@@ -307,7 +310,7 @@ fn collect<'a>(
         let local = drag
             .and_then(|d| d.preview_for(path))
             .unwrap_or_else(|| geometry(widget));
-        let rect = sized_rect(
+        let mut rect = sized_rect(
             layer.origin + local.left_top() * scale,
             local.size() * scale,
         );
@@ -319,6 +322,21 @@ fn collect<'a>(
             .map(|(_, selector)| selector);
         let styled = controls::styled_widget(child_parent, selector, preview, path);
         let child_parent = styled.as_ref().unwrap_or(child_parent);
+        let mut scroll_text = None;
+        if child_parent["widget"] == "Label" {
+            let mode = string(&child_parent["long mode"]);
+            if matches!(mode, "Expand" | "Roll" | "Roll Circularly")
+                && let Some(text) = label_size(path, child_parent)
+            {
+                let inner = inner_rect(rect, style(child_parent, 0), scale);
+                if mode == "Expand" {
+                    rect.w = (text.x + rect.w - inner.w).max(rect.w);
+                    rect.h = (text.y + rect.h - inner.h).max(rect.h);
+                } else if text.x > inner.w || text.y > inner.h {
+                    scroll_text = Some(text);
+                }
+            }
+        }
         let transform = layer
             .transform
             .compose(rotations.widget(child_parent, rect, scale));
@@ -380,6 +398,7 @@ fn collect<'a>(
                 masks: layer.masks.clone(),
                 widget,
                 styled,
+                scroll_text,
                 path: path.clone(),
                 rect,
                 clip: layer.clip,
@@ -396,6 +415,7 @@ fn collect<'a>(
                 inspector,
                 nodes,
                 rotations,
+                label_size,
             );
         }
         path.pop();
@@ -494,6 +514,7 @@ fn visible_nodes<'a>(
     preview: Option<&controls::Preview>,
     inspector: Option<(&[usize], (u64, u64))>,
     rotations: &mut Rotations,
+    label_size: &mut impl FnMut(&[usize], &Value) -> Option<Point>,
 ) -> Vec<Node<'a>> {
     let layer = Layer {
         transform: Transform::IDENTITY,
@@ -514,6 +535,7 @@ fn visible_nodes<'a>(
         inspector,
         &mut nodes,
         rotations,
+        label_size,
     );
     nodes
 }
@@ -700,6 +722,8 @@ impl Canvas {
         if let (Some(drag), Some(pointer)) = (&mut self.drag, cursor) {
             drag.update(pointer);
         }
+        self.label_sizes.clear();
+        let lang = Language::new(project.language.as_ref(), self.language);
         let nodes = visible_nodes(
             &current.data,
             display,
@@ -712,6 +736,17 @@ impl Canvas {
                 .zip(self.style_preview)
                 .filter(|_| self.preview.is_none()),
             &mut Rotations::new(project, &mut self.images),
+            &mut |path, widget| {
+                let st = style(widget, 0);
+                let size = self.fonts.measure_lines(
+                    lang.font(widget, st, "font type"),
+                    scale,
+                    lang.text(widget, "text"),
+                    &st["Text"],
+                )?;
+                self.label_sizes.insert(path.to_vec(), size);
+                Some(size)
+            },
         );
         if self.preview.is_none()
             && self.drag.is_none()
@@ -799,7 +834,7 @@ impl Canvas {
         self.time = ui.elapsed().as_secs_f64();
         let elapsed = (self.time - self.playback_start).max(0.);
         if nodes.iter().any(|n| {
-            if n.widget["widget"] == "Spinner" {
+            if n.scroll_text.is_some() || n.widget["widget"] == "Spinner" {
                 return true;
             }
             self.preview.is_some()
@@ -974,6 +1009,7 @@ impl Canvas {
         let size = screen_size(project);
         let scale = self.zoom.unwrap_or_else(|| fit_scale(viewport, size));
         let display = centered_rect(viewport.center() + self.pan, size * scale);
+        let lang = Language::new(project.language.as_ref(), self.language);
         let nodes = visible_nodes(
             &current.data,
             display,
@@ -986,6 +1022,7 @@ impl Canvas {
                 .zip(self.style_preview)
                 .filter(|_| self.preview.is_none()),
             &mut Rotations::new(project, &mut self.images),
+            &mut |path, _| self.label_sizes.get(path).copied(),
         );
         let shared = RefCell::new(frame);
         let painter = Painter {
@@ -1014,7 +1051,6 @@ impl Canvas {
             y += pitch;
         }
         painter.rect_filled(display, 0.0, color(&current.data["screen color"], BLACK));
-        let lang = Language::new(project.language.as_ref(), self.language);
         let sources: HashMap<_, _> = items(&project.manifest["images"])
             .iter()
             .filter_map(|im| Some((im["name"].as_str()?, im["filename"].as_str()?)))
@@ -1154,7 +1190,18 @@ impl Canvas {
                             rect,
                             lang.font(widget, st, "font type"),
                             scale,
-                            |p, rect, font| draw_label(p, rect, widget, st, &lang, scale, font),
+                            |p, rect, font| {
+                                draw_label(
+                                    p,
+                                    rect,
+                                    widget,
+                                    st,
+                                    &lang,
+                                    scale,
+                                    font,
+                                    node.scroll_text,
+                                )
+                            },
                         ),
                         "Span" => media::spans(&mut self.fonts, &p, rect, widget, st, scale),
                         "Lottie" => {
@@ -1693,6 +1740,7 @@ fn draw_label(
     lang: &Language<'_>,
     scale: f32,
     font: Font,
+    scroll_text: Option<Point>,
 ) {
     let content = inner_rect(rect, st, scale);
     let text = lang.text(w, "text");
@@ -1710,16 +1758,41 @@ fn draw_label(
     let line_height = text_style["text_line_space"]
         .as_f64()
         .map(|space| (size + space as f32 * scale).max(1.0));
-    p.paragraph(
-        content,
-        text,
-        font,
-        ink,
-        string(&w["align"]),
-        string(&w["long mode"]),
-        line_height,
-        text_style["text_decor"].as_u64().unwrap_or(0),
-    );
+    let p = p.with_clip_rect(content);
+    let draw = |bounds| {
+        p.paragraph(
+            bounds,
+            text,
+            font,
+            ink,
+            string(&w["align"]),
+            string(&w["long mode"]),
+            line_height,
+            text_style["text_decor"].as_u64().unwrap_or(0),
+        )
+    };
+    let Some(text_size) = scroll_text else {
+        draw(content);
+        return;
+    };
+    let horizontal = text_size.x > content.w;
+    let (length, viewport, axis) = if horizontal {
+        (text_size.x, content.w, point(1., 0.))
+    } else {
+        (text_size.y, content.h, point(0., 1.))
+    };
+    let bounds = sized_rect(content.left_top(), content.size().max(text_size));
+    let travel = p.time * f64::from(32. * scale);
+    if w["long mode"] == "Roll Circularly" {
+        let period = length + font.size * 2.;
+        let offset = travel.rem_euclid(f64::from(period)) as f32;
+        draw(bounds.translate(axis * -offset));
+        draw(bounds.translate(axis * (period - offset)));
+    } else {
+        let distance = length - viewport;
+        let phase = travel.rem_euclid(f64::from(2. * distance)) as f32;
+        draw(bounds.translate(axis * -(distance - (distance - phase).abs())));
+    }
 }
 
 fn range_is_horizontal(track: Rect, w: &Value) -> bool {
@@ -1982,6 +2055,7 @@ mod tests {
             None,
             &mut nodes,
             &mut Rotations::new(&project, &mut HashMap::new()),
+            &mut |_, _| None,
         );
         assert_eq!(nodes.len(), 2);
         let child = &nodes[1];
@@ -2421,6 +2495,7 @@ mod tests {
             Some(preview),
             None,
             &mut Rotations::new(&h.app.project, &mut HashMap::new()),
+            &mut |_, _| None,
         );
         assert_eq!(nodes[1].rect.left_top(), origin + point(7., 5.));
     }
@@ -2691,6 +2766,41 @@ mod tests {
             [pixel(12), pixel(13), pixel(14), pixel(21), pixel(22)],
             [0x00ff00, 0xff0000, 0x00ff00, 0xff0000, 0x001122]
         );
+    }
+
+    #[test]
+    fn long_labels_expand_or_scroll_inside_their_viewport() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut project = Project::create(&dir.path().join("Text.lvglp"), "Text", 160, 80).unwrap();
+        project.screens[0].data["screen color"] = "000000".into();
+        project.screens[0].data["widgets"] = json!([{"widget":"Label","text":"Wide label 0123456789",
+            "long mode":"Expand","geometry":{"x":5,"y":5,"width":36,"height":24}}]);
+        let mut h = harness(project);
+        let origin = h.get(Role::Image, "Screen canvas").rect().center() - point(80., 40.);
+        let pixels = |h: &Harness<Editor>, start, end| {
+            let snap = h.snapshot();
+            let mut result = Vec::new();
+            for y in 5..29 {
+                for x in start..end {
+                    result.push(
+                        snap.pixels[(origin.y.round() as usize + y) * snap.width as usize
+                            + origin.x.round() as usize
+                            + x]
+                            & 0xffffff,
+                    );
+                }
+            }
+            result
+        };
+        assert!(pixels(&h, 42, 110).iter().any(|&px| px != 0));
+        for mode in ["Roll", "Roll Circularly"] {
+            h.app.project.screens[0].data["widgets"][0]["long mode"] = mode.into();
+            h.advance(Duration::from_millis(80));
+            let before = pixels(&h, 5, 41);
+            h.advance(Duration::from_millis(450));
+            assert_ne!(before, pixels(&h, 5, 41), "{mode}");
+            assert!(pixels(&h, 42, 110).iter().all(|&px| px == 0), "{mode}");
+        }
     }
 
     #[test]

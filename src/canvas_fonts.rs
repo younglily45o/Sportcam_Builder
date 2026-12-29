@@ -1,7 +1,7 @@
 //! Project font stacks used by the live screen preview.
 use super::{Project, font_size, items, paint::*};
 use cpui::{Font, FontKind, FontSet, FontSpec, FontStack, Rect, Ui};
-use cpui_render::Renderer;
+use cpui_render::{FontSystem, Renderer};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -28,6 +28,7 @@ pub fn base_fonts() -> FontSet {
 #[derive(Default)]
 pub(super) struct ProjectFonts {
     project: PathBuf,
+    primary: Option<FontSystem>,
     sources: Option<Vec<(String, String)>>,
     faces: HashMap<String, (usize, FontKind)>,
     extra: Vec<FontLayer>,
@@ -88,6 +89,7 @@ impl ProjectFonts {
         }
         // Reload the main window's shared FontSystem outside its paint callback.
         let main = sets.remove(0);
+        self.primary = Some(ui.font_system().clone());
         if let Ok(mut loader) = Renderer::offscreen(1.0, 1.0, 1.0, BLACK) {
             loader.set_font_system(ui.font_system().clone());
             if loader.set_fonts(&main).is_ok() {
@@ -107,14 +109,7 @@ impl ProjectFonts {
         self.project = project.manifest_path.clone();
     }
 
-    pub fn draw(
-        &mut self,
-        painter: &Painter,
-        rect: Rect,
-        description: &str,
-        scale: f32,
-        draw: impl Fn(&Painter, Rect, Font),
-    ) {
+    fn face(&self, description: &str, scale: f32) -> (usize, Font) {
         // Older registrations can contain only a family and a file path.
         let family = description
             .strip_suffix(" compressed")
@@ -136,6 +131,54 @@ impl ProjectFonts {
             (index, kind, 16.0)
         };
         let font = Font::new(kind, (size * scale).clamp(0.5, 512.0));
+        (index, font)
+    }
+
+    pub fn measure_lines(
+        &mut self,
+        description: &str,
+        scale: f32,
+        text: &str,
+        style: &serde_json::Value,
+    ) -> Option<Point> {
+        let (index, font) = self.face(description, scale);
+        let system = if index == 0 {
+            self.primary.as_ref()?
+        } else {
+            let layer = &mut self.extra[index - 1];
+            if layer.renderer.is_none() {
+                layer.renderer = Renderer::offscreen_with(1., 1., 1., BLACK, &layer.fonts).ok();
+            }
+            layer.renderer.as_ref()?.font_system()
+        };
+        let font = font.letter_spacing(super::number(&style["text_letter_space"], 0.) * scale);
+        let metrics = system.metrics(font);
+        let height = metrics.ascent + metrics.descent;
+        let step = style["text_line_space"]
+            .as_f64()
+            .map_or(height, |gap| font.size + gap as f32 * scale)
+            .max(1.);
+        let mut width = 0f32;
+        let mut lines = 0;
+        for line in text.split('\n') {
+            width = width.max(system.measure(font, line));
+            lines += 1;
+        }
+        Some(point(
+            width.ceil(),
+            (height + (lines - 1) as f32 * step).ceil(),
+        ))
+    }
+
+    pub fn draw(
+        &mut self,
+        painter: &Painter,
+        rect: Rect,
+        description: &str,
+        scale: f32,
+        draw: impl Fn(&Painter, Rect, Font),
+    ) {
+        let (index, font) = self.face(description, scale);
         if index == 0 {
             draw(painter, rect, font);
             return;
