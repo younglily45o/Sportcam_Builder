@@ -328,6 +328,21 @@ impl Studio {
     fn record(&mut self) {
         if let Some(p) = &mut self.project {
             p.sync_image_sizes();
+            if (self.preferences.canvas.limit_position
+                || self.preferences.canvas.limit_parent_position)
+                && let Some(screen) = p.screens.get(self.screen)
+                && let Some(previous) = self
+                    .history
+                    .get(self.current)
+                    .and_then(|revision| revision.screens.iter().find(|s| s.path == screen.path))
+            {
+                self.canvas.constrain_position_edits(
+                    p,
+                    self.screen,
+                    &previous.data,
+                    self.preferences.canvas,
+                );
+            }
             self.history.truncate(self.current + 1);
             self.serial += 1;
             self.history.push_back(Revision::capture(p, self.serial));
@@ -1640,10 +1655,28 @@ mod tests {
         );
         let saved: Preferences = serde_json::from_slice(&fs::read(&file)?)?;
         assert!(!saved.canvas.limit_resize && !saved.canvas.snap_alignment);
+        assert!(!saved.canvas.limit_position);
+        h.click(Role::CheckBox, "Keep widget positions within the canvas");
+        let saved: Preferences = serde_json::from_slice(&fs::read(&file)?)?;
+        assert!(saved.canvas.limit_position);
+        assert!(!saved.canvas.limit_parent_position);
+        h.click(
+            Role::CheckBox,
+            "Keep child widget positions within their parent",
+        );
+        let saved: Preferences = serde_json::from_slice(&fs::read(&file)?)?;
+        assert!(saved.canvas.limit_parent_position);
         assert!(!saved.canvas.disable_wheel_zoom);
         h.click(Role::CheckBox, "Disable mouse wheel zoom");
         let saved: Preferences = serde_json::from_slice(&fs::read(&file)?)?;
         assert!(saved.canvas.disable_wheel_zoom);
+        assert!(!saved.canvas.wheel_resize_selected);
+        h.click(
+            Role::CheckBox,
+            "Proportionally resize the selected widget with the mouse wheel",
+        );
+        let saved: Preferences = serde_json::from_slice(&fs::read(&file)?)?;
+        assert!(saved.canvas.wheel_resize_selected);
         assert!(saved.pin_properties_header && saved.pin_styles_header);
         h.click(Role::CheckBox, "Pin properties header");
         let saved: Preferences = serde_json::from_slice(&fs::read(&file)?)?;
@@ -1988,6 +2021,111 @@ mod tests {
     }
 
     #[test]
+    fn position_limit_commits_inspector_coordinates_to_sqlite_and_undo() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("limit.sqlite");
+        let mut p = Project::create(&path, "limit", 100, 100)?;
+        editing::add(&mut p.screens[0].data, &[], "lv_switch", 100)?;
+        let mut studio = Studio::new();
+        studio.project = Some(p);
+        studio.preferences.canvas.limit_position = true;
+        studio.record();
+        let edit = |studio: &mut Studio, x: i64| {
+            studio.project.as_mut().unwrap().screens[0].data["widgets"][0]["geometry"]["x"] =
+                x.into();
+            studio.record();
+        };
+        edit(&mut studio, 150);
+        studio.project.as_mut().unwrap().save()?;
+        assert_eq!(
+            Project::open(&path)?.screens[0].data["widgets"][0]["geometry"]["x"],
+            30
+        );
+        studio.undo(false);
+        assert_eq!(
+            studio.project.as_ref().unwrap().screens[0].data["widgets"][0]["geometry"]["x"],
+            0
+        );
+        studio.preferences.canvas.limit_position = false;
+        edit(&mut studio, -30);
+        assert_eq!(
+            studio.project.as_ref().unwrap().screens[0].data["widgets"][0]["geometry"]["x"],
+            -30
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn locked_cover_clicks_through_and_can_be_unlocked_in_layers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create(&dir.path().join("cover.sqlite"), "cover", 100, 100)?;
+        let screen = &mut project.screens[0].data;
+        let behind = editing::add(screen, &[], "lv_label", 100)?;
+        let parent = editing::add(screen, &[], "lv_cont", 100)?;
+        let cover = editing::add(screen, &parent, "lv_img", 100)?;
+        for path in [&behind, &parent, &cover] {
+            let g = &mut editing::widget_mut(screen, path).unwrap()["geometry"];
+            let origin = if path == &cover { 0 } else { 20 };
+            *g = json!({"x":origin,"y":origin,"width":60,"height":60});
+        }
+        editing::widget_mut(screen, &cover).unwrap()["locked"] = true.into();
+        let mut studio = Studio::new();
+        studio.project = Some(project);
+        studio.open_layers.insert(parent.clone());
+        studio.record();
+        let mut h = Harness::with(Setup::new().size(1360, 850), studio);
+        let center = h.get(Role::Image, "Screen canvas").center();
+        h.click_at(center);
+        assert_eq!(h.app.selection, Some(parent.clone()));
+        h.drag_at(center, (center.0 + 32., center.1));
+        let widgets = &h.app.project.as_ref().unwrap().screens[0].data["widgets"];
+        assert!(widgets[1]["geometry"]["x"].as_i64().unwrap() > 20);
+        assert_eq!(widgets[1]["children"][0]["geometry"]["x"], 0);
+        h.click(Role::TreeItem, "image_1");
+        assert_eq!(h.app.selection, Some(cover.clone()));
+        h.click(Role::CheckBox, "locked");
+        h.click_at(center);
+        assert_eq!(h.app.selection, Some(cover));
+        h.click(Role::TreeItem, "container_1");
+        h.click(Role::CheckBox, "locked");
+        h.click_at(center);
+        assert_eq!(h.app.selection, Some(behind));
+        h.click(Role::CheckBox, "locked");
+        h.click_at(center);
+        assert_eq!(h.app.selection, None);
+        Ok(())
+    }
+
+    #[test]
+    fn canvas_nudge_can_be_undone_and_leaves_text_input_in_charge() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut p = Project::create(&tmp.path().join("demo.sqlite"), "demo", 320, 240)?;
+        editing::add(&mut p.screens[0].data, &[], "lv_label", 240)?;
+        p.screens[0].data["widgets"][0]["geometry"] =
+            json!({"x":130,"y":100,"width":60,"height":40});
+        let mut studio = Studio::new();
+        studio.project = Some(p);
+        studio.record();
+        let mut h = Harness::with(Setup::new().size(1360, 850), studio);
+        let y = |h: &Harness<Studio>| {
+            h.app.project.as_ref().unwrap().screens[0].data["widgets"][0]["geometry"]["y"]
+                .as_i64()
+                .unwrap()
+        };
+        let center = h.get(Role::Image, "Screen canvas").center();
+        h.click_at(center);
+        h.key(cpui::Key::Down);
+        assert_eq!(y(&h), 101);
+        h.click(Role::TextInput, "text");
+        h.key(cpui::Key::Down);
+        assert_eq!(y(&h), 101);
+        h.click_at(center);
+        h.shortcut(Shortcut::command('z'));
+        assert_eq!(y(&h), 100);
+        Ok(())
+    }
+
+    #[test]
     fn layers_context_menu_copies_and_moves_whole_branches_to_the_clicked_target() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let file = tmp.path().join("UI/Camera.lvglp");
@@ -2246,6 +2384,128 @@ mod tests {
             h.get(Role::ComboBox, "Style state").node.value(),
             Some("LV_STATE_DEFAULT")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn wheel_size_edits_can_be_saved_and_undone() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("wheel.sqlite");
+        let mut project = Project::create(&path, "wheel", 320, 240)?;
+        let selected = editing::add(&mut project.screens[0].data, &[], "lv_label", 240)?;
+        let initial = json!({"x":10,"y":20,"width":80,"height":40});
+        project.screens[0].data["widgets"][0]["geometry"] = initial.clone();
+        let mut studio = Studio::new();
+        studio.project = Some(project);
+        studio.selection = Some(selected);
+        studio.preferences.canvas.wheel_resize_selected = true;
+        studio.record();
+        let mut h = Harness::with(Setup::new().size(1400, 1000), studio);
+        let at = h.get(Role::Image, "Screen canvas").center();
+        h.scroll_at(at, 0., -100.);
+        let resized =
+            h.app.project.as_ref().unwrap().screens[0].data["widgets"][0]["geometry"].clone();
+        assert!(resized["width"].as_i64().unwrap() > 80);
+        h.shortcut(Shortcut::command('s'));
+        assert_eq!(
+            Project::open(&path)?.screens[0].data["widgets"][0]["geometry"],
+            resized
+        );
+        h.shortcut(Shortcut::command('z'));
+        assert_eq!(
+            h.app.project.as_ref().unwrap().screens[0].data["widgets"][0]["geometry"],
+            initial
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restore_defaults_affects_only_the_active_tab_and_is_undoable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("reset.sqlite");
+        let mut project = Project::create(&path, "reset", 320, 240)?;
+        let screen = &mut project.screens[0].data;
+        let selected = editing::add(screen, &[], "lv_switch", 240)?;
+        editing::add(screen, &selected, "lv_label", 240)?;
+        let w = editing::widget_mut(screen, &selected).unwrap();
+        let defaults = w["styles"].clone();
+        w["state"] = true.into();
+        w["geometry"] = json!({"x":13,"y":42,"width":140,"height":70});
+        w["styles"][1]["Shadow"] = json!({"shadow_width":7});
+        let original = w.clone();
+        let mut studio = Studio::new();
+        studio.project = Some(project);
+        studio.selection = Some(selected.clone());
+        studio.record();
+        let mut h = Harness::with(Setup::new().size(1400, 1000), studio);
+        h.click(Role::Button, "Restore defaults");
+        h.settle();
+        let w = &h.app.project.as_ref().unwrap().screens[0].data["widgets"][0];
+        assert_eq!(w["state"], false);
+        assert_eq!(w["geometry"], json!({"x":13,"y":42,"width":70,"height":35}));
+        for key in ["name", "children", "styles"] {
+            assert_eq!(w[key], original[key]);
+        }
+        let revision = h.app.serial;
+        h.click(Role::Button, "Restore defaults");
+        assert_eq!(h.app.serial, revision);
+        h.shortcut(Shortcut::command('z'));
+        h.app.selection = Some(selected);
+        h.settle();
+        h.click(Role::RadioButton, "Styles");
+        h.settle();
+        h.click(Role::Button, "Restore defaults");
+        h.shortcut(Shortcut::command('s'));
+        let mut expected = original.clone();
+        expected["styles"] = defaults;
+        assert_eq!(
+            Project::open(&path)?.screens[0].data["widgets"][0],
+            expected
+        );
+        h.shortcut(Shortcut::command('z'));
+        assert_eq!(
+            h.app.project.as_ref().unwrap().screens[0].data["widgets"][0],
+            original
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn switch_style_tab_follows_the_property_and_allows_explicit_preview() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create(&dir.path().join("demo.lvglp"), "demo", 320, 240)?;
+        let path = editing::add(&mut project.screens[0].data, &[], "lv_switch", 240)?;
+        let mut studio = Studio::new();
+        studio.project = Some(project);
+        studio.selection = Some(path);
+        let mut h = Harness::with(Setup::new().size(1400, 1100), studio);
+        for (checked, expected) in [(true, "LV_STATE_CHECKED"), (false, "LV_STATE_DEFAULT")] {
+            h.click(Role::CheckBox, "state");
+            h.click(Role::RadioButton, "Styles");
+            h.settle();
+            assert_eq!(
+                h.get(Role::ComboBox, "Style state").node.value(),
+                Some(expected)
+            );
+            assert_eq!(h.app.active_style_preview(), Some((0, u64::from(checked))));
+            h.click(Role::ComboBox, "Style state");
+            h.click(
+                Role::ListBoxOption,
+                if checked {
+                    "LV_STATE_DEFAULT"
+                } else {
+                    "LV_STATE_CHECKED"
+                },
+            );
+            h.settle();
+            assert_eq!(h.app.active_style_preview(), Some((0, u64::from(!checked))));
+            assert_eq!(
+                h.app.project.as_ref().unwrap().screens[0].data["widgets"][0]["state"],
+                checked
+            );
+            h.click(Role::RadioButton, "Properties");
+            h.settle();
+        }
         Ok(())
     }
 
@@ -2768,15 +3028,13 @@ mod tests {
         let screen = &mut studio.project.as_mut().unwrap().screens[0].data;
         editing::add(screen, &[], "lv_label", 240)?;
         screen["widgets"][0]["styles"] = json!([
-            {"part":0, "state":0, "Text":{"text_color":"0x123456"}},
+            {"part":0, "state":0, "Text":{"text_color":"0x123456"},
+             "Mix":{"transform_zoom":320}, "Patter":{"pattern_recolor":"0x123456","pattern_recolor_opa":127}},
             {"part":0, "state":5, "Text":{"text_color":"0xabcdef"}}
         ]);
         let mut h = Harness::with(Setup::new().size(1360, 850), studio);
         h.click(Role::Button, "Export C…");
-        let (id, _) = h
-            .click(Role::MenuItem, "Export as LVGL_SPORTCAM…")
-            .file_dialog
-            .unwrap();
+        let (id, _) = h.click(Role::MenuItem, "Export as LVGL_SPORTCAM…").file_dialog.unwrap();
         let out = temp.path().join("output");
         h.ctx.input.file_dialog = Some((id, vec![out.clone()]));
         h.frame();
@@ -2794,6 +3052,14 @@ mod tests {
         assert!(source.contains("static void init_styles(void)"));
         assert!(source.contains("static lv_style_t "));
         assert!(source.contains("lv_style_set_text_color("));
+        for prop in [
+            "TRANSFORM_SCALE_X",
+            "TRANSFORM_SCALE_Y",
+            "BG_IMAGE_RECOLOR",
+            "BG_IMAGE_RECOLOR_OPA",
+        ] {
+            assert!(source.contains(&format!("LV_STYLE_{prop},")), "{prop}");
+        }
         assert!(source.contains("lv_obj_add_style(") && source.contains("LV_STATE_PRESSED"));
         let constructor = source
             .split_once(&format!("lv_obj_t *{page}_create(void)"))

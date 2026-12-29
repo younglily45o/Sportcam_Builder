@@ -229,18 +229,28 @@ impl Painter<'_, '_, '_> {
     }
 
     pub fn polyline(&self, points: Vec<Point>, pen: Stroke) {
+        self.styled_polyline(points, pen, &[0., 0.], false);
+    }
+
+    pub fn styled_polyline(&self, points: Vec<Point>, pen: Stroke, dash: &[f32; 2], rounded: bool) {
         let Some(first) = points.first() else { return };
+        let mut stroke = StrokeStyle::new(pen.width);
+        if dash.iter().all(|&n| n > 0.) {
+            stroke = stroke.dash(dash, 0.);
+        }
+        if rounded {
+            stroke = stroke
+                .cap(cpui_render::LineCap::Round)
+                .join(cpui_render::LineJoin::Round);
+        }
         let mut path = cpui::Path::new();
         path.move_to(first.x, first.y);
         for p in &points[1..] {
             path.line_to(p.x, p.y);
         }
-        self.frame.borrow_mut().stroke_path(
-            &path,
-            StrokeStyle::new(pen.width),
-            self.ink(pen.color),
-            self.clip,
-        );
+        self.frame
+            .borrow_mut()
+            .stroke_path(&path, stroke, self.ink(pen.color), self.clip);
     }
 
     pub fn polygon(&self, points: Vec<Point>, color: Color) {
@@ -271,6 +281,7 @@ impl Painter<'_, '_, '_> {
         align: &str,
         mode: &str,
         line_height: Option<f32>,
+        decoration: u64,
     ) {
         let clip = self.clip.intersect(bounds);
         if !clip.is_positive() {
@@ -308,9 +319,19 @@ impl Painter<'_, '_, '_> {
                 };
                 let baseline = y + metrics.ascent;
                 if y + step >= clip.y {
-                    let x = frame.text(font, (x, baseline), line, self.ink(color), clip);
+                    let end_x = frame.text(font, (x, baseline), line, self.ink(color), clip);
                     if ellipsis {
-                        frame.text(font, (x, baseline), suffix, self.ink(color), clip);
+                        frame.text(font, (end_x, baseline), suffix, self.ink(color), clip);
+                    }
+                    for (bit, offset) in [(1, font.size * 0.07), (2, -font.size * 0.3)] {
+                        if decoration & bit != 0 {
+                            frame.rect_clipped(
+                                Rect::new(x, baseline + offset, width, (font.size / 16.).max(1.)),
+                                0.,
+                                self.ink(color),
+                                clip,
+                            );
+                        }
                     }
                 }
                 y += step;

@@ -822,8 +822,7 @@ fn applicable_key(class: &str, part: u64, modern: bool, key: &str) -> bool {
         return true;
     }
     // These LVGL 7 setters have no equivalent in the editor's 9.6 exporter.
-    !key.ends_with("_blend_mode")
-        && !matches!(key, "mix_size" | "pattern_recolor" | "pattern_recolor_opa")
+    !key.ends_with("_blend_mode") && key != "mix_size"
 }
 
 #[derive(Clone, Default)]

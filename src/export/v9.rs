@@ -173,6 +173,8 @@ fn styles(
                     "pattern_image" => "bg_image_src",
                     "pattern_repeat" => "bg_image_tiled",
                     "pattern_opa" => "bg_image_opa",
+                    "pattern_recolor" => "bg_image_recolor",
+                    "pattern_recolor_opa" => "bg_image_recolor_opa",
                     "value_font" if uiflow => "text_font",
                     "value_color" if uiflow => "text_color",
                     "line_width" if uiflow && class == "lv_spinner" => "arc_width",
@@ -194,15 +196,15 @@ fn styles(
                             format!("builder_button_frame({})", literal(name)?)
                         }
                     }
-                    "bg_image_opa" => number(props, key)?.to_string(),
+                    "bg_image_opa" | "bg_image_recolor_opa" => number(props, key)?.to_string(),
                     "bg_image_tiled" => v
                         .as_bool()
                         .or_else(|| v.as_i64().map(|n| n != 0))
                         .context("invalid pattern repeat")?
                         .to_string(),
-                    "bg_color" | "bg_grad_color" | "border_color" | "outline_color"
-                    | "shadow_color" | "text_color" | "line_color" | "image_recolor"
-                    | "arc_color" => rgb(v)?,
+                    "bg_image_recolor" | "bg_color" | "bg_grad_color" | "border_color"
+                    | "outline_color" | "shadow_color" | "text_color" | "line_color"
+                    | "image_recolor" | "arc_color" => rgb(v)?,
                     "pad_inner" | "radius" | "opa" | "bg_opa" | "bg_grad_dir" | "bg_main_stop"
                     | "bg_grad_stop" | "border_width" | "border_side" | "border_opa"
                     | "outline_width" | "outline_pad" | "outline_opa" | "shadow_width"
@@ -241,10 +243,10 @@ fn styles(
                         continue;
                     }
                 };
-                let properties = if setter == "pad_inner" {
-                    &["pad_row", "pad_column"][..]
-                } else {
-                    std::slice::from_ref(&setter)
+                let properties = match setter {
+                    "pad_inner" => &["pad_row", "pad_column"][..],
+                    "transform_scale" => &["transform_scale_x", "transform_scale_y"][..],
+                    _ => std::slice::from_ref(&setter),
                 };
                 for &property in properties {
                     if let Some(page) = shared.as_deref_mut() {

@@ -976,6 +976,18 @@ impl Studio {
             super::panel_heading(ui, IconName::Image, "Design canvas");
             changed |= ui
                 .checkbox(
+                    &mut self.preferences.canvas.limit_position,
+                    tr("Keep widget positions within the canvas"),
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut self.preferences.canvas.limit_parent_position,
+                    tr("Keep child widget positions within their parent"),
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
                     &mut self.preferences.canvas.limit_resize,
                     tr("Keep resizing within the canvas"),
                 )
@@ -990,6 +1002,12 @@ impl Studio {
                 .checkbox(
                     &mut self.preferences.canvas.disable_wheel_zoom,
                     tr("Disable mouse wheel zoom"),
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut self.preferences.canvas.wheel_resize_selected,
+                    tr("Proportionally resize the selected widget with the mouse wheel"),
                 )
                 .changed();
             ui.separator();

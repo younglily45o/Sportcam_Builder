@@ -16,18 +16,18 @@ impl Transform {
         offset: Point { x: 0., y: 0. },
     };
 
-    pub fn around(pivot: Point, tenths: i64) -> Self {
+    pub fn around(pivot: Point, tenths: i64, zoom: f32) -> Self {
         let angle = tenths.rem_euclid(3600);
         let (sin, cos) = match angle {
-            0 => return Self::IDENTITY,
+            0 => (0., 1.),
             900 => (1., 0.),
             1800 => (0., -1.),
             2700 => (-1., 0.),
             _ => (angle as f32 * std::f32::consts::PI / 1800.).sin_cos(),
         };
         let mut transform = Self {
-            cos,
-            sin,
+            cos: cos * zoom,
+            sin: sin * zoom,
             ..Self::IDENTITY
         };
         transform.offset = pivot - transform.vector(pivot);
@@ -46,8 +46,10 @@ impl Transform {
     }
 
     pub fn inverse(self) -> Self {
+        let norm = self.cos * self.cos + self.sin * self.sin;
         let mut result = Self {
-            sin: -self.sin,
+            cos: self.cos / norm,
+            sin: -self.sin / norm,
             ..self
         };
         result.offset = result.vector(self.offset) * -1.;
@@ -83,25 +85,37 @@ impl Transform {
 pub(super) struct ClipMask {
     pub inverse: Transform,
     pub rect: Rect,
+    pub radius: f32,
 }
 
 impl ClipMask {
     pub fn contains(self, at: Point) -> bool {
         let p = self.inverse.map(at);
-        self.rect.contains(p.x, p.y)
+        let rect = self.rect;
+        if !rect.contains(p.x, p.y) {
+            return false;
+        }
+        let r = self.radius.min(rect.w.min(rect.h) * 0.5);
+        if r <= 0. {
+            return true;
+        }
+        let q = p - rect.center();
+        let dx = (q.x.abs() - (rect.w * 0.5 - r)).max(0.);
+        let dy = (q.y.abs() - (rect.h * 0.5 - r)).max(0.);
+        dx * dx + dy * dy <= r * r
     }
 }
 
 pub(super) struct Rotations<'a> {
     pub modern: bool,
     project: &'a Project,
-    images: &'a mut HashMap<PathBuf, CachedImage<image::RgbaImage>>,
+    images: &'a mut HashMap<PathBuf, CachedImage<PreviewImage>>,
 }
 
 impl<'a> Rotations<'a> {
     pub fn new(
         project: &'a Project,
-        images: &'a mut HashMap<PathBuf, CachedImage<image::RgbaImage>>,
+        images: &'a mut HashMap<PathBuf, CachedImage<PreviewImage>>,
     ) -> Self {
         Self {
             modern: project.lvgl_version().unwrap_or_default() == crate::project::LvglVersion::V9_6,
@@ -115,7 +129,8 @@ impl<'a> Rotations<'a> {
             return Transform::IDENTITY;
         }
         let angle = style(w, 0)["Mix"]["transform_angle"].as_i64().unwrap_or(0);
-        if angle.rem_euclid(3600) == 0 {
+        let zoom = number(&style(w, 0)["Mix"]["transform_zoom"], 256.).clamp(1., 32767.) / 256.;
+        if angle.rem_euclid(3600) == 0 && zoom == 1. {
             return Transform::IDENTITY;
         }
         // v9 style transforms default to (0, 0). v7 lv_img_set_src sets the
@@ -127,12 +142,16 @@ impl<'a> Rotations<'a> {
                 .iter()
                 .find(|im| im["name"] == w["source"])
                 .and_then(|im| self.project.resource_path(im["filename"].as_str()?).ok())
-                .and_then(|path| cached_image(self.images, &path, load_image));
+                .and_then(|path| cached_image(self.images, &path, PreviewImage::load));
             image.map_or(rect.left_top(), |im| {
-                rect.left_top() + point((im.width() / 2) as f32, (im.height() / 2) as f32) * scale
+                rect.left_top()
+                    + point(
+                        (im.original.width() / 2) as f32,
+                        (im.original.height() / 2) as f32,
+                    ) * scale
             })
         };
-        Transform::around(pivot, angle)
+        Transform::around(pivot, angle, zoom)
     }
 }
 

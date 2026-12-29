@@ -33,7 +33,17 @@ fn chinese(english: &str) -> &str {
         "Design canvas" => "设计画布",
         "Pin properties header" => "属性面板表头置顶",
         "Pin styles header" => "样式面板表头置顶",
+        "Proportionally resize the selected widget with the mouse wheel" => {
+            "鼠标滚轮等比例缩放选中的控件"
+        }
+        "Restore defaults" => "恢复默认",
+        "Restore styles for all parts and states" => "恢复此控件所有部件和状态的默认样式",
+        "Restore widget properties and size, keeping its name and position" => {
+            "恢复此控件的默认属性和尺寸，保留名称与位置"
+        }
         "Disable mouse wheel zoom" => "禁用鼠标滚轮缩放画布",
+        "Keep child widget positions within their parent" => "将子控件位置限制在父控件内",
+        "Keep widget positions within the canvas" => "将控件位置限制在画布内",
         "Keep resizing within the canvas" => "调整控件大小时限制在画布内",
         "Snap to alignment guides when moving or resizing" => {
             "移动或调整大小时吸附并显示对齐参考线"

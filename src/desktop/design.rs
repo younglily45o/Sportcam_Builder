@@ -606,13 +606,45 @@ impl Studio {
         if let Some(node) = node {
             ui.key((&screen.path, &self.selection), |ui| {
                 if self.selection.is_some() {
-                    ui.segmented(&mut self.show_styles)
-                        .small()
-                        .aria_label(tr("Inspector view"))
-                        .children(|tabs| {
-                            tabs.item(false, tr("Properties")).icon(IconName::Settings);
-                            tabs.item(true, tr("Styles")).icon(IconName::Brush);
-                        });
+                    let was_showing_styles = self.show_styles;
+                    ui.row().w_fill().items_center().children(|ui| {
+                        ui.segmented(&mut self.show_styles)
+                            .small()
+                            .aria_label(tr("Inspector view"))
+                            .children(|tabs| {
+                                tabs.item(false, tr("Properties")).icon(IconName::Settings);
+                                tabs.item(true, tr("Styles")).icon(IconName::Brush);
+                            });
+                        ui.spacer();
+                        let hint = if self.show_styles {
+                            "Restore styles for all parts and states"
+                        } else {
+                            "Restore widget properties and size, keeping its name and position"
+                        };
+                        if ui
+                            .button(tr("Restore defaults"))
+                            .small()
+                            .tooltip(tr(hint))
+                            .disabled(!show_actions)
+                            .clicked()
+                        {
+                            let height = project.manifest["display"]["resolution"]["height"]
+                                .as_u64()
+                                .unwrap_or(240) as u32;
+                            edited |= editing::reset_defaults(node, height, self.show_styles);
+                        }
+                    });
+                    if self.show_styles && (!was_showing_styles || self.style_selector.is_none()) {
+                        let checked = match node["class"].as_str() {
+                            Some("lv_switch") => node["state"].as_bool(),
+                            Some("lv_checkbox") => node["checked"].as_bool(),
+                            _ => None,
+                        };
+                        if let Some(checked) = checked {
+                            let part = self.style_selector.map_or(0, |(part, _)| part);
+                            self.style_selector = Some((part, u64::from(checked)));
+                        }
+                    }
                     if styles {
                         edited |= inspector::styles(
                             ui,

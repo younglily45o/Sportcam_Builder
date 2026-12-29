@@ -48,6 +48,45 @@ pub fn selected_roots(selection: &BTreeSet<Vec<usize>>) -> Vec<Vec<usize>> {
     roots
 }
 
+/// Move the selected roots together by one pixel in their parent coordinates.
+pub fn nudge(
+    screen: &mut Value,
+    selected: &[usize],
+    layers: &BTreeSet<Vec<usize>>,
+    axis: &str,
+    delta: i64,
+) -> bool {
+    let roots = if layers.contains(selected) {
+        selected_roots(layers)
+    } else {
+        vec![selected.to_vec()]
+    };
+    let mut positions = Vec::with_capacity(roots.len());
+    for path in roots {
+        let Some(w) = widget(screen, &path) else {
+            return false;
+        };
+        if (1..=path.len()).any(|depth| {
+            widget(screen, &path[..depth])
+                .is_some_and(|w| w["locked"] == true || w["hidden"] == true)
+        }) {
+            return false;
+        }
+        let Some(position) = w["geometry"][axis]
+            .as_i64()
+            .and_then(|v| v.checked_add(delta))
+            .filter(|v| (-32768..=32767).contains(v))
+        else {
+            return false;
+        };
+        positions.push((path, position));
+    }
+    for (path, position) in positions {
+        widget_mut(screen, &path).unwrap()["geometry"][axis] = position.into();
+    }
+    true
+}
+
 pub fn walk<'a>(nodes: &'a [Value], visit: &mut impl FnMut(&'a Value)) {
     for n in nodes {
         visit(n);
@@ -384,6 +423,69 @@ pub fn move_layer(
     Ok(new_parent)
 }
 
+fn widget_defaults(class: &str, display_height: u32) -> Option<Value> {
+    let mut widget = crate::widget_catalog::properties_for_display(class, display_height)?;
+    let fields = widget.as_object_mut()?;
+    fields.entry("click").or_insert(false.into());
+    for key in ["drag", "hidden", "locked"] {
+        fields.insert(key.into(), false.into());
+    }
+    fields.insert("event callback".into(), "".into());
+    Some(widget)
+}
+
+/// Restore the inspector tab from the same template used to create this widget.
+pub fn reset_defaults(widget: &mut Value, display_height: u32, styles: bool) -> bool {
+    let Some(class) = widget["class"].as_str() else {
+        return false;
+    };
+    let Some(Value::Object(mut defaults)) = widget_defaults(class, display_height) else {
+        return false;
+    };
+    let default_styles = defaults.remove("styles").unwrap();
+    if styles {
+        if widget["styles"] == default_styles {
+            return false;
+        }
+        widget["styles"] = default_styles;
+        return true;
+    }
+
+    // Version-specific options use implicit defaults when absent.
+    let optional = crate::widget_catalog::lvgl96_options(class);
+    let span = class == "lv_span";
+    let fields = widget.as_object_mut().unwrap();
+    let mut changed = false;
+    for key in optional
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, _)| k.as_str())
+        .chain(["fit image size"])
+        .chain(
+            ["indent", "max lines", "overflow", "content height"]
+                .into_iter()
+                .filter(|_| span),
+        )
+    {
+        if !defaults.contains_key(key) {
+            changed |= fields.remove(key).is_some();
+        }
+    }
+    for axis in ["x", "y"] {
+        if let Some(position) = fields.get("geometry").and_then(|g| g.get(axis)) {
+            defaults["geometry"][axis] = position.clone();
+        }
+    }
+    for (key, value) in defaults {
+        if fields.get(&key) != Some(&value) {
+            fields.insert(key, value);
+            changed = true;
+        }
+    }
+    changed
+}
+
 pub fn add(
     screen: &mut Value,
     parent: &[usize],
@@ -402,16 +504,19 @@ pub fn add(
         .map(|i| format!("{stem}_{i}"))
         .find(|n| !used.contains(n))
         .unwrap();
-    let mut w = crate::widget_catalog::properties_for_display(class, display_height)
-        .context("Missing widget defaults")?;
+    let mut w = widget_defaults(class, display_height).context("Missing widget defaults")?;
     if let Some(parent) = widget(screen, parent).filter(|w| w["class"] == "lv_tileview") {
         let [x, y] = content_offset(parent);
         w["geometry"]["x"] = (-x).into();
         w["geometry"]["y"] = (-y).into();
     }
     let fields = w.as_object_mut().unwrap();
-    fields.entry("click").or_insert(Value::Bool(false));
-    fields.extend(json!({"class":class,"widget":kind,"name":name,"drag":false,"hidden":false,"locked":false,"event callback":""}).as_object().unwrap().clone());
+    fields.extend(
+        json!({"class":class,"widget":kind,"name":name})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
     let list = children_mut(screen, parent)?;
     let mut path = parent.to_vec();
     path.push(list.len());

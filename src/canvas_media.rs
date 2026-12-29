@@ -131,6 +131,7 @@ impl LottiePreview {
                 "Left",
                 "Break",
                 None,
+                0,
             );
         }
     }

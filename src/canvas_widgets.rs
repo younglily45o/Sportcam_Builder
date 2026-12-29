@@ -461,14 +461,19 @@ pub(super) fn draw(
         "Text area" => {
             let content = inner_rect(r, st, scale).shrink(3.0 * scale);
             let source = string(&w["text"]);
-            let mut ink = ink;
+            let base = &st["Text"];
+            let part = if source.is_empty() {
+                &style(w, 4)["Text"]
+            } else {
+                base
+            };
+            let attr = |key: &str| part.get(key).unwrap_or(&base[key]);
+            let ink = colored(
+                attr("text_color"),
+                if source.is_empty() { LIGHT_GRAY } else { WHITE },
+                alpha(attr("text_opa"), 255),
+            );
             let text = if source.is_empty() {
-                let text = &style(w, 4)["Text"];
-                ink = colored(
-                    &text["text_color"],
-                    LIGHT_GRAY,
-                    alpha(&text["text_opa"], 255),
-                );
                 string(&w["placeholder"]).to_owned()
             } else if flag(&w["password mode"]) {
                 "•".repeat(source.chars().count())
@@ -479,7 +484,7 @@ pub(super) fn draw(
                 fonts.draw(
                     p,
                     content,
-                    string(&st["Text"]["text_font"]),
+                    string(attr("text_font")),
                     scale,
                     |p, content, font| {
                         let mode = if flag(&w["one line mode"]) {
@@ -487,6 +492,8 @@ pub(super) fn draw(
                         } else {
                             "Break"
                         };
+                        let font =
+                            font.letter_spacing(number(attr("text_letter_space"), 0.) * scale);
                         p.paragraph(
                             content,
                             &text,
@@ -494,7 +501,10 @@ pub(super) fn draw(
                             ink,
                             string(&w["text align"]),
                             mode,
-                            None,
+                            attr("text_line_space")
+                                .as_f64()
+                                .map(|space| font.size + space as f32 * scale),
+                            attr("text_decor").as_u64().unwrap_or(0),
                         );
                     },
                 );
