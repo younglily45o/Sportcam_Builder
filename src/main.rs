@@ -37,8 +37,7 @@ sportcam-builder [PROJECT]
 sportcam-builder inspect PROJECT
 sportcam-builder copy PROJECT DESTINATION
 sportcam-builder new DESTINATION NAME WIDTH HEIGHT [7|9.6]
-sportcam-builder export PROJECT OUTPUT_DIR [all|screens|images|fonts|palette|languages]
-sportcam-builder export PROJECT OUTPUT_DIR LVGL_SPORTCAM
+sportcam-builder export PROJECT OUTPUT_DIR [all|LVGL_SPORTCAM]
 sportcam-builder font-bins PROJECT OUTPUT_DIR
 sportcam-builder language-export PROJECT OUTPUT.xlsx|OUTPUT.csv
 sportcam-builder language-import PROJECT INPUT.xlsx|INPUT.csv
@@ -115,27 +114,15 @@ fn run(args: Vec<OsString>) -> Result<()> {
             "{}",
             sportcam_builder::fontbin::export(&project, Path::new(&args[2]))?
         ),
-        "export"
-            if args.get(3).and_then(|s| s.to_str()).is_some_and(|s| {
-                s.eq_ignore_ascii_case("LVGL_SPORTCAM") || s.eq_ignore_ascii_case("UIFlowLVGL")
-            }) =>
-        {
-            println!("{}", export::uiflow::export(&project, Path::new(&args[2]))?);
-        }
         "export" => {
-            let scope = match args.get(3).and_then(|s| s.to_str()).unwrap_or("all") {
-                "all" => export::Scope::All,
-                "screens" => export::Scope::Screens,
-                "images" => export::Scope::Images,
-                "fonts" => export::Scope::Fonts,
-                "palette" => export::Scope::Palette,
-                "languages" => export::Scope::Languages,
-                _ => bail!("Unknown export selection.\n{HELP}"),
-            };
-            println!(
-                "{}",
-                export::export_scope(&project, Path::new(&args[2]), scope)?
+            ensure!(
+                args.get(3)
+                    .is_none_or(|arg| ["all", "LVGL_SPORTCAM", "UIFlowLVGL"]
+                        .iter()
+                        .any(|name| arg.eq_ignore_ascii_case(name))),
+                "Unsupported export selection. Use export PROJECT OUTPUT_DIR all."
             );
+            println!("{}", export::export(&project, Path::new(&args[2]))?);
         }
         "language-export" => {
             let p = Path::new(&args[2]);

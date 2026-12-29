@@ -233,7 +233,7 @@ pub(super) fn write_palette(p: &Project, dir: &Path) -> Result<usize> {
         writeln!(data, "    [{index}] = 0x{color:08x}u,")?;
     }
     data.push_str("};\n");
-    let folder = dir.join("firmware/Resource/Palette");
+    let folder = dir.join("Resource/Palette");
     fs::create_dir_all(&folder)?;
     fs::write(folder.join("palette.c"), data)?;
     Ok(colors.len())

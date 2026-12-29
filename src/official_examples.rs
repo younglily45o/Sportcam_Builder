@@ -327,9 +327,12 @@ mod tests {
         let saved = Project::open(&manifest)?;
         let out = dir.path().join("out");
         export::export(&saved, &out)?;
-        for (i, page) in saved.screens.iter().enumerate().skip(1) {
+        for page in saved.screens.iter().skip(1) {
             let class = page.data["name"].as_str().unwrap();
-            let source = std::fs::read_to_string(out.join(format!("ui/screens/screen_{i}.c")))?;
+            let symbol = export::uiflow::screen_symbol(class);
+            let source = std::fs::read_to_string(
+                out.join(format!("LVGL_SPORTCAM/UIFlowLVGL/{symbol}/{symbol}.c")),
+            )?;
             assert!(
                 source.contains(&format!("{}_create(", lvgl96_constructor(class).unwrap())),
                 "{class}"

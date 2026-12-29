@@ -164,8 +164,13 @@ mod tests {
             p.manifest["project"]["lvgl version"] = version.into();
             let out = tmp.path().join(version);
             crate::export::export(&p, &out)?;
-            let c = std::fs::read_to_string(out.join("ui/screens/screen_0.c"))?;
-            assert!(c.contains("lv_obj_set_size(w1, 27, 13);"), "{version}");
+            let c =
+                std::fs::read_to_string(out.join("LVGL_SPORTCAM/UIFlowLVGL/Screen_1/Screen_1.c"))?;
+            assert!(
+                c.lines()
+                    .any(|l| l.contains("lv_obj_set_size(") && l.contains(", 27, 13);")),
+                "{version}"
+            );
         }
         Ok(())
     }

@@ -81,22 +81,6 @@ pub(super) fn warn_fields(obj: &Value, allowed: &[&str], path: &str, notes: &mut
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Scope {
-    All,
-    Screens,
-    Images,
-    Fonts,
-    Palette,
-    Languages,
-}
-
-impl Scope {
-    fn includes(self, part: Self) -> bool {
-        self == Self::All || self == part
-    }
-}
-
 fn output_folder(root: &Path, relative: &str) -> Result<PathBuf> {
     let folder = root.join(relative);
     fs::create_dir_all(&folder)?;
@@ -104,34 +88,25 @@ fn output_folder(root: &Path, relative: &str) -> Result<PathBuf> {
 }
 
 pub fn export(project: &Project, destination: &Path) -> Result<String> {
-    export_scope(project, destination, Scope::All)
-}
-
-pub fn export_scope(project: &Project, destination: &Path, scope: Scope) -> Result<String> {
-    write_export(project, destination, scope, false)
-}
-
-fn write_export(
-    project: &Project,
-    destination: &Path,
-    scope: Scope,
-    uiflow: bool,
-) -> Result<String> {
-    let version = if uiflow {
+    let version = if project.manifest["project"].get("lvgl version").is_none()
+        && project.manifest["project"]["name"] == "UIFlowLVGL"
+    {
         LvglVersion::V9_6
     } else {
         project.lvgl_version()?
     };
+    let modern = version == LvglVersion::V9_6;
     let stage = crate::publish::stage(destination)?;
-    // Stage the entire tree so a first export can also create the chosen parent.
-    let nested = uiflow
-        && !destination
-            .file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case("LVGL_SPORTCAM"));
-    let relative_root = if nested { "LVGL_SPORTCAM" } else { "" };
+    let relative_root = if destination
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("LVGL_SPORTCAM"))
+    {
+        ""
+    } else {
+        "LVGL_SPORTCAM"
+    };
     let root = output_folder(stage.path(), relative_root)?;
     let dir = root.as_path();
-    let layout = |generic, camera| if uiflow { camera } else { generic };
     let mut notes = BTreeSet::new();
     let mut obsolete = Vec::new();
     warn_fields(
@@ -147,157 +122,55 @@ fn write_export(
         "manifest",
         &mut notes,
     );
-    let modern = version == LvglVersion::V9_6;
-    ensure!(
-        !modern || scope != Scope::Palette,
-        "Novatek display palette export requires LVGL 7"
-    );
-    if modern && (scope.includes(Scope::Images) || scope.includes(Scope::Screens)) {
+    firmware::validate(project, "UIFlowLVGL")?;
+    let image_dir = output_folder(dir, "Resource/Images")?;
+    let images = if modern {
         fs::write(
             dir.join("LVGL-EXAMPLES-LICENSE.txt"),
             include_bytes!("../assets/LVGL-EXAMPLES-LICENSE.txt"),
         )?;
+        v9::images(project, &image_dir, true)?
+    } else {
+        assets::export(project, &image_dir, &mut notes, true)?
+    };
+    let fonts = fonts::export(
+        project,
+        &output_folder(dir, "Resource/Fonts")?,
+        &mut notes,
+        version,
+        modern,
+    )?;
+    strings::export(
+        project.language.as_ref(),
+        &output_folder(dir, "Resource/Languages")?,
+    )?;
+    let count = write_screens(
+        project,
+        &output_folder(dir, "UIFlowLVGL")?,
+        &images,
+        &mut notes,
+        modern,
+    )?;
+    fs::write(
+        dir.join("builder_ui.h"),
+        if modern { v9::HEADER } else { HEADER },
+    )?;
+    if modern {
+        obsolete = uiflow::adapter(project, dir, &destination.join(relative_root))?;
+    } else {
+        assets::write_palette(project, dir)?;
+        firmware::write_adapter(project, dir)?;
+        write_plugin_templates(dir, version, project)?;
     }
-    let adapter = if modern {
-        None
-    } else {
-        Some(firmware::validate(
-            project,
-            field(&project.manifest["project"], "name")?,
-            false,
-        ))
-    };
-    let mut images = assets::Images::new();
-    if scope.includes(Scope::Images) {
-        let folder = output_folder(dir, layout("ui/images", "Resource/Images"))?;
-        images = if modern {
-            v9::images(project, &folder, uiflow)?
-        } else {
-            assets::export(
-                project,
-                &folder,
-                &mut notes,
-                adapter.as_ref().is_some_and(Result::is_ok),
-            )?
-        };
-    } else if scope == Scope::Screens {
-        for spec in array(&project.manifest, "images")? {
-            let filename = field(spec, "filename")?;
-            let gif = if modern {
-                image::ImageReader::open(project.resource_path(filename)?)?
-                    .with_guessed_format()?
-                    .format()
-                    == Some(image::ImageFormat::Gif)
-            } else {
-                filename.to_lowercase().ends_with(".gif")
-            };
-            images.insert(field(spec, "name")?.to_owned(), gif);
-        }
-    }
-    let fonts = if scope.includes(Scope::Fonts) {
-        fonts::export(
-            project,
-            &output_folder(dir, layout("ui/fonts", "Resource/Fonts"))?,
-            &mut notes,
-            version,
-            uiflow,
-        )?
-    } else {
-        0
-    };
-    if scope.includes(Scope::Languages) {
-        strings::export(
-            project.language.as_ref(),
-            &output_folder(dir, layout("ui/languages", "Resource/Languages"))?,
-        )?;
-    }
-    let widget_count = if scope.includes(Scope::Screens) {
-        write_screens(
-            project,
-            &output_folder(dir, layout("ui/screens", "UIFlowLVGL"))?,
-            &images,
-            &mut notes,
-            modern,
-            uiflow,
-        )?
-    } else {
-        0
-    };
-    let palette = if !modern && scope.includes(Scope::Palette) {
-        assets::write_palette(project, dir)?
-    } else {
-        0
-    };
-    if scope == Scope::Palette {
-        ensure!(
-            palette > 0,
-            "This project has no display palette table. Import a palette before exporting."
-        );
-    } else {
-        fs::write(
-            output_folder(dir, layout("ui/include", ""))?.join("builder_ui.h"),
-            if modern { v9::HEADER } else { HEADER },
-        )?;
-        if uiflow {
-            obsolete = uiflow::adapter(project, dir, &destination.join(relative_root))?;
-        } else if let Some(adapter) = adapter {
-            match adapter {
-                Ok(()) => {
-                    firmware::write_adapter(project, dir, scope)?;
-                    if scope == Scope::All {
-                        write_plugin_templates(&dir.join("firmware"), version, project)?;
-                    }
-                }
-                Err(error) => {
-                    notes.insert(format!("Firmware adapter omitted: {error:#}"));
-                }
-            }
-        }
-    }
-    let target = if uiflow {
-        "9.6 UIFlowLVGL"
-    } else {
-        version.as_str()
-    };
-    let description = match scope {
-        Scope::All => format!(
-            "LVGL {target} C export: {} screens, {widget_count} widgets, {} images, {fonts} fonts",
-            project.screens.len(),
-            images.len()
-        ),
-        Scope::Screens => format!(
-            "LVGL {target} screen export: {} screens, {widget_count} widgets",
-            project.screens.len()
-        ),
-        Scope::Images => format!("LVGL {target} image export: {} images", images.len()),
-        Scope::Fonts => format!("LVGL {target} font export: {fonts} fonts"),
-        Scope::Languages => format!(
-            "LVGL {target} language export: {} language columns",
-            project
-                .language
-                .as_ref()
-                .and_then(|l| l["languages"].as_array())
-                .map_or(0, Vec::len)
-        ),
-        Scope::Palette => format!("Novatek display palette: {palette} entries"),
-    };
     let summary = format!(
-        "{description}. {} export notes; see EXPORT.txt.",
+        "LVGL {} UIFlowLVGL C export: {} screens, {count} widgets, {} images, {fonts} fonts. {} export notes; see EXPORT.txt.",
+        version.as_str(),
+        project.screens.len(),
+        images.len(),
         notes.len()
     );
-    let mut report = format!("{summary}\n\n");
-    if !modern && scope != Scope::All && scope != Scope::Palette {
-        report.push_str("Partial export: overlay the generated files onto a complete export of the same project and directory layout, then rebuild. After deleting or renaming screens or resources, use a fresh full export to remove obsolete C files. The aggregate firmware registration files carry current resource IDs. If another resource category also changed, export that category or use All.\n\n");
-    }
-    if scope != Scope::Palette {
-        report.push_str(if uiflow {
-            uiflow::GUIDE
-        } else if modern {
-            v9::GUIDE
-        } else {
-            INCLUDE_GUIDE
-        });
-    }
+    let guide = if modern { uiflow::GUIDE } else { INCLUDE_GUIDE };
+    let mut report = format!("{summary}\n\n{guide}");
     for note in notes {
         writeln!(report, "- {note}")?;
     }
@@ -357,7 +230,6 @@ fn write_screens(
     images: &assets::Images,
     notes: &mut BTreeSet<String>,
     modern: bool,
-    uiflow: bool,
 ) -> Result<usize> {
     let mut factories = String::from("#include \"builder_ui.h\"\n#include <string.h>\n\n");
     let palette = if modern {
@@ -377,17 +249,13 @@ fn write_screens(
         let name = field(&screen.data, "name")?;
         ensure!(screen_names.insert(name), "duplicate screen {name:?}");
         let (code, n) = (if modern {
-            v9::screen(&data, i, images, notes, uiflow)
+            v9::screen(&data, i, images, notes, true)
         } else {
             widgets::screen(&data, i, images, notes, &palette)
         })
         .with_context(|| format!("export screen {}", screen.path))?;
-        let path = if uiflow {
-            let symbol = uiflow::screen_symbol(name);
-            output_folder(dir, &symbol)?.join(format!("{symbol}.c"))
-        } else {
-            dir.join(format!("screen_{i}.c"))
-        };
+        let symbol = uiflow::screen_symbol(name);
+        let path = output_folder(dir, &symbol)?.join(format!("{symbol}.c"));
         fs::write(path, code)?;
         count += n;
         writeln!(
@@ -439,39 +307,7 @@ const char *builder_language_font(const char *language, const char *string_id, u
 #endif
 #endif
 "#;
-const INCLUDE_GUIDE: &str = r#"Compile the .c files under ui/ recursively as UTF-8 C99 alongside Novatek LVGL 7.
-Add ui/include/ to the include path for builder_ui.h. Page factories are in ui/screens/,
-image data in ui/images/, fonts in ui/fonts/, and language lookups in ui/languages/.
-Set LV_COLOR_DEPTH to the project's export depth. Initialize the display at the project's
-resolution. To open a screen, call builder_screen_create(screen_name, language, hooks)
-and pass the non-NULL result to lv_scr_load. Delete it with lv_obj_del after loading another screen.
-Language is a project code such as EN. NULL selects the first language. Recreate the screen
-to switch languages. builder_text also exposes the translated strings to application code.
-Pass NULL hooks for a static preview. Implement hooks.event to resolve firmware callbacks,
-hooks.created to record widget handles (valid until deletion), and hooks.font for firmware fonts.
-Standalone factories use LVGL screen objects and these hooks in place of the vendor plugin ABI.
-Bindings and resource names are looked up by their original UTF-8 strings.
-Still images contain all four compile-time color-depth branches. Eight-bit targets use palette
-indices, 16-bit targets use little-endian RGB565, 24-bit targets use RGB565 + alpha, and
-32-bit targets use BGRA. Novatek uses chroma-keyed descriptors for 8/16-bit projects.
-For indexed display output, use the project's firmware/Resource/Palette/palette.c on the board.
-Define LV_IMG_USE_RAW_DATA=1 to embed the original PNG/JPEG streams instead; initialize the corresponding Novatek 7.11.2+ decoders.
-If firmware/ is present, it contains Novatek screen factories, resource tables and the aggregate project entry point.
-To use the adapter compile the ui/ and firmware/ C sources together.
-Add ui/include/ and firmware/ to include paths. A full firmware export includes firmware/Resource/Plugin.
-Compile its two C sources once. On POSIX targets compiling under strict C99, enable
-strdup with -D_POSIX_C_SOURCE=200809L. With application-owned callbacks, leave
-BUILDER_DEFAULT_CALLBACKS unset. For the generated defaults, compile the *EventCallback.c files beside their screen sources
-in firmware/<project>/<screen>/ with -DBUILDER_DEFAULT_CALLBACKS=1 to supply all screen and widget callback implementations.
-The screen defaults wait for non-Enter key release on the active input device. Widget defaults
-are empty. Copy individual template functions into your application when adding custom behavior.
-When migrating from firmware/default_callbacks/, remove the old generated sources from the build
-and preserve any application edits before replacing templates.
-Select either your previous generated UI and resources or this export to avoid duplicate symbols.
-By default the native rasterizer emits uncompressed fonts without kerning or hinting.
-Set LV_FONT_CONV to the converter executable or JS entry point to use its rasterizer and compression.
-Unregistered font names fall back to Sportcam Builder’s embedded Montserrat 16 4bpp.
-"#;
+const INCLUDE_GUIDE: &str = "Compile the C sources under UIFlowLVGL/ and Resource/ with the Novatek LVGL 7 SDK. Add LVGL_SPORTCAM and the directory containing lvgl/lvgl.h to the include paths. Initialize UIFlowLVGL() after the display. Compile the two Resource/Plugin C sources once. Set BUILDER_DEFAULT_CALLBACKS=1 to use the generated callback templates, or supply callbacks in your application. The display color depth must match the project. Indexed projects use Resource/Palette/palette.c.\n\n";
 
 #[cfg(test)]
 mod tests {
@@ -479,63 +315,34 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn full_and_partial_exports_share_the_same_layout() -> Result<()> {
+    fn full_export_uses_one_root_for_both_destination_choices() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let mut project = Project::create(&temp.path().join("Demo.sqlite"), "Demo", 320, 240)?;
-        project.manifest["display"]["palette table"] = json!([
-            {"index": 0, "color": {"red": 0, "green": 0, "blue": 0, "alpha": 255}}
-        ]);
-        project.screens[0].data["event callback"] = json!("on_screen_event");
-        let callback = "firmware/Demo/Screen_1/Screen_1EventCallback.c";
-        let full = temp.path().join("full");
-        export(&project, &full)?;
-        for (scope, relative) in [
-            (Scope::Screens, "ui/screens/screen_0.c"),
-            (Scope::Images, "ui/images/images.c"),
-            (Scope::Fonts, "ui/fonts/fonts.c"),
-            (Scope::Languages, "ui/languages/languages.c"),
-            (Scope::Palette, "firmware/Resource/Palette/palette.c"),
+        let mut p = Project::create(&temp.path().join("Demo.sqlite"), "Demo", 320, 240)?;
+        p.screens[0].data["event callback"] = json!("on_screen_event");
+        let dest = temp.path().join("out");
+        export(&p, &dest)?;
+        let camera = dest.join("LVGL_SPORTCAM");
+        export(&p, &camera)?;
+        for file in [
+            "UIFlowLVGL/UIFlowLVGL.c",
+            "UIFlowLVGL/Screen_1/Screen_1.c",
+            "UIFlowLVGL/Screen_1/Screen_1EventCallback.c",
+            "builder_ui.h",
+            "Resource/Plugin/lv_plugin_common.c",
+            "Resource/Images/images.c",
         ] {
-            let partial = temp.path().join(format!("{scope:?}"));
-            export_scope(&project, &partial, scope)?;
-            assert_eq!(
-                fs::read(full.join(relative))?,
-                fs::read(partial.join(relative))?
-            );
-            if scope == Scope::Screens {
-                assert_eq!(
-                    fs::read(full.join(callback))?,
-                    fs::read(partial.join(callback))?
-                );
-            } else {
-                assert!(!partial.join(callback).exists());
-            }
-            assert!(!partial.join("firmware/default_callbacks").exists());
-            assert_eq!(
-                partial.join("ui/include/builder_ui.h").is_file(),
-                scope != Scope::Palette
-            );
+            assert!(camera.join(file).is_file(), "{file}");
         }
-        assert!(!full.join("firmware/default_callbacks").exists());
         assert!(
-            full.join("firmware/Resource/Plugin/lv_plugin_common.c")
-                .is_file()
+            !camera.join("LVGL_SPORTCAM").exists()
+                && !camera.join("ui").exists()
+                && !camera.join("firmware").exists()
         );
-        assert!(
-            full.join("firmware/Resource/Plugin/lv_plugin_menu.c")
-                .is_file()
-        );
-        assert!(full.join("firmware/Demo/Demo.h").is_file());
-        assert!(full.join("ui/screens/builder_ui.c").is_file());
-        assert!(fs::read_dir(&full)?.all(|entry| {
-            let path = entry.unwrap().path();
-            path.is_dir() || path.file_name().unwrap() == "EXPORT.txt"
-        }));
         Ok(())
     }
 
     #[test]
-    fn partial_exports_preserve_png_alpha_and_publish_only_after_success() -> Result<()> {
+    fn exports_preserve_png_alpha_and_publish_only_after_success() -> Result<()> {
         let work = tempfile::tempdir()?;
         let root = work.path().join("source");
         let mut p = Project::create(&root.join("Demo.lvglp"), "Demo", 320, 240)?;
@@ -544,21 +351,26 @@ mod tests {
         let rgba = image::RgbaImage::from_raw(2, 1, vec![17, 34, 51, 0, 68, 85, 102, 127]).unwrap();
         rgba.save(root.join("icon.png"))?;
         let out = work.path().join("images");
-        export_scope(&p, &out, Scope::Images)?;
-        let code = fs::read_to_string(out.join("ui/images/images.c"))?;
+        export(&p, &out)?;
+        let code = fs::read_to_string(out.join("LVGL_SPORTCAM/Resource/Images/images.c"))?;
         assert!(code.contains(r"\x33\x22\x11\x00\x66\x55\x44\x7f"));
         assert!(code.contains("LV_IMG_USE_RAW_DATA"));
         assert!(!out.join("ui/screens").exists() && !out.join("ui/languages").exists());
         fs::write(out.join("keep.txt"), "keep")?;
-        fs::write(out.join("ui/images/images.c"), "obsolete")?;
-        export_scope(&p, &out, Scope::Images)?;
-        assert_eq!(fs::read_to_string(out.join("ui/images/images.c"))?, code);
+        fs::write(
+            out.join("LVGL_SPORTCAM/Resource/Images/images.c"),
+            "obsolete",
+        )?;
+        export(&p, &out)?;
+        assert_eq!(
+            fs::read_to_string(out.join("LVGL_SPORTCAM/Resource/Images/images.c"))?,
+            code
+        );
         assert_eq!(fs::read_to_string(out.join("keep.txt"))?, "keep");
         p.manifest["images"][0]["filename"] = json!("missing.png");
         let failed = work.path().join("failed");
-        assert!(export_scope(&p, &failed, Scope::Images).is_err());
+        assert!(export(&p, &failed).is_err());
         assert!(!failed.exists());
-        export_scope(&p, &work.path().join("languages"), Scope::Languages)?;
         Ok(())
     }
 }

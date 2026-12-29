@@ -4,7 +4,6 @@ use super::*;
 mod containers;
 use std::io::{BufWriter, Write as IoWrite};
 pub(super) const HEADER: &str = include_str!("v9.h");
-pub(super) const GUIDE: &str = "Compile the C files under ui/ recursively with LVGL 9.6.x. Add ui/include and the directory containing lvgl.h to the include path. Enable the exported widgets in lv_conf.h. Animation Image requires LV_USE_ANIMIMG, Span requires LV_USE_SPAN, and Lottie requires LV_USE_LOTTIE with LV_USE_THORVG, LV_USE_VECTOR_GRAPHIC, LV_USE_MATRIX, LV_USE_FLOAT and an internal or external ThorVG backend. Each Lottie instance uses an ARGB8888 draw buffer. Set the display resolution and color format when initializing the display. Call builder_screen_create(name, language, hooks), check its return value and pass it to lv_screen_load. Event callbacks receive lv_event_t *. Partial exports overlay a full export of the same project and LVGL version.\n\n";
 
 pub(super) fn images(project: &Project, dir: &Path, uiflow: bool) -> Result<assets::Images> {
     let mut f = BufWriter::new(fs::File::create(dir.join("images.c"))?);
@@ -1408,7 +1407,7 @@ mod tests {
         assert_eq!(p.lvgl_version()?, LvglVersion::V9_6);
         let output = tmp.path().join("out");
         assert!(export(&p, &output)?.starts_with("LVGL 9.6"));
-        let code = fs::read_to_string(output.join("ui/screens/screen_0.c"))?;
+        let code = fs::read_to_string(output.join("LVGL_SPORTCAM/UIFlowLVGL/Screen_1/Screen_1.c"))?;
         for symbol in [
             "lv_button_create(root)",
             "lv_scale_set_total_tick_count",
@@ -1420,7 +1419,6 @@ mod tests {
             assert!(code.contains(symbol), "{symbol}");
         }
         assert!(!output.join("firmware").exists());
-        assert!(export_scope(&p, &tmp.path().join("palette"), Scope::Palette).is_err());
         // Original directory manifests have a format version but no target version.
         let mut manifest: Value = serde_json::from_slice(&fs::read(&dest)?)?;
         manifest["project"]

@@ -213,12 +213,10 @@ fn chinese(english: &str) -> &str {
             "将覆盖所选目录中的同名工程文件。"
         }
         "Expected filename extension:" => "所选格式需要的扩展名为",
-        "Choose C output folder (replace matching files)" => "选择 C 代码导出目录（覆盖同名文件）",
         "Design" => "设计",
         "Resources" => "资源",
         "Languages" => "语言表",
-        "Export as LVGL_SPORTCAM…" => "导出为 LVGL_SPORTCAM…",
-        "LVGL_SPORTCAM (requires LVGL 9.6)" => "LVGL_SPORTCAM（需要 LVGL 9.6）",
+        "Export all…" => "导出全部…",
         "Choose LVGL_SPORTCAM or its parent folder" => "选择 LVGL_SPORTCAM 目录或其上级目录",
         "Screens" => "页面",
         "Images" => "图片",

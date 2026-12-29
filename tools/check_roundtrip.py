@@ -96,14 +96,19 @@ def main():
             print("CSV round trip preserved the full language document.")
         if opts.ref_export:
             out = folder / "C"
+            # The reference API and language byte counts are for the Novatek 7 ABI.
+            if doc["project"].get("lvgl version") is None:
+                pinned = json.loads(copy.read_bytes())
+                pinned["project"]["lvgl version"] = "7"
+                copy.write_text(json.dumps(pinned, ensure_ascii=False), encoding="utf-8")
             subprocess.run([exe, "export", str(copy), str(out)], check=True)
             name = doc["project"]["name"]
             ref = api(opts.ref_export, name)
-            new = api(out / "firmware", name)
+            new = api(out / "LVGL_SPORTCAM", "UIFlowLVGL")
             for k in ref:
                 require_equal(ref[k], new[k], k)
             print("Matched firmware API:", {k: len(v) for k, v in ref.items()})
-            generated = out / "firmware"
+            generated = out / "LVGL_SPORTCAM"
             if doc.get("language table"):
                 expected = language_tables(opts.ref_export, observed["string_ids"])
                 actual = language_tables(generated, observed["string_ids"])

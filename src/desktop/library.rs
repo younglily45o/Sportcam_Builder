@@ -1608,7 +1608,11 @@ mod tests {
             }
             let out = dir.path().join("export");
             export::export(&saved, &out)?;
-            assert!(fs::read_to_string(out.join("ui/screens/screen_1.c"))?.contains("0x386ca2"));
+            let name = saved.screens[1].data["name"].as_str().unwrap();
+            assert!(
+                fs::read_to_string(out.join(format!("LVGL_SPORTCAM/UIFlowLVGL/{name}/{name}.c")))?
+                    .contains("0x386ca2")
+            );
         }
         Ok(())
     }

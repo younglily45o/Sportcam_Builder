@@ -67,7 +67,7 @@ pub(super) fn font_key(spec: &Value) -> Result<String> {
     ))
 }
 
-pub(super) fn validate(p: &Project, project: &str, modern: bool) -> Result<()> {
+pub(super) fn validate(p: &Project, project: &str) -> Result<()> {
     ensure!(
         portable_component(project),
         "invalid firmware project identifier {project:?}"
@@ -77,11 +77,7 @@ pub(super) fn validate(p: &Project, project: &str, modern: bool) -> Result<()> {
     let mut callbacks = BTreeSet::new();
     for screen in &p.screens {
         let raw = field(&screen.data, "name")?;
-        let symbol = if modern {
-            uiflow::screen_symbol(raw)
-        } else {
-            raw.to_owned()
-        };
+        let symbol = uiflow::screen_symbol(raw);
         let s = symbol.as_str();
         ensure!(
             portable_component(s)
@@ -200,7 +196,9 @@ fn wrapper(
     root_events: &BTreeSet<&str>,
     emitted: &mut BTreeSet<String>,
 ) -> Result<()> {
-    let name = field(screen, "name")?;
+    let raw = field(screen, "name")?;
+    let symbol = uiflow::screen_symbol(raw);
+    let name = symbol.as_str();
     let widgets = all_widgets(screen)?;
     let guard = format!(
         "{}_{}_H",
@@ -219,7 +217,7 @@ fn wrapper(
         .filter_map(event_callback)
         .collect();
     let screen_dir = folder.join(name);
-    fs::create_dir(&screen_dir)?;
+    fs::create_dir_all(&screen_dir)?;
     callback_template(
         name,
         event_callback(screen),
@@ -299,16 +297,18 @@ fn wrapper(
     writeln!(
         c,
         "    return NULL;\n}}\nlv_obj_t *{name}_create(void) {{\n    static const builder_hooks_t hooks = {{ .event = resolve, .created = created, .screen = lv_plugin_scr_create }};\n    return builder_screen_create({}, NULL, &hooks);\n}}",
-        literal(name)?
+        literal(raw)?
     )?;
     fs::write(screen_dir.join(format!("{name}.h")), header)?;
-    fs::write(screen_dir.join(format!("{name}.c")), c)?;
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(screen_dir.join(format!("{name}.c")))?;
+    std::io::Write::write_all(&mut file, c.as_bytes())?;
     Ok(())
 }
 
-pub(super) fn write_adapter(p: &Project, dir: &Path, scope: Scope) -> Result<()> {
-    let project = field(&p.manifest["project"], "name")?;
-    let firmware = dir.join("firmware");
+pub(super) fn write_adapter(p: &Project, firmware: &Path) -> Result<()> {
+    let project = "UIFlowLVGL";
     let folder = firmware.join(project);
     fs::create_dir_all(&folder)?;
     let guard = format!("{}_BUILDER_PROJECT_H", project.to_ascii_uppercase());
@@ -324,10 +324,8 @@ pub(super) fn write_adapter(p: &Project, dir: &Path, scope: Scope) -> Result<()>
         .collect();
     let mut emitted = BTreeSet::new();
     for screen in &p.screens {
-        if scope.includes(Scope::Screens) {
-            wrapper(&screen.data, project, &folder, &root_events, &mut emitted)?;
-        }
-        let name = field(&screen.data, "name")?;
+        wrapper(&screen.data, project, &folder, &root_events, &mut emitted)?;
+        let name = uiflow::screen_symbol(field(&screen.data, "name")?);
         writeln!(
             h,
             "#include \"{project}/{name}/{name}.h\"\nextern lv_obj_t *{name};"
@@ -336,7 +334,7 @@ pub(super) fn write_adapter(p: &Project, dir: &Path, scope: Scope) -> Result<()>
         writeln!(creation, "    if (!{name}) {name} = {name}_create();")?;
     }
 
-    resource_tables(p, project, &firmware, scope, false, &mut h, &mut c)?;
+    resource_tables(p, project, firmware, false, &mut h, &mut c)?;
     writeln!(
         c,
         "void {project}(void) {{\n    static bool registered;\n    if (!registered) {{\n#if defined(LV_IMG_USE_RAW_DATA) && LV_IMG_USE_RAW_DATA && defined(LV_USE_PNG) && LV_USE_PNG\n        lv_png_init();\n#endif\n#if defined(LV_IMG_USE_RAW_DATA) && LV_IMG_USE_RAW_DATA && defined(LV_USE_SJPG) && LV_USE_SJPG\n        lv_split_jpeg_init();\n#endif\n        lv_plugin_init();\n        if (lv_plugin_install_resource(&lv_plugin_{project}_res) != LV_PLUG_SUCCESS) return;\n        registered = true;\n    }}\n{creation}}}"
@@ -354,7 +352,6 @@ pub(super) fn resource_tables(
     p: &Project,
     project: &str,
     firmware: &Path,
-    scope: Scope,
     modern: bool,
     h: &mut String,
     c: &mut String,
@@ -459,7 +456,7 @@ pub(super) fn resource_tables(
             c,
             "extern lv_plugin_string_t lv_plugin_{name}_string_table[];\nlv_plugin_res_id lv_plugin_language_font_table_{name}[] = {{"
         )?;
-        if scope.includes(Scope::Languages) {
+        {
             let language_dir = firmware.join("Resource/Languages");
             fs::create_dir_all(&language_dir)?;
             let mut data = format!(

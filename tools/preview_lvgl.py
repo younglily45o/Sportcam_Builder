@@ -83,16 +83,10 @@ def compile_runner(component, generated, work, args):
     sdk_sources = sorted(f for f in (component / "lvgl/src").rglob("*.c")
                          if "lv_gpu" not in f.parts and re.fullmatch(r"[a-zA-Z_0-9]+", f.stem))
     sdk_sources.append(Path(__file__).with_name("preview_host.c").resolve())
-    ui = generated / "ui"
-    if ui.is_dir():
-        sources = ui.rglob("*.c")
-        include = ui / "include"
-    else:
-        # Older builder executables export the standalone preview sources at the root.
-        sources = generated.glob("*.c")
-        include = generated
+    include = generated / "LVGL_SPORTCAM"
+    sources = include.rglob("*.c")
     units = sdk_sources + sorted(sources)
-    common = [args.cc, "-std=c99", "-O1", "-DLV_CONF_PATH=preview_conf.h",
+    common = [args.cc, "-DBUILDER_DEFAULT_CALLBACKS=1", "-D_POSIX_C_SOURCE=200809L", "-std=c99", "-O1", "-DLV_CONF_PATH=preview_conf.h",
               "-I" + str(work), "-I" + str(component), "-I" + str(include)]
     if getattr(args, "match_montserrat16", False):
         common.append("-DPREVIEW_MATCH_MONTSERRAT16=1")
@@ -116,8 +110,20 @@ def export_project(project, generated, work, builder):
     if cmd[0] == "cargo":
         env["CARGO_TARGET_DIR"] = str(work / "cargo-target")
         env.setdefault("CARGO_BUILD_JOBS", "1")
+    info = json.loads(subprocess.check_output([*cmd, "inspect", str(project)], cwd=work, env=env))
+    if info["lvgl_version"] != "7":
+        raise ValueError("This preview runner requires an LVGL 7 project")
+    if info["project"].get("lvgl version") is None and info["project"]["name"] == "UIFlowLVGL":
+        # The desktop exports this historical format for 9.6. Pin the host preview's
+        # working copy to its actual SDK without changing the source manifest.
+        project_copy = work / "project" / "UIFlowLVGL.lvglp"
+        subprocess.run([*cmd, "copy", str(project), str(project_copy)], cwd=work, env=env, check=True)
+        doc = json.loads(project_copy.read_text(encoding="utf-8-sig"))
+        doc["project"]["lvgl version"] = "7"
+        project_copy.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        project = project_copy
     subprocess.run([*cmd, "export", str(project), str(generated)], cwd=work, env=env, check=True)
-    for line in (generated / "EXPORT.txt").read_text(encoding="utf-8").splitlines():
+    for line in (generated / "LVGL_SPORTCAM" / "EXPORT.txt").read_text(encoding="utf-8").splitlines():
         if line.startswith("- "):
             print(line, file=sys.stderr)
 

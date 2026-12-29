@@ -97,7 +97,6 @@ impl ProjectFormat {
 enum Picker {
     Open,
     SaveAs(ProjectFormat),
-    Export(export::Scope),
     UIFlowOutput,
     NewParent,
     Palette,
@@ -124,7 +123,7 @@ pub struct Studio {
     quitting: bool,
     save_after_edit: bool,
     choosing_save_format: bool,
-    export_after_edit: Option<export::Scope>,
+    export_after_edit: bool,
     preview: bool,
     new_dialog: bool,
     new_name: String,
@@ -244,7 +243,7 @@ impl Studio {
             quitting: false,
             save_after_edit: false,
             choosing_save_format: false,
-            export_after_edit: None,
+            export_after_edit: false,
             preview: false,
             new_dialog: false,
             new_name: "CameraUI".into(),
@@ -552,8 +551,6 @@ impl Studio {
             Picker::UIFlowOutput => {
                 FileDialog::open_folder().title(tr("Choose LVGL_SPORTCAM or its parent folder"))
             }
-            Picker::Export(_) => FileDialog::open_folder()
-                .title(tr("Choose C output folder (replace matching files)")),
         };
         self.picker = Some(operation);
         ui.show_file_dialog("studio-file-picker", dialog);
@@ -598,15 +595,7 @@ impl Studio {
             }
             Picker::UIFlowOutput => {
                 if let Some(project) = self.project.as_ref() {
-                    match export::uiflow::export(project, &path) {
-                        Ok(msg) => self.tell(msg),
-                        Err(err) => self.fail(err),
-                    }
-                }
-            }
-            Picker::Export(scope) => {
-                if let Some(project) = self.project.as_ref() {
-                    match export::export_scope(project, &path, scope) {
+                    match export::export(project, &path) {
                         Ok(msg) => self.tell(msg),
                         Err(err) => self.fail(err),
                     }
@@ -784,33 +773,8 @@ impl Studio {
                         .icon(IconName::Code)
                         .response();
                     ui.dropdown_menu(&trigger).children(|ui| {
-                        let camera_export =
-                            self.project.as_ref().is_some_and(export::uiflow::available);
-                        let label = if camera_export {
-                            "Export as LVGL_SPORTCAM…"
-                        } else {
-                            "LVGL_SPORTCAM (requires LVGL 9.6)"
-                        };
-                        if ui.menu_item(tr(label)).disabled(!camera_export).clicked() {
-                            self.pick(ui, Picker::UIFlowOutput);
-                        }
-                        for (label, scope) in [
-                            ("Screens", export::Scope::Screens),
-                            ("Images", export::Scope::Images),
-                            ("Fonts", export::Scope::Fonts),
-                            ("Palette", export::Scope::Palette),
-                            ("Languages", export::Scope::Languages),
-                        ] {
-                            if scope == export::Scope::Palette
-                                && self.project.as_ref().is_some_and(|p| {
-                                    p.lvgl_version().ok() == Some(LvglVersion::V9_6)
-                                })
-                            {
-                                continue;
-                            }
-                            if ui.menu_item(tr(label)).clicked() {
-                                self.export_after_edit = Some(scope);
-                            }
+                        if ui.menu_item(tr("Export all…")).clicked() {
+                            self.export_after_edit = true;
                         }
                     });
                 }
@@ -1306,7 +1270,7 @@ impl Studio {
             } else if ui.shortcut_pressed(Shortcut::command('s').shift()) {
                 self.choosing_save_format = true;
             } else if pressed('e') {
-                self.export_after_edit = Some(export::Scope::All);
+                self.export_after_edit = true;
             } else if pressed('z') {
                 self.undo(false);
             } else if pressed('y') || ui.shortcut_pressed(Shortcut::command('z').shift()) {
@@ -1496,8 +1460,8 @@ impl App for Studio {
         if std::mem::take(&mut self.save_after_edit) {
             self.save(None);
         }
-        if let Some(scope) = self.export_after_edit.take() {
-            self.pick(ui, Picker::Export(scope));
+        if std::mem::take(&mut self.export_after_edit) {
+            self.pick(ui, Picker::UIFlowOutput);
         }
     }
 
@@ -2790,8 +2754,10 @@ mod tests {
             (4, "Edited "),
             (4, "LV_SPAN_OVERFLOW_ELLIPSIS"),
         ] {
+            let name = reopened.screens[i].data["name"].as_str().unwrap();
             assert!(
-                fs::read_to_string(out.join(format!("ui/screens/screen_{i}.c")))?.contains(needle)
+                fs::read_to_string(out.join(format!("LVGL_SPORTCAM/UIFlowLVGL/{name}/{name}.c")))?
+                    .contains(needle)
             );
         }
         Ok(())
@@ -2918,7 +2884,7 @@ mod tests {
         assert_eq!(loaded.screens[0].data["widgets"][2]["animation json"], data);
         let out = temp.path().join("export");
         export::export(&loaded, &out)?;
-        let c = fs::read_to_string(out.join("ui/screens/screen_0.c"))?;
+        let c = fs::read_to_string(out.join("LVGL_SPORTCAM/UIFlowLVGL/Screen_1/Screen_1.c"))?;
         for api in [
             "lv_animimg_start",
             "lv_lottie_set_src_data",
@@ -3034,7 +3000,7 @@ mod tests {
         ]);
         let mut h = Harness::with(Setup::new().size(1360, 850), studio);
         h.click(Role::Button, "Export C…");
-        let (id, _) = h.click(Role::MenuItem, "Export as LVGL_SPORTCAM…").file_dialog.unwrap();
+        let (id, _) = h.click(Role::MenuItem, "Export all…").file_dialog.unwrap();
         let out = temp.path().join("output");
         h.ctx.input.file_dialog = Some((id, vec![out.clone()]));
         h.frame();
@@ -3099,7 +3065,7 @@ mod tests {
         );
         let callback = folder.join(format!("{page}EventCallback.c"));
         std::fs::write(&callback, "/* application callback */")?;
-        export::uiflow::export(project, &camera)?;
+        export::export(project, &camera)?;
         assert_eq!(
             std::fs::read_to_string(callback)?,
             "/* application callback */"

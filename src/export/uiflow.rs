@@ -3,25 +3,12 @@ use super::*;
 
 pub(super) const GUIDE: &str = "Compile the generated C files under UIFlowLVGL/ and Resource/ with LVGL 9.6.x. Add LVGL_SPORTCAM and the directory containing lvgl.h to the include path. For an SDK with explicit source lists, include UIFlowLVGL/builder_ui.c, Resource/Fonts/fonts.c and Resource/Languages/languages.c along with the generated pages and assets. Enable the widgets used by the project in lv_conf.h. After display initialization call UIFlowLVGL() and open the desired page with lv_plugin_scr_open(page, NULL). Each page also exposes page_create(). Event callbacks take lv_event_t *. Keep your callback implementations when merging into another source tree. Compile Resource/Plugin/lv_plugin_common.c, lv_plugin_menu.c and lv_ui_scale.c once. The exported plugin initializes the screen manager and installs the project resource tables.\n\n";
 
-pub fn available(p: &Project) -> bool {
-    p.lvgl_version().ok() == Some(LvglVersion::V9_6)
-        || (p.manifest["project"].get("lvgl version").is_none()
-            && p.manifest["project"]["name"] == "UIFlowLVGL")
-}
-
-pub fn export(p: &Project, destination: &Path) -> Result<String> {
-    ensure!(
-        available(p),
-        "UIFlowLVGL export requires an LVGL 9.6 or legacy UIFlowLVGL project"
-    );
-    firmware::validate(p, "UIFlowLVGL", true)?;
-    write_export(p, destination, Scope::All, true)
-}
-
-pub(super) fn screen_symbol(name: &str) -> String {
+pub(crate) fn screen_symbol(name: &str) -> String {
     if firmware::portable_component(name)
         && !name.eq_ignore_ascii_case("UIFlowLVGL")
         && name != "main"
+        && !name.starts_with("lv_")
+        && !name.eq_ignore_ascii_case("builder_ui")
     {
         return name.to_owned();
     }
@@ -337,15 +324,7 @@ pub(super) fn adapter(
         let symbol = firmware::resource_symbol(&firmware::font_key(font)?);
         writeln!(header, "extern const lv_font_t {symbol};")?;
     }
-    firmware::resource_tables(
-        p,
-        "UIFlowLVGL",
-        dir,
-        Scope::All,
-        true,
-        &mut header,
-        &mut entry,
-    )?;
+    firmware::resource_tables(p, "UIFlowLVGL", dir, true, &mut header, &mut entry)?;
     header.push_str(
         "extern lv_plugin_res_t lv_plugin_UIFlowLVGL_res;\n#ifdef __cplusplus\n}\n#endif\n",
     );
