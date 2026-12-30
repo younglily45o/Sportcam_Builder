@@ -806,6 +806,10 @@ fn applicable_group(class: &str, part: u64, modern: bool, group: &str) -> bool {
 }
 
 fn applicable_key(class: &str, part: u64, modern: bool, key: &str) -> bool {
+    if key == "preview_blur" {
+        // Older projects may still contain this retired preview-only style.
+        return false;
+    }
     if matches!(class, "lv_arc" | "lv_spinner")
         && part <= 1
         && (key.starts_with("line_dash_") || key == "pad_inner")

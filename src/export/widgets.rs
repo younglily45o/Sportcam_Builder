@@ -67,6 +67,9 @@ fn styles(
                 .as_object()
                 .with_context(|| format!("invalid style group {group}"))?
             {
+                if group == "Background" && key == "preview_blur" {
+                    continue;
+                }
                 let name = if key == "mix_size" {
                     "size"
                 } else {

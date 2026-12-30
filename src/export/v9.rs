@@ -146,6 +146,9 @@ fn styles(
                 continue;
             }
             for (key, v) in props.as_object().context("invalid style properties")? {
+                if group == "Background" && key == "preview_blur" {
+                    continue;
+                }
                 let Some((getter, part)) = style_target(class, part_id)
                     .filter(|_| class != "lv_page" || part_id != 64 || page_content.is_some())
                 else {

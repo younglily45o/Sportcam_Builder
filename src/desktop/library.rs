@@ -1147,6 +1147,31 @@ impl Studio {
             }
             ui.separator();
             super::panel_heading(ui, IconName::Monitor, "Display");
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                let title = tr("Simulated viewfinder background");
+                ui.text(title);
+                let mut options = vec![("", tr("None"))];
+                options.extend(
+                    p.manifest["images"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|image| image["name"].as_str())
+                        .map(|name| (name, name)),
+                );
+                let mut selection = p.manifest["display"]["preview viewfinder"]
+                    .as_str()
+                    .unwrap_or("");
+                if ui
+                    .select(&mut selection, &options)
+                    .w(260)
+                    .aria_label(title)
+                    .changed()
+                {
+                    p.manifest["display"]["preview viewfinder"] = selection.to_owned().into();
+                    edited = true;
+                }
+            });
             let mut locked = p.manifest["display"]["lock canvas size"] == true;
             if ui.checkbox(&mut locked, tr("Lock canvas size")).changed() {
                 p.manifest["display"]["lock canvas size"] = locked.into();

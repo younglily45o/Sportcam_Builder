@@ -11,6 +11,8 @@ use std::{
 
 #[path = "canvas_alignment.rs"]
 mod alignment;
+#[path = "canvas_viewfinder.rs"]
+mod viewfinder;
 use alignment::Alignment;
 pub use alignment::CanvasEditing;
 #[path = "canvas_controls.rs"]
@@ -48,6 +50,7 @@ pub struct Canvas {
     playback_start: f64,
     lottie: HashMap<Vec<usize>, media::LottiePreview>,
     last_fit: Option<f32>,
+    viewfinder_images: HashMap<PathBuf, CachedImage<viewfinder::Photo>>,
     fonts: ProjectFonts,
     label_sizes: HashMap<Vec<usize>, Point>,
     rotation_surface: RotationSurface,
@@ -833,30 +836,33 @@ impl Canvas {
         }
         self.time = ui.elapsed().as_secs_f64();
         let elapsed = (self.time - self.playback_start).max(0.);
-        if nodes.iter().any(|n| {
-            if n.scroll_text.is_some() || n.widget["widget"] == "Spinner" {
-                return true;
-            }
-            self.preview.is_some()
-                && match n.widget["class"].as_str() {
-                    Some("lv_lottie") => {
-                        !string(&n.widget["animation json"]).is_empty()
-                            && self
-                                .lottie
-                                .get(&n.path)
-                                .is_none_or(media::LottiePreview::can_play)
-                    }
-                    Some("lv_animimg") => {
-                        let count = n.widget["play count"].as_u64().unwrap_or(0);
-                        items(&n.widget["frames"]).len() > 1
-                            && (count == 0
-                                || elapsed * 1000.
-                                    < count as f64
-                                        * n.widget["duration ms"].as_f64().unwrap_or(1000.))
-                    }
-                    _ => false,
+        if (self.preview.is_some()
+            && !string(&project.manifest["display"]["preview viewfinder"]).is_empty())
+            || nodes.iter().any(|n| {
+                if n.scroll_text.is_some() || n.widget["widget"] == "Spinner" {
+                    return true;
                 }
-        }) {
+                self.preview.is_some()
+                    && match n.widget["class"].as_str() {
+                        Some("lv_lottie") => {
+                            !string(&n.widget["animation json"]).is_empty()
+                                && self
+                                    .lottie
+                                    .get(&n.path)
+                                    .is_none_or(media::LottiePreview::can_play)
+                        }
+                        Some("lv_animimg") => {
+                            let count = n.widget["play count"].as_u64().unwrap_or(0);
+                            items(&n.widget["frames"]).len() > 1
+                                && (count == 0
+                                    || elapsed * 1000.
+                                        < count as f64
+                                            * n.widget["duration ms"].as_f64().unwrap_or(1000.))
+                        }
+                        _ => false,
+                    }
+            })
+        {
             ui.request_repaint_after(Duration::from_millis(40));
         }
         let active = nodes.iter().find(|n| selected.as_ref() == Some(&n.path));
@@ -1060,6 +1066,16 @@ impl Canvas {
         } else {
             0.
         };
+        let photo_path = sources
+            .get(string(&project.manifest["display"]["preview viewfinder"]))
+            .and_then(|name| project.resource_path(name).ok());
+        self.viewfinder_images
+            .retain(|path, _| Some(path) == photo_path.as_ref());
+        if let Some(photo) = photo_path.and_then(|path| {
+            cached_image(&mut self.viewfinder_images, &path, viewfinder::Photo::load)
+        }) {
+            photo.draw_background(&painter, photo.bounds(display, playback), display);
+        }
         self.lottie.retain(|path, _| {
             nodes
                 .iter()
@@ -2740,6 +2756,40 @@ mod tests {
         assert_eq!(pixel(28usize, 26usize), 0);
         assert_eq!(pixel(50usize, 29usize), 0xffffff);
         assert_eq!(pixel(61usize, 29usize), 0);
+    }
+
+    #[test]
+    fn simulated_viewfinder_stays_sharp_with_legacy_blur_style() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut project =
+            Project::create(&dir.path().join("Glass.lvglp"), "Glass", 100, 80).unwrap();
+        let stripes = image::RgbaImage::from_fn(200, 80, |x, _| {
+            let gray = if (x / 3) % 2 == 0 { 255 } else { 0 };
+            image::Rgba([gray, gray, gray, 255])
+        });
+        stripes.save(dir.path().join("photo.png")).unwrap();
+        project.manifest["images"] = json!([{"name":"scene","filename":"photo.png"}]);
+        project.manifest["display"]["preview viewfinder"] = "scene".into();
+        project.screens[0].data["widgets"] = json!([{"widget":"Container","class":"lv_cont",
+            "geometry":{"x":20,"y":20,"width":60,"height":40},
+            "styles":[{"part":0,"state":0,"Background":{"preview_blur":8,"bg_opa":0},"Mix":{"radius":20}}]}]);
+        let mut h = harness(project);
+        let origin = h.get(Role::Image, "Screen canvas").rect().center() - point(50., 40.);
+        let pixel = |h: &Harness<Editor>, x: usize, y: usize| {
+            let snap = h.snapshot();
+            snap.pixels[(origin.y.round() as usize + y) * snap.width as usize
+                + origin.x.round() as usize
+                + x]
+                & 255
+        };
+        assert!((40..60).all(|x| matches!(pixel(&h, x, 40), 0 | 255)));
+        assert!(matches!(pixel(&h, 21, 21), 0 | 255));
+        let strip = |h: &Harness<Editor>| (0..40).map(|x| pixel(h, x, 5)).collect::<Vec<_>>();
+        let initial = strip(&h);
+        h.click(Role::Button, "Run");
+        h.advance(Duration::from_secs(2));
+        assert_ne!(strip(&h), initial);
+        assert!((40..60).all(|x| matches!(pixel(&h, x, 40), 0 | 255)));
     }
 
     #[test]

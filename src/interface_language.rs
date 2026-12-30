@@ -91,6 +91,7 @@ fn chinese(english: &str) -> &str {
         "Undo history limit" => "撤销历史上限",
         "Off" => "关闭",
         "Project" => "工程",
+        "Simulated viewfinder background" => "模拟取景背景",
         "Project name" => "工程名称",
         "Display" => "显示",
         "Palette" => "调色板",
