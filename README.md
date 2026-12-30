@@ -69,7 +69,7 @@ LVGL 9.6 工程默认使用 16 bpp。固件的 LVGL 配置需启用工程使用�
 
 ![展开工具栏的导出 C 菜单，第一项为“导出全部”](docs/images/export-menu.png)
 
-打开 LVGL 7 或 9.6 工程，选择 **导出 C… → 导出全部…**，指定输出目录即可。代码使用工程所选版本的 API。此入口也接受工程名为 `UIFlowLVGL` 且未标记 LVGL 版本的旧工程（含 SQLite 副本），生成的代码面向 LVGL 9.6。编辑器直接用 Rust 生成页面、图片、字体和语言表，可离线使用。命令行入口为：
+打开 LVGL 7 或 9.6 工程，选择 **导出 C… → 导出全部…**，指定输出目录即可。代码使用工程所选版本的 API。未标记 LVGL 版本的旧工程按 LVGL 7 导出。编辑器直接用 Rust 生成页面、图片、字体和语言表，可离线使用。命令行入口为：
 
 ```sh
 sportcam-builder export Camera.sqlite output all
@@ -79,8 +79,8 @@ sportcam-builder export Camera.sqlite output all
 
 - `UIFlowLVGL/<页面名>/` 中的 `<页面名>.c` 包含页面和控件创建代码，`<页面名>.h` 包含公共声明，有回调时生成 `<页面名>EventCallback.c`。LVGL 9.6 工程可直接修改回调函数体；保留函数上方的标记，重复导出会补充新回调并保留已修改的实现。手写声明放在头文件的生成标记外。已有 SDK 的手写回调文件仍由业务代码维护。覆盖旧导出时，与本次生成内容逐字节一致的旧辅助文件会一并移除；内容有差异的旧文件保留，便于核对手工改动。
 - 在 LVGL 9.6 工程中，例如在 `UIFlowLVGL/UIFlowPhoto/UIFlowPhoto.c` 中，`UIFlowPhoto_create(void)` 创建插件页面，`init_styles(void)` 首次调用时初始化该页的静态样式，`create_widgets(...)` 创建控件并按部件和状态挂接样式。
-- `Resource/Images/`、`Resource/Fonts/`、`Resource/Languages/` 分别包含图片、字体和语言表。公共头文件 `builder_ui.h` 放在 `LVGL_SPORTCAM/` 根目录。
-- 对于 LVGL 9.6，将根目录及包含 `lvgl.h` 的目录加入头文件路径，编译导出的 C 文件。手工列举源文件的 SDK 还需纳入 `UIFlowLVGL/builder_ui.c`、`Resource/Fonts/fonts.c`、`Resource/Languages/languages.c` 和项目对应的资源及页面。`Resource/Plugin/` 随工程导出；编译其中的 `lv_plugin_common.c`、`lv_plugin_menu.c` 和 `lv_ui_scale.c` 各一次。显示初始化后调用 `UIFlowLVGL()`，用 `lv_plugin_scr_open(页面变量, NULL)` 打开首页。使用 SDK 的设计文件再生成规则时，需同步设计源或调整规则，避免构建时覆盖页面。
+- `Resource/Images/`、`Resource/Fonts/`、`Resource/Languages/` 分别包含图片、字体和语言表。公共入口为 `UIFlowLVGL/UIFlowLVGL.h`。每个页面通过自己的 `<页面名>_create(void)` 创建控件。
+- 对于 LVGL 9.6，将根目录及包含 `lvgl.h` 的目录加入头文件路径，编译导出的 C 文件。手工列举源文件的 SDK 还需纳入 `Resource/Fonts/fonts.c`、`Resource/Languages/languages.c` 和项目对应的资源及页面。`Resource/Plugin/` 随工程导出；编译其中的 `lv_plugin_common.c`、`lv_plugin_menu.c` 和 `lv_ui_scale.c` 各一次。显示初始化后调用 `UIFlowLVGL()`，用 `lv_plugin_scr_open(页面变量, NULL)` 打开首页。使用 SDK 的设计文件再生成规则时，需同步设计源或调整规则，避免构建时覆盖页面。
 - 从旧版导出迁移时，请先将 `firmware/UIFlowLVGL/` 中手改的回调、头文件及入口合并到新目录的 `UIFlowLVGL/`，再导出。编译时使用新目录中的文件，避免重复定义。
 
 ## LVGL 7 固件导出

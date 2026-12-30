@@ -1,6 +1,7 @@
 /* Host display and touch driver for Rust-exported Novatek LVGL 7 screens. */
 #define _POSIX_C_SOURCE 200809L
-#include "builder_ui.h"
+#include "lvgl/lvgl.h"
+lv_obj_t *preview_screen(const char *name, const char *language);
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -181,17 +182,6 @@ static int run_window(const char *screen)
 }
 #endif
 
-#ifdef PREVIEW_MATCH_MONTSERRAT16
-#if !LV_FONT_MONTSERRAT_16
-#error The comparison fallback requires LV_FONT_MONTSERRAT_16 in the SDK configuration
-#endif
-static const lv_font_t *comparison_font(const char *name)
-{
-    if (!name || !*name || strncmp(name, "montserrat ", 11) == 0) return NULL;
-    return &lv_font_montserrat_16;
-}
-#endif
-
 int main(int argc, char **argv)
 {
     if (argc < 5 || ((argc-5) % 2) != 0) return 2;
@@ -227,18 +217,12 @@ int main(int argc, char **argv)
     pointer = lv_indev_drv_register(&input);
     if (!pointer) return 1;
 
-    const builder_hooks_t *hooks = NULL;
-#ifdef PREVIEW_MATCH_MONTSERRAT16
-    /* Only the compare command can enable this controlled resource substitution. */
-    const builder_hooks_t fallback = {.font = comparison_font};
-    hooks = &fallback;
-#endif
-    lv_obj_t *root = builder_screen_create(argv[1], argv[2][0] ? argv[2] : NULL, hooks);
+    lv_obj_t *root = preview_screen(argv[1], argv[2][0] ? argv[2] : NULL);
     if (!root) {
         fprintf(stderr, "Cannot create LVGL screen %s\n", argv[1]);
         return 1;
     }
-    lv_scr_load(root);
+    /* preview_screen opened this page through the SDK screen manager. */
     lv_refr_now(display);
     for (int i = 5; i < argc; i += 2) {
         int x = atoi(argv[i]), y = atoi(argv[i+1]);

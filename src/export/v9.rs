@@ -7,7 +7,7 @@ pub(super) const HEADER: &str = include_str!("v9.h");
 
 pub(super) fn images(project: &Project, dir: &Path, uiflow: bool) -> Result<assets::Images> {
     let mut f = BufWriter::new(fs::File::create(dir.join("images.c"))?);
-    writeln!(f, "#include \"builder_ui.h\"\n#include <string.h>")?;
+    writeln!(f, "#include \"lvgl.h\"\n#include <string.h>")?;
     let mut images = assets::Images::new();
     let mut table = String::new();
     let mut frames = String::new();
@@ -195,7 +195,7 @@ fn styles(
                             "NULL".into()
                         } else {
                             ensure!(images.contains_key(name), "unknown pattern image {name:?}");
-                            format!("builder_button_frame({})", literal(name)?)
+                            images.image_ref(name, true)?
                         }
                     }
                     "bg_image_opa" | "bg_image_recolor_opa" => number(props, key)?.to_string(),
@@ -225,10 +225,9 @@ fn styles(
                         .or_else(|| v.as_i64().map(|i| i != 0))
                         .context("invalid style flag")?
                         .to_string(),
-                    "text_font" if uiflow => format!(
-                        "builder_font({}, NULL)",
-                        literal(v.as_str().context("invalid font")?)?
-                    ),
+                    "text_font" if uiflow => {
+                        images.font_ref(v.as_str().context("invalid font")?, "NULL")?
+                    }
                     "text_font" => {
                         writeln!(
                             c,
@@ -268,7 +267,7 @@ fn styles(
                             "    lv_obj_remove_local_style_prop({obj}, LV_STYLE_{}, {selector});",
                             property.to_ascii_uppercase()
                         )?;
-                        if property == "text_font" {
+                        if !images.native_page && property == "text_font" {
                             writeln!(
                                 c,
                                 "    if (hooks && hooks->font) lv_obj_set_style_text_font({obj}, builder_font({}, hooks), {selector});",
@@ -342,6 +341,9 @@ impl Factory<'_> {
                 }
             }
         }
+        if self.images.native_page {
+            return Ok(());
+        }
         if let Some(cb) = w["event callback"].as_str().filter(|s| !s.is_empty()) {
             writeln!(
                 self.bindings,
@@ -379,12 +381,17 @@ impl Factory<'_> {
             ctor = "lv_gif";
         }
         let c = &mut self.body;
+        let constructor = match (self.images.native_page, class) {
+            (true, "lv_page") => "UIFlow_CreatePage".into(),
+            (true, "lv_cont") => "UIFlow_CreateContainer".into(),
+            _ => format!("{ctor}_create"),
+        };
         if let Some(page) = existing {
             writeln!(c, "    lv_obj_t *{obj} = {page};")?;
         } else {
             writeln!(
                 c,
-                "    lv_obj_t *{obj} = {ctor}_create({parent});\n    if (!{obj}) goto failed;"
+                "    lv_obj_t *{obj} = {constructor}({parent});\n    if (!{obj}) goto failed;"
             )?;
             let g = &w["geometry"];
             writeln!(
@@ -396,7 +403,7 @@ impl Factory<'_> {
                 number(g, "height")?
             )?;
         }
-        if self.uiflow && matches!(class, "lv_cont" | "lv_page") {
+        if self.uiflow && !self.images.native_page && matches!(class, "lv_cont" | "lv_page") {
             writeln!(
                 c,
                 "    lv_obj_set_style_pad_all({obj}, 0, LV_PART_MAIN);\n    lv_obj_set_style_border_width({obj}, 0, LV_PART_MAIN);"
@@ -404,10 +411,17 @@ impl Factory<'_> {
         }
         let content = if self.uiflow && class == "lv_page" {
             let content = format!("{obj}_content");
-            writeln!(
-                c,
-                "    lv_obj_t *{content} = lv_obj_create({obj});\n    if (!{content}) goto failed;\n    lv_obj_remove_style_all({content});\n    lv_obj_set_size({content}, LV_SIZE_CONTENT, LV_SIZE_CONTENT);\n    lv_obj_set_style_min_width({content}, lv_pct(100), LV_PART_MAIN);\n    lv_obj_set_style_min_height({content}, lv_pct(100), LV_PART_MAIN);\n    lv_obj_set_clickable({content}, false);"
-            )?;
+            if self.images.native_page {
+                writeln!(
+                    c,
+                    "    lv_obj_t *{content} = UIFlow_PageContent({obj});\n    if (!{content}) goto failed;"
+                )?;
+            } else {
+                writeln!(
+                    c,
+                    "    lv_obj_t *{content} = lv_obj_create({obj});\n    if (!{content}) goto failed;\n    lv_obj_remove_style_all({content});\n    lv_obj_set_size({content}, LV_SIZE_CONTENT, LV_SIZE_CONTENT);\n    lv_obj_set_style_min_width({content}, lv_pct(100), LV_PART_MAIN);\n    lv_obj_set_style_min_height({content}, lv_pct(100), LV_PART_MAIN);\n    lv_obj_set_clickable({content}, false);"
+                )?;
+            }
             Some(content)
         } else {
             None
@@ -457,6 +471,13 @@ impl Factory<'_> {
             self.uiflow.then_some(&mut self.page_styles),
             self.images,
         )?;
+        if self.images.native_page && class == "lv_roller" && w.get("visible rows").is_some() {
+            writeln!(
+                c,
+                "    UIFlow_SetRollerRows({obj}, {});",
+                number(w, "visible rows")?
+            )?;
+        }
         if existing.is_none() && w["fit image size"] == true {
             let g = &w["geometry"];
             writeln!(
@@ -466,7 +487,9 @@ impl Factory<'_> {
                 number(g, "height")?
             )?;
         }
-        bind_language_font(w, &obj, c)?;
+        if !self.images.native_page {
+            bind_language_font(w, &obj, c)?;
+        }
         self.bind(w, &obj, Some(name))?;
         self.children(w, content.as_deref().unwrap_or(&obj))?;
         Ok(())
@@ -488,7 +511,12 @@ pub(super) fn screen(
         has_canvas: false,
         has_drag: false,
         uiflow,
-        body: if uiflow {
+        body: if images.native_page {
+            format!(
+                "lv_obj_t *{}_create(void)\n{{\n    if (lv_plugin_prepare_resource(&lv_plugin_UIFlowLVGL_res) != LV_PLUG_SUCCESS) return NULL;\n    init_styles();\n    lv_obj_t *root = lv_plugin_scr_create();\n    if (!root) return NULL;\n    lv_obj_set_style_text_font(root, &sportcam_builtin_font, LV_PART_MAIN);\n",
+                field(w, "name")?
+            )
+        } else if uiflow {
             String::from(
                 "static lv_obj_t *create_widgets(lv_obj_t *root, const char *language, const builder_hooks_t *hooks, bool bind_plugin)\n{\n    (void)language;\n    if (!root) return NULL;\n    lv_obj_set_style_text_font(root, builder_font(\"montserrat 16 4bpp\", hooks), LV_PART_MAIN);\n",
             )
@@ -531,7 +559,9 @@ pub(super) fn screen(
                 .with_context(|| format!("unknown keyboard target {target}"))?
         )?;
     }
-    if uiflow {
+    if images.native_page {
+        f.body.push_str(&f.native_bindings);
+    } else if uiflow {
         f.body.push_str("    if (bind_plugin) {\n");
         f.body.push_str(&f.native_bindings);
         f.body.push_str("    } else {\n");
@@ -548,7 +578,11 @@ pub(super) fn screen(
             .push_str("failed:\n    lv_obj_delete(root);\n    return NULL;\n");
     }
     f.body.push_str("}\n");
-    let mut source = String::from("#include \"builder_ui.h\"\n\n");
+    let mut source = if images.native_page {
+        String::new()
+    } else {
+        String::from("#include \"builder_ui.h\"\n\n")
+    };
     if f.has_drag {
         source.push_str("static void builder_drag(lv_event_t *event) {\n    lv_indev_t *indev = lv_indev_active();\n    if (!indev) return;\n    lv_obj_t *obj = lv_event_get_current_target_obj(event);\n    lv_point_t delta;\n    lv_indev_get_vect(indev, &delta);\n    lv_obj_set_pos(obj, lv_obj_get_x(obj) + delta.x, lv_obj_get_y(obj) + delta.y);\n}\n");
     }
@@ -564,7 +598,7 @@ pub(super) fn screen(
         )?;
     }
     source.push_str(&f.body);
-    if uiflow {
+    if uiflow && !images.native_page {
         writeln!(
             source,
             "\nlv_obj_t *builder_screen_{i}(const char *language, const builder_hooks_t *hooks)\n{{\n    init_styles();\n    lv_obj_t *root = hooks && hooks->screen ? hooks->screen() : lv_obj_create(NULL);\n    return create_widgets(root, language, hooks, false);\n}}"
@@ -639,6 +673,9 @@ fn props(
                 c,
                 "    lv_obj_set_flex_flow({obj}, LV_FLEX_FLOW_{flow});\n    lv_obj_set_flex_align({obj}, LV_FLEX_ALIGN_{main}, LV_FLEX_ALIGN_{cross}, LV_FLEX_ALIGN_START);"
             )?;
+        }
+        if images.native_page && class == "lv_btn" && layout == "Off" {
+            writeln!(c, "    lv_obj_set_layout({obj}, LV_LAYOUT_NONE);")?;
         }
         used.push("layout");
     }
@@ -729,7 +766,7 @@ fn props(
         _ => None,
     };
     if let Some((key, setter)) = content {
-        if let Some(s) = widgets::localized_text(w, key)? {
+        if let Some(s) = widgets::display_text(w, key, images)? {
             writeln!(c, "    {setter}({obj}, {s});")?;
         }
         used.extend([key, "string id"]);
@@ -766,8 +803,8 @@ fn props(
                 ensure!(images.contains_key(src), "unknown image {src}");
                 writeln!(
                     c,
-                    "    {ctor}_set_src({obj}, builder_image({}));",
-                    literal(src)?
+                    "    {ctor}_set_src({obj}, {});",
+                    images.image_ref(src, false)?
                 )?;
                 if w["auto size"] == true {
                     writeln!(
@@ -820,8 +857,8 @@ fn props(
                     ensure!(images.contains_key(src), "unknown button image {src}");
                     writeln!(
                         c,
-                        "    lv_imagebutton_set_src({obj}, LV_IMAGEBUTTON_STATE_{suffix}, NULL, builder_button_frame({}), NULL);",
-                        literal(src)?
+                        "    lv_imagebutton_set_src({obj}, LV_IMAGEBUTTON_STATE_{suffix}, NULL, {}, NULL);",
+                        images.image_ref(src, true)?
                     )?;
                 }
                 used.push(key);
@@ -836,8 +873,8 @@ fn props(
                         );
                         writeln!(
                             c,
-                            "    lv_imagebutton_set_src_{side}({obj}, LV_IMAGEBUTTON_STATE_RELEASED, builder_button_frame({}));",
-                            literal(name)?
+                            "    lv_imagebutton_set_src_{side}({obj}, LV_IMAGEBUTTON_STATE_RELEASED, {});",
+                            images.image_ref(name, true)?
                         )?;
                     }
                     used.push(key);
@@ -974,12 +1011,14 @@ fn props(
                     )?;
                 }
                 used.push("animation time");
-                scalar(
-                    c,
-                    obj,
-                    w,
-                    &[("visible rows", "lv_roller_set_visible_row_count")],
-                )?;
+                if !images.native_page {
+                    scalar(
+                        c,
+                        obj,
+                        w,
+                        &[("visible rows", "lv_roller_set_visible_row_count")],
+                    )?;
+                }
             } else {
                 if let Some(symbol) = w["arrow"].as_str() {
                     let symbol = if symbol == "None" {
@@ -1238,8 +1277,8 @@ fn props(
                     );
                     writeln!(
                         c,
-                        "    {obj}_frames[{i}] = builder_button_frame({});",
-                        literal(name)?
+                        "    {obj}_frames[{i}] = {};",
+                        images.image_ref(name, true)?
                     )?;
                 }
                 let repeat = if count == 0 {
@@ -1325,8 +1364,8 @@ fn props(
                 if let Some(font) = span.get("text_font") {
                     writeln!(
                         c,
-                        "        const lv_font_t *font = builder_font({}, hooks);\n        if (font) lv_style_set_text_font(lv_span_get_style(span), font);",
-                        literal(font.as_str().context("Invalid span font")?)?
+                        "        const lv_font_t *font = {};\n        if (font) lv_style_set_text_font(lv_span_get_style(span), font);",
+                        images.font_ref(font.as_str().context("Invalid span font")?, "hooks")?
                     )?;
                 }
                 writeln!(c, "    }}")?;

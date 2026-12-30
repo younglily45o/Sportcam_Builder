@@ -1,7 +1,7 @@
 //! LVGL 9.6 firmware entry points, generated from the open editor project.
 use super::*;
 
-pub(super) const GUIDE: &str = "Compile the generated C files under UIFlowLVGL/ and Resource/ with LVGL 9.6.x. Add LVGL_SPORTCAM and the directory containing lvgl.h to the include path. For an SDK with explicit source lists, include UIFlowLVGL/builder_ui.c, Resource/Fonts/fonts.c and Resource/Languages/languages.c along with the generated pages and assets. Enable the widgets used by the project in lv_conf.h. After display initialization call UIFlowLVGL() and open the desired page with lv_plugin_scr_open(page, NULL). Each page also exposes page_create(). Event callbacks take lv_event_t *. Keep your callback implementations when merging into another source tree. Compile Resource/Plugin/lv_plugin_common.c, lv_plugin_menu.c and lv_ui_scale.c once. The exported plugin initializes the screen manager and installs the project resource tables.\n\n";
+pub(super) const GUIDE: &str = "Compile the generated C files under UIFlowLVGL/ and Resource/ with LVGL 9.6.x. Add LVGL_SPORTCAM and the directory containing lvgl.h to the include path. For an SDK with explicit source lists, include Resource/Fonts/fonts.c and Resource/Languages/languages.c along with the generated pages and assets. Enable the widgets used by the project in lv_conf.h. After display initialization call UIFlowLVGL() and open the desired page with lv_plugin_scr_open(page, NULL). Each page also exposes page_create(). Event callbacks take lv_event_t *. Keep your callback implementations when merging into another source tree. Compile Resource/Plugin/lv_plugin_common.c, lv_plugin_menu.c and lv_ui_scale.c once. The exported plugin initializes the screen manager and installs the project resource tables.\n\n";
 
 pub(crate) fn screen_symbol(name: &str) -> String {
     if firmware::portable_component(name)
@@ -213,9 +213,12 @@ pub(super) fn adapter(
     let pages = output_folder(dir, "UIFlowLVGL")?;
     let existing = destination.join("UIFlowLVGL");
     let mut header = String::from(
-        "#pragma once\n#include \"builder_ui.h\"\n#include \"Resource/Plugin/lvgl_plugin.h\"\n#ifdef __cplusplus\nextern \"C\" {\n#endif\nvoid UIFlowLVGL(void);\n",
+        "#pragma once\n#include \"lvgl.h\"\n#include \"Resource/Plugin/lvgl_plugin.h\"\n#ifdef __cplusplus\nextern \"C\" {\n#endif\nvoid UIFlowLVGL(void);\n",
     );
     let mut entry = String::from("#include \"UIFlowLVGL.h\"\n");
+    header.push_str("#if LVGL_VERSION_MAJOR != 9 || LVGL_VERSION_MINOR != 6\n#error This_project_requires_LVGL_9_6\n#endif\n");
+    header.push_str("lv_obj_t *UIFlow_CreateContainer(lv_obj_t *parent);\nlv_obj_t *UIFlow_CreatePage(lv_obj_t *parent);\nlv_obj_t *UIFlow_PageContent(lv_obj_t *page);\nvoid UIFlow_SetRollerRows(lv_obj_t *roller, unsigned rows);\n");
+    entry.push_str(include_str!("uiflow_layout.c"));
     let mut create = String::new();
     let root_events: BTreeSet<_> = p
         .screens
@@ -235,7 +238,7 @@ pub(super) fn adapter(
         writeln!(entry, "lv_obj_t *{name};")?;
         writeln!(create, "    if (!{name}) {name} = {name}_create();")?;
         let mut h = String::from(
-            "#pragma once\n\n/* Includes */\n#include \"builder_ui.h\"\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n/* Widget handles */\n",
+            "#pragma once\n\n/* Includes */\n#include \"lvgl.h\"\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n/* Widget handles */\n",
         );
         let mut c = String::from(
             "/* Generated page implementation. */\n#include \"UIFlowLVGL/UIFlowLVGL.h\"\n#include <string.h>\n\n/* Widget handles */\n",
@@ -283,15 +286,7 @@ pub(super) fn adapter(
         }
         page_callbacks(&folder, &prior, &name, defaults)?;
         c.push_str("\n/* Page construction */\n");
-        c.push_str(
-            widget_code
-                .strip_prefix("#include \"builder_ui.h\"\n\n")
-                .unwrap_or(&widget_code),
-        );
-        writeln!(
-            c,
-            "\nlv_obj_t *{name}_create(void)\n{{\n    if (lv_plugin_prepare_resource(&lv_plugin_UIFlowLVGL_res) != LV_PLUG_SUCCESS) return NULL;\n    init_styles();\n    lv_obj_t *root = lv_plugin_scr_create();\n    return create_widgets(root, NULL, NULL, true);\n}}"
-        )?;
+        c.push_str(&widget_code);
         writeln!(
             h,
             "\n/* Page creation */\nlv_obj_t *{name}_create(void);\n\n#ifdef __cplusplus\n}}\n#endif"

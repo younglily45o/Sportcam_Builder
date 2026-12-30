@@ -84,12 +84,34 @@ def compile_runner(component, generated, work, args):
                          if "lv_gpu" not in f.parts and re.fullmatch(r"[a-zA-Z_0-9]+", f.stem))
     sdk_sources.append(Path(__file__).with_name("preview_host.c").resolve())
     include = generated / "LVGL_SPORTCAM"
-    sources = include.rglob("*.c")
-    units = sdk_sources + sorted(sources)
+    header = (include / "UIFlowLVGL/UIFlowLVGL.h").read_text()
+    pages = re.findall(r"^extern lv_obj_t \*(\w+);$", header, re.M)
+    lines = ['#include "UIFlowLVGL/UIFlowLVGL.h"', '#include <string.h>', '#include <strings.h>',
+             'lv_obj_t *preview_screen(const char *name, const char *language) {',
+             '    UIFlowLVGL();', '    lv_obj_t *page = NULL;']
+    for symbol in pages:
+        lines.append(f'    if (!strcmp(name, "{symbol}")) page = {symbol};')
+        if re.fullmatch(r'uiflow_page_(?:[a-f0-9]{2})+', symbol):
+            escaped = ''.join(f'\\{b:03o}' for b in bytes.fromhex(symbol[12:]))
+            lines.append(f'    if (!strcmp(name, "{escaped}")) page = {symbol};')
+    lines.append('    if (!page || lv_plugin_scr_open(page, NULL) != LV_PLUG_SUCCESS) return NULL;')
+    for lang in re.findall(r"^#define LV_PLUGIN_LANGUAGE_ID_(\w*) ", header, re.M):
+        lines.append(f'    if (language && !strcasecmp(language,"{lang}")) lv_plugin_set_active_language(LV_PLUGIN_LANGUAGE_ID_{lang});')
+    lines.extend(['    return page;', '}'])
+    bridge = work / 'preview_screen.c'
+    bridge.write_text('\n'.join(lines))
+    sources = sorted(include.rglob("*.c"))
+    if getattr(args, "match_montserrat16", False):
+        # Substitute imported faces in the temporary preview's page and resource references.
+        symbols = re.findall(r"^#define (\w+) (builder_font_\d+)$", header, re.M)
+        for path in (include / "UIFlowLVGL").rglob("*.c"):
+            text = path.read_text()
+            for alias, symbol in symbols:
+                text = re.sub(r"\b(?:" + alias + "|" + symbol + r")\b", "lv_font_montserrat_16", text)
+            path.write_text(text)
+    units = sdk_sources + [bridge] + sources
     common = [args.cc, "-DBUILDER_DEFAULT_CALLBACKS=1", "-D_POSIX_C_SOURCE=200809L", "-std=c99", "-O1", "-DLV_CONF_PATH=preview_conf.h",
               "-I" + str(work), "-I" + str(component), "-I" + str(include)]
-    if getattr(args, "match_montserrat16", False):
-        common.append("-DPREVIEW_MATCH_MONTSERRAT16=1")
     if (work / "preview_palette.h").is_file():
         common.append("-DPREVIEW_INDEX_PALETTE=1")
     if args.interactive:
@@ -113,15 +135,6 @@ def export_project(project, generated, work, builder):
     info = json.loads(subprocess.check_output([*cmd, "inspect", str(project)], cwd=work, env=env))
     if info["lvgl_version"] != "7":
         raise ValueError("This preview runner requires an LVGL 7 project")
-    if info["project"].get("lvgl version") is None and info["project"]["name"] == "UIFlowLVGL":
-        # The desktop exports this historical format for 9.6. Pin the host preview's
-        # working copy to its actual SDK without changing the source manifest.
-        project_copy = work / "project" / "UIFlowLVGL.lvglp"
-        subprocess.run([*cmd, "copy", str(project), str(project_copy)], cwd=work, env=env, check=True)
-        doc = json.loads(project_copy.read_text(encoding="utf-8-sig"))
-        doc["project"]["lvgl version"] = "7"
-        project_copy.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
-        project = project_copy
     subprocess.run([*cmd, "export", str(project), str(generated)], cwd=work, env=env, check=True)
     for line in (generated / "LVGL_SPORTCAM" / "EXPORT.txt").read_text(encoding="utf-8").splitlines():
         if line.startswith("- "):

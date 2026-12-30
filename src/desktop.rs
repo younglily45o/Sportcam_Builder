@@ -3064,7 +3064,7 @@ mod tests {
             constructor.contains("init_styles();")
                 && constructor.contains("lv_plugin_scr_create()")
         );
-        assert!(source.contains("lv_obj_t *builder_screen_0("));
+        assert!(!source.contains("builder_screen_0") && !source.contains("builder_hooks_t"));
         assert!(
             std::fs::read_to_string(folder.join(format!("{page}.h")))?
                 .contains(&format!("{page}_create(void)"))
@@ -3077,7 +3077,7 @@ mod tests {
             "Resource/Images/images.c",
             "Resource/Fonts/fonts.c",
             "Resource/Languages/languages.c",
-            "builder_ui.h",
+            "UIFlowLVGL/UIFlowLVGL.h",
         ] {
             assert!(camera.join(file).is_file(), "{file}");
         }

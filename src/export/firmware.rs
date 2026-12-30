@@ -208,10 +208,7 @@ fn wrapper(
     let mut header = format!(
         "#ifndef {guard}\n#define {guard}\n#include \"lvgl/lvgl.h\"\n#ifdef __cplusplus\nextern \"C\" {{\n#endif\n"
     );
-    let mut c = format!(
-        "#include \"{project}/{project}.h\"\n#include \"builder_ui.h\"\n#include <string.h>\n"
-    );
-    let mut bind = String::from("    (void)screen; (void)object;\n    if (!widget) return;\n");
+    let mut c = format!("#include \"{project}/{project}.h\"\n");
     let events = std::iter::once(screen)
         .chain(widgets.iter().copied())
         .filter_map(event_callback)
@@ -234,76 +231,15 @@ fn wrapper(
         let global = handle(name, widget);
         writeln!(header, "extern lv_obj_t *{global};")?;
         writeln!(c, "lv_obj_t *{global};")?;
-        writeln!(
-            bind,
-            "    if (strcmp(widget, {}) == 0) {{\n        {global} = object;",
-            literal(widget)?
-        )?;
-        let kind = match field(w, "class")? {
-            "lv_label" => Some("label"),
-            "lv_msgbox" => Some("msgbox"),
-            _ => None,
-        };
-        if let Some(kind) = kind {
-            writeln!(
-                bind,
-                "        if (!lv_plugin_{kind}_allocate_ext_attr(object)) return;"
-            )?;
-            if let Some(id) = w["string id"]
-                .as_str()
-                .filter(|id| *id != "None" && !id.is_empty())
-            {
-                // Macro is taken from a validated project language table, never arbitrary C.
-                if id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                    let key = format!("LV_PLUGIN_STRING_ID_{}", id.to_ascii_uppercase());
-                    writeln!(
-                        bind,
-                        "#ifdef {key}\n        lv_plugin_{kind}_set_text(object, {key});\n#endif"
-                    )?;
-                }
-            }
-            for (key, part) in [
-                ("font type", ""),
-                ("font type(bg)", ", LV_MSGBOX_PART_BG"),
-                ("font type(btn)", ", LV_MSGBOX_PART_BTN"),
-                ("font type(btn_bg)", ", LV_MSGBOX_PART_BTN_BG"),
-            ] {
-                if let Some(t) = w[key].as_str().and_then(|t| t.strip_prefix("Font_Type")) {
-                    let index: u8 = t.parse()?;
-                    writeln!(
-                        bind,
-                        "        lv_plugin_{kind}_set_font_type(object, (LV_PLUGIN_LANGUAGE_FONT_TYPE){index}{part});"
-                    )?;
-                }
-            }
-        }
-        bind.push_str("        return;\n    }\n");
     }
     writeln!(
         header,
         "lv_obj_t *{name}_create(void);\n#ifdef __cplusplus\n}}\n#endif\n#endif"
     )?;
-    writeln!(
-        c,
-        "\nstatic void created(const char *screen, const char *widget, lv_obj_t *object) {{\n{bind}}}\nstatic lv_event_cb_t resolve(const char *name) {{\n    (void)name;"
-    )?;
-    for cb in events {
-        writeln!(
-            c,
-            "    if (strcmp(name, {}) == 0) return {cb};",
-            literal(cb)?
-        )?;
-    }
-    writeln!(
-        c,
-        "    return NULL;\n}}\nlv_obj_t *{name}_create(void) {{\n    static const builder_hooks_t hooks = {{ .event = resolve, .created = created, .screen = lv_plugin_scr_create }};\n    return builder_screen_create({}, NULL, &hooks);\n}}",
-        literal(raw)?
-    )?;
     fs::write(screen_dir.join(format!("{name}.h")), header)?;
-    let mut file = fs::OpenOptions::new()
-        .append(true)
-        .open(screen_dir.join(format!("{name}.c")))?;
-    std::io::Write::write_all(&mut file, c.as_bytes())?;
+    let source = screen_dir.join(format!("{name}.c"));
+    c.push_str(&fs::read_to_string(&source)?);
+    fs::write(source, c)?;
     Ok(())
 }
 
@@ -316,6 +252,7 @@ pub(super) fn write_adapter(p: &Project, firmware: &Path) -> Result<()> {
         "#ifndef {guard}\n#define {guard}\n#include \"Resource/Plugin/lvgl_plugin.h\"\n#ifdef __cplusplus\nextern \"C\" {{\n#endif\n"
     );
     let mut c = format!("#include \"{project}/{project}.h\"\n");
+    h.push_str("#if LVGL_VERSION_MAJOR != 7\n#error This_project_requires_LVGL_7\n#endif\n#if LV_COLOR_DEPTH == 8\n#define BUILDER_STYLE_COLOR(index,rgb) ((lv_color_t){ .full = (index) })\n#else\n#define BUILDER_STYLE_COLOR(index,rgb) lv_color_hex(rgb)\n#endif\n");
     let mut creation = String::new();
     let root_events = p
         .screens
@@ -361,6 +298,15 @@ pub(super) fn resource_tables(
     } else {
         "LV_IMG_DECLARE"
     };
+    let descriptor = if modern {
+        "lv_image_dsc_t"
+    } else {
+        "lv_img_dsc_t"
+    };
+    writeln!(
+        h,
+        "const {descriptor} *builder_image(const char *name);\nconst {descriptor} *builder_button_frame(const char *name);"
+    )?;
     let images = array(&p.manifest, "images")?;
     let mut image_table = String::from("    {NULL},\n");
     for (i, img) in images.iter().enumerate() {
@@ -431,6 +377,7 @@ pub(super) fn resource_tables(
         langs.len() + 1,
         ids.len() + 1
     )?;
+    let mut language_tables = format!("#include \"{project}/{project}.h\"\n");
     let mut tables = String::from("    NULL,\n");
     let mut mappings = String::from("    NULL,\n");
     let mut fixed = BTreeMap::new();
@@ -453,7 +400,7 @@ pub(super) fn resource_tables(
             i + 1
         )?;
         writeln!(
-            c,
+            language_tables,
             "extern lv_plugin_string_t lv_plugin_{name}_string_table[];\nlv_plugin_res_id lv_plugin_language_font_table_{name}[] = {{"
         )?;
         {
@@ -476,7 +423,7 @@ pub(super) fn resource_tables(
         }
         let list = font_rows.get(i).and_then(Value::as_array);
         if ntypes == 0 {
-            writeln!(c, "    0,")?;
+            writeln!(language_tables, "    0,")?;
         }
         for j in 0..ntypes as usize {
             let id = list
@@ -485,14 +432,14 @@ pub(super) fn resource_tables(
                 .and_then(|s| font_ids.get(s))
                 .copied()
                 .unwrap_or(1);
-            writeln!(c, "    {id},")?;
+            writeln!(language_tables, "    {id},")?;
         }
-        writeln!(c, "}};")?;
+        writeln!(language_tables, "}};")?;
         writeln!(tables, "    lv_plugin_{name}_string_table,")?;
         writeln!(mappings, "    lv_plugin_language_font_table_{name},")?;
     }
     writeln!(
-        c,
+        language_tables,
         "lv_plugin_string_t *lv_plugin_language_table[] = {{\n{tables}}};\nlv_plugin_res_id *lv_plugin_language_fonts_table[] = {{\n{mappings}}};\nlv_plugin_res_id lv_plugin_fixed_language_string_id_table[] = {{\n    0,"
     )?;
     for (i, id) in ids.iter().enumerate() {
@@ -507,11 +454,18 @@ pub(super) fn resource_tables(
             .get(id)
             .map(|code| format!("LV_PLUGIN_LANGUAGE_ID_{}", code.to_ascii_uppercase()))
             .unwrap_or_else(|| "0".into());
-        writeln!(c, "    {value},")?;
+        writeln!(language_tables, "    {value},")?;
     }
+    language_tables.push_str("};\n");
+    let languages = output_folder(firmware, "Resource/Languages")?;
+    fs::write(languages.join("languages.c"), language_tables)?;
     writeln!(
         c,
-        "}};\nlv_plugin_res_t lv_plugin_{project}_res = {{ .img_table = lv_plugin_{project}_img_table, .font_table = lv_plugin_{project}_font_table, .language_table = lv_plugin_language_table, .language_font_map = lv_plugin_language_fonts_table, .fixed_language_string_id_table = lv_plugin_fixed_language_string_id_table, .img_table_size = LV_PLUGIN_IMG_TABLE_SIZE, .font_table_size = LV_PLUGIN_FONT_TABLE_SIZE, .language_table_size = LV_PLUGIN_LANGUAGE_TABLE_SIZE, .string_table_size = LV_PLUGIN_STRING_TABLE_SIZE, .language_font_type_size = LV_PLUGIN_LANGUAGE_FONT_TYPE_SIZE }};",
+        "extern lv_plugin_string_t *lv_plugin_language_table[];\nextern lv_plugin_res_id *lv_plugin_language_fonts_table[];\nextern lv_plugin_res_id lv_plugin_fixed_language_string_id_table[];"
+    )?;
+    writeln!(
+        c,
+        "lv_plugin_res_t lv_plugin_{project}_res = {{ .img_table = lv_plugin_{project}_img_table, .font_table = lv_plugin_{project}_font_table, .language_table = lv_plugin_language_table, .language_font_map = lv_plugin_language_fonts_table, .fixed_language_string_id_table = lv_plugin_fixed_language_string_id_table, .img_table_size = LV_PLUGIN_IMG_TABLE_SIZE, .font_table_size = LV_PLUGIN_FONT_TABLE_SIZE, .language_table_size = LV_PLUGIN_LANGUAGE_TABLE_SIZE, .string_table_size = LV_PLUGIN_STRING_TABLE_SIZE, .language_font_type_size = LV_PLUGIN_LANGUAGE_FONT_TYPE_SIZE }};",
     )?;
     Ok(())
 }

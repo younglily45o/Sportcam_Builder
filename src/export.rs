@@ -88,13 +88,7 @@ fn output_folder(root: &Path, relative: &str) -> Result<PathBuf> {
 }
 
 pub fn export(project: &Project, destination: &Path) -> Result<String> {
-    let version = if project.manifest["project"].get("lvgl version").is_none()
-        && project.manifest["project"]["name"] == "UIFlowLVGL"
-    {
-        LvglVersion::V9_6
-    } else {
-        project.lvgl_version()?
-    };
+    let version = project.lvgl_version()?;
     let modern = version == LvglVersion::V9_6;
     let stage = crate::publish::stage(destination)?;
     let relative_root = if destination
@@ -124,7 +118,7 @@ pub fn export(project: &Project, destination: &Path) -> Result<String> {
     );
     firmware::validate(project, "UIFlowLVGL")?;
     let image_dir = output_folder(dir, "Resource/Images")?;
-    let images = if modern {
+    let mut images = if modern {
         fs::write(
             dir.join("LVGL-EXAMPLES-LICENSE.txt"),
             include_bytes!("../assets/LVGL-EXAMPLES-LICENSE.txt"),
@@ -133,6 +127,7 @@ pub fn export(project: &Project, destination: &Path) -> Result<String> {
     } else {
         assets::export(project, &image_dir, &mut notes, true)?
     };
+    images.native_page = true;
     let fonts = fonts::export(
         project,
         &output_folder(dir, "Resource/Fonts")?,
@@ -140,20 +135,16 @@ pub fn export(project: &Project, destination: &Path) -> Result<String> {
         version,
         modern,
     )?;
-    strings::export(
-        project.language.as_ref(),
-        &output_folder(dir, "Resource/Languages")?,
-    )?;
+    strings::validate(project.language.as_ref())?;
+    for font in array(&project.manifest, "fonts")? {
+        images.fonts.insert(firmware::font_key(font)?);
+    }
     let count = write_screens(
         project,
         &output_folder(dir, "UIFlowLVGL")?,
         &images,
         &mut notes,
         modern,
-    )?;
-    fs::write(
-        dir.join("builder_ui.h"),
-        if modern { v9::HEADER } else { HEADER },
     )?;
     if modern {
         obsolete = uiflow::adapter(project, dir, &destination.join(relative_root))?;
@@ -162,6 +153,7 @@ pub fn export(project: &Project, destination: &Path) -> Result<String> {
         firmware::write_adapter(project, dir)?;
         write_plugin_templates(dir, version, project)?;
     }
+    retire_legacy_dispatch(&destination.join(relative_root), &mut obsolete)?;
     let summary = format!(
         "LVGL {} UIFlowLVGL C export: {} screens, {count} widgets, {} images, {fonts} fonts. {} export notes; see EXPORT.txt.",
         version.as_str(),
@@ -231,13 +223,11 @@ fn write_screens(
     notes: &mut BTreeSet<String>,
     modern: bool,
 ) -> Result<usize> {
-    let mut factories = String::from("#include \"builder_ui.h\"\n#include <string.h>\n\n");
     let palette = if modern {
         Default::default()
     } else {
         assets::palette_colors(project)?
     };
-    let mut branches = String::new();
     let mut screen_names = BTreeSet::new();
     let mut count = 0;
     let mut image_sizes = crate::image_size::ImageSizes::new(project);
@@ -248,6 +238,7 @@ fn write_screens(
         }
         let name = field(&screen.data, "name")?;
         ensure!(screen_names.insert(name), "duplicate screen {name:?}");
+        data["name"] = uiflow::screen_symbol(name).into();
         let (code, n) = (if modern {
             v9::screen(&data, i, images, notes, true)
         } else {
@@ -258,22 +249,60 @@ fn write_screens(
         let path = output_folder(dir, &symbol)?.join(format!("{symbol}.c"));
         fs::write(path, code)?;
         count += n;
-        writeln!(
-            factories,
-            "lv_obj_t *builder_screen_{i}(const char *, const builder_hooks_t *);"
-        )?;
-        writeln!(
-            branches,
-            "    if (strcmp(name, {}) == 0) return builder_screen_{i}(language, hooks);",
-            literal(name)?
-        )?;
     }
-    writeln!(
-        factories,
-        "\nlv_obj_t *builder_screen_create(const char *name, const char *language, const builder_hooks_t *hooks) {{\n    (void)language; (void)hooks;\n    if (!name) return NULL;\n{branches}    return NULL;\n}}"
-    )?;
-    fs::write(dir.join("builder_ui.c"), factories)?;
     Ok(count)
+}
+
+// Only retire files whose entire contents match the former generator.
+fn retire_legacy_dispatch(root: &Path, obsolete: &mut Vec<(PathBuf, Vec<u8>)>) -> Result<()> {
+    let header = root.join("builder_ui.h");
+    if header.try_exists()? {
+        let data = fs::read(&header)?;
+        ensure!(
+            data == HEADER.as_bytes() || data == v9::HEADER.as_bytes(),
+            "Existing {} has custom contents. Export to a fresh directory.",
+            header.display()
+        );
+        obsolete.push((header, data));
+    }
+    let dispatcher = root.join("UIFlowLVGL/builder_ui.c");
+    if dispatcher.try_exists()? {
+        let source = fs::read_to_string(&dispatcher)?;
+        let mut expected = String::from("#include \"builder_ui.h\"\n#include <string.h>\n\n");
+        let mut branches = String::new();
+        for (i, line) in source
+            .lines()
+            .filter(|l| l.starts_with("    if (strcmp(name, "))
+            .enumerate()
+        {
+            let branch = format!(") == 0) return builder_screen_{i}(language, hooks);");
+            let literal = line
+                .strip_prefix("    if (strcmp(name, ")
+                .and_then(|s| s.strip_suffix(&branch));
+            ensure!(
+                literal
+                    .is_some_and(|s| s.starts_with('"') && s.ends_with('"') && !s.contains(");")),
+                "Custom dispatcher at {}",
+                dispatcher.display()
+            );
+            writeln!(
+                expected,
+                "lv_obj_t *builder_screen_{i}(const char *, const builder_hooks_t *);"
+            )?;
+            writeln!(branches, "{line}")?;
+        }
+        writeln!(
+            expected,
+            "\nlv_obj_t *builder_screen_create(const char *name, const char *language, const builder_hooks_t *hooks) {{\n    (void)language; (void)hooks;\n    if (!name) return NULL;\n{branches}    return NULL;\n}}"
+        )?;
+        ensure!(
+            expected == source,
+            "Existing {} has custom contents. Export to a fresh directory.",
+            dispatcher.display()
+        );
+        obsolete.push((dispatcher, source.into_bytes()));
+    }
+    Ok(())
 }
 
 const HEADER: &str = r#"#ifndef SPORTCAM_BUILDER_UI_H
@@ -327,17 +356,50 @@ mod tests {
             "UIFlowLVGL/UIFlowLVGL.c",
             "UIFlowLVGL/Screen_1/Screen_1.c",
             "UIFlowLVGL/Screen_1/Screen_1EventCallback.c",
-            "builder_ui.h",
+            "UIFlowLVGL/UIFlowLVGL.h",
             "Resource/Plugin/lv_plugin_common.c",
             "Resource/Images/images.c",
         ] {
             assert!(camera.join(file).is_file(), "{file}");
         }
         assert!(
+            !camera.join("builder_ui.h").exists()
+                && !camera.join("UIFlowLVGL/builder_ui.c").exists()
+        );
+        assert!(
             !camera.join("LVGL_SPORTCAM").exists()
                 && !camera.join("ui").exists()
                 && !camera.join("firmware").exists()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_project_name_does_not_override_version_and_reexport_retires_dispatcher() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let mut project = Project::create(
+            &temp.path().join("UIFlowLVGL.sqlite"),
+            "UIFlowLVGL",
+            320,
+            240,
+        )?;
+        project.manifest["project"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lvgl version");
+        let out = temp.path().join("LVGL_SPORTCAM");
+        let pages = out.join("UIFlowLVGL");
+        fs::create_dir_all(&pages)?;
+        fs::write(out.join("builder_ui.h"), HEADER)?;
+        fs::write(
+            pages.join("builder_ui.c"),
+            "#include \"builder_ui.h\"\n#include <string.h>\n\nlv_obj_t *builder_screen_0(const char *, const builder_hooks_t *);\n\nlv_obj_t *builder_screen_create(const char *name, const char *language, const builder_hooks_t *hooks) {\n    (void)language; (void)hooks;\n    if (!name) return NULL;\n    if (strcmp(name, \"Screen_1\") == 0) return builder_screen_0(language, hooks);\n    return NULL;\n}\n",
+        )?;
+        assert!(export(&project, &out)?.starts_with("LVGL 7 "));
+        assert!(!out.join("builder_ui.h").exists() && !pages.join("builder_ui.c").exists());
+        let page = fs::read_to_string(pages.join("Screen_1/Screen_1.c"))?;
+        assert!(page.contains("Screen_1_create(void)") && !page.contains("builder_screen_"));
         Ok(())
     }
 

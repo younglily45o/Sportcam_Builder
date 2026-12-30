@@ -244,7 +244,7 @@ pub(crate) fn convert_font(
         out.as_os_str().to_owned(),
     ]);
     if c_source {
-        cmd.args(["--lv-include", "builder_ui.h"]);
+        cmd.args(["--lv-include", "lvgl/lvgl.h"]);
     }
     if !compressed {
         cmd.arg("--no-compress");

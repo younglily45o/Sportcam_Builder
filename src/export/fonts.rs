@@ -129,8 +129,11 @@ pub(super) fn export(
     native_only: bool,
 ) -> Result<usize> {
     let mut names = BTreeSet::new();
-    let mut declarations = String::from("#include <string.h>\n");
-    let mut matches = String::new();
+    let include = if version == LvglVersion::V7 {
+        "lvgl/lvgl.h"
+    } else {
+        "lvgl.h"
+    };
     for (i, spec) in array(&project.manifest, "fonts")?.iter().enumerate() {
         let name = field(spec, "name")?;
         let size = number(spec, "size")?;
@@ -197,7 +200,7 @@ pub(super) fn export(
             let mut file = BufWriter::new(fs::File::create(dir.join(filename))?);
             writeln!(
                 file,
-                "#include \"builder_ui.h\"\n#define BUILDER_FONT {symbol}"
+                "#include \"{include}\"\n#define BUILDER_FONT {symbol}"
             )?;
             let chars = crate::fontbin::ranges(spec, project.language.as_ref())?
                 .into_iter()
@@ -226,17 +229,11 @@ pub(super) fn export(
                 ));
             }
         }
-        writeln!(declarations, "extern const lv_font_t {symbol};")?;
-        writeln!(
-            matches,
-            "    if (strcmp(name, {}) == 0) return &{symbol};",
-            literal(&key)?
-        )?;
     }
     let mut file = BufWriter::new(fs::File::create(dir.join("fonts.c"))?);
     writeln!(
         file,
-        "#include \"builder_ui.h\"\n#define BUILDER_FONT sportcam_builtin_font"
+        "#include \"{include}\"\n#define BUILDER_FONT sportcam_builtin_font"
     )?;
     let font = FontRef::try_from_slice(crate::fonts::MONTSERRAT)?;
     let chars = font
@@ -248,11 +245,6 @@ pub(super) fn export(
     fs::write(dir.join("Montserrat-OFL.txt"), crate::fonts::LICENSE)?;
     names.insert(crate::fonts::DEFAULT_FONT.to_owned());
 
-    writeln!(
-        declarations,
-        "const lv_font_t *builder_font(const char *name, const builder_hooks_t *hooks) {{\n    if (!name) return NULL;\n    if (hooks && hooks->font) {{\n        const lv_font_t *override = hooks->font(name);\n        if (override) return override;\n    }}\n{matches}    return &sportcam_builtin_font;\n}}"
-    )?;
-    file.write_all(declarations.as_bytes())?;
     file.flush()?;
     if let Some(lang) = &project.language {
         let mut absent = BTreeSet::new();

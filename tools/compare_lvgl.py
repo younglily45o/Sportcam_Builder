@@ -52,12 +52,12 @@ def reference_runner(args, project_name, screens, work, common, shared):
             callbacks.update(callback_names(widget))
     # The reference adapter opens its public project/screen API; application callbacks
     # are deliberately empty in both runs so firmware side effects do not affect the comparison.
-    lines = ['#include "builder_ui.h"', '#include <string.h>',
+    lines = ['#include <string.h>',
              '#include "{0}/{0}.h"'.format(project_name)]
     for n in sorted(callbacks):
         lines.append("void " + n + "(lv_obj_t *o, lv_event_t e) { (void)o; (void)e; }")
-    lines += ["lv_obj_t *builder_screen_create(const char *name, const char *language, const builder_hooks_t *hooks){",
-              "(void)hooks;", project_name + "();", "lv_obj_t *screen = NULL;"]
+    lines += ["lv_obj_t *preview_screen(const char *name, const char *language){",
+              project_name + "();", "lv_obj_t *screen = NULL;"]
     for n in names:
         lines.append('if(strcmp(name, "{0}") == 0) screen = {0};'.format(n))
     lines.append("if(!screen || lv_plugin_scr_open(screen,NULL) != LV_PLUG_SUCCESS) return NULL;")

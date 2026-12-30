@@ -168,8 +168,9 @@ LV_PLUG_RET lv_plugin_install_resource(lv_plugin_res_t* res)
 		return LV_PLUG_ERR_INVALID_RES;
 
 	g_res = res;
-    if (!g_internal_param.curr_language_id || g_internal_param.curr_language_id >= res->language_table_size)
-        g_internal_param.curr_language_id = res->language_table_size > 1 ? 1 : LV_PLUGIN_RES_ID_NONE;
+	if (!g_internal_param.curr_language_id || g_internal_param.curr_language_id >= res->language_table_size) {
+		g_internal_param.curr_language_id = res->language_table_size > 1 ? 1 : LV_PLUGIN_RES_ID_NONE;
+	}
 
 	return LV_PLUG_SUCCESS;
 }

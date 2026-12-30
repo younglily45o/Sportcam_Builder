@@ -131,7 +131,7 @@ pub(super) fn list_source(name: &str, images: &Images) -> Result<String> {
         return Ok("NULL".into());
     }
     if images.contains_key(name) {
-        return Ok(format!("builder_image({})", literal(name)?));
+        return images.image_ref(name, false);
     }
     let symbol = name.strip_prefix("LV_SYMBOL_").unwrap_or(name);
     token(

@@ -165,8 +165,9 @@ fn styles(
                     "value_font" | "text_font" => {
                         writeln!(
                             setters,
-                            "    {{ const lv_font_t *f = builder_font({}, hooks); if (f) lv_obj_set_style_local_{name}({args}, f); }}",
-                            literal(v.as_str().context("invalid font reference")?)?
+                            "    {{ const lv_font_t *f = {}; if (f) lv_obj_set_style_local_{name}({args}, f); }}",
+                            images
+                                .font_ref(v.as_str().context("invalid font reference")?, "hooks")?
                         )?;
                         continue;
                     }
@@ -176,7 +177,7 @@ fn styles(
                             "NULL".into()
                         } else {
                             ensure!(images.contains_key(name), "unknown pattern image {name:?}");
-                            format!("builder_button_frame({})", literal(name)?)
+                            images.image_ref(name, true)?
                         }
                     }
                     "transition_path" => {
@@ -252,8 +253,8 @@ fn props(
                 if *gif {
                     writeln!(
                         c,
-                        "    lv_gif_set_src({obj}, builder_image({}));",
-                        literal(name)?
+                        "    lv_gif_set_src({obj}, {});",
+                        images.image_ref(name, false)?
                     )?;
                 } else {
                     if w.get("auto size").is_some() {
@@ -265,8 +266,8 @@ fn props(
                     }
                     writeln!(
                         c,
-                        "    lv_img_set_src({obj}, builder_image({}));",
-                        literal(name)?
+                        "    lv_img_set_src({obj}, {});",
+                        images.image_ref(name, false)?
                     )?;
                 }
             }
@@ -311,7 +312,7 @@ fn props(
                     boolean(w, "recolor")?
                 )?;
             }
-            if let Some(text) = localized_text(w, "text")? {
+            if let Some(text) = display_text(w, "text", images)? {
                 writeln!(c, "    lv_label_set_text({obj}, {text});")?;
             }
             Ok(&[
@@ -373,16 +374,11 @@ fn props(
                         let gif = images
                             .get(source)
                             .with_context(|| format!("unknown image {source:?}"))?;
-                        let resource = if *gif {
-                            "builder_button_frame"
-                        } else {
-                            "builder_image"
-                        };
                         writeln!(
                             c,
-                            "    lv_imgbtn_set_src({obj}, LV_BTN_STATE_{}, {resource}({}));",
+                            "    lv_imgbtn_set_src({obj}, LV_BTN_STATE_{}, {});",
                             state.to_uppercase().replace(' ', "_"),
-                            literal(source)?
+                            images.image_ref(source, *gif)?
                         )?;
                     }
                 }
@@ -508,7 +504,7 @@ fn props(
             Ok(&["points", "auto size", "inverty"])
         }
         "lv_msgbox" => {
-            if let Some(text) = localized_text(w, "content")? {
+            if let Some(text) = display_text(w, "content", images)? {
                 writeln!(c, "    lv_msgbox_set_text({obj}, {text});")?;
             }
             if let Some(text) = w.get("button's text") {
@@ -554,6 +550,17 @@ fn props(
         }
         _ => super::extra_widgets::properties(c, w, obj, cls, images),
     }
+}
+
+pub(super) fn display_text(
+    w: &Value,
+    key: &str,
+    images: &assets::Images,
+) -> Result<Option<String>> {
+    if images.native_page {
+        return w[key].as_str().map(literal).transpose();
+    }
+    localized_text(w, key)
 }
 
 pub(super) fn localized_text(w: &Value, key: &str) -> Result<Option<String>> {
@@ -605,8 +612,57 @@ struct ScreenCode<'a> {
     keyboards: Vec<(String, String)>,
 }
 
+fn bind_v7(w: &Value, obj: &str, c: &mut String) -> Result<()> {
+    let kind = match w["class"].as_str() {
+        Some("lv_label") => "label",
+        Some("lv_msgbox") => "msgbox",
+        _ => return Ok(()),
+    };
+    writeln!(c, "    lv_plugin_{kind}_allocate_ext_attr({obj});")?;
+    if let Some(id) = w["string id"]
+        .as_str()
+        .filter(|s| !s.is_empty() && *s != "None")
+    {
+        ensure!(
+            id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "invalid SDK string ID {id:?}"
+        );
+        writeln!(
+            c,
+            "#ifdef LV_PLUGIN_STRING_ID_{0}\n    lv_plugin_{kind}_set_text({obj}, LV_PLUGIN_STRING_ID_{0});\n#endif",
+            id.to_ascii_uppercase()
+        )?;
+    }
+    for (field, part) in [
+        ("font type", ""),
+        ("font type(bg)", ", LV_MSGBOX_PART_BG"),
+        ("font type(btn)", ", LV_MSGBOX_PART_BTN"),
+        ("font type(btn_bg)", ", LV_MSGBOX_PART_BTN_BG"),
+    ] {
+        if let Some(index) = w[field].as_str().and_then(|s| s.strip_prefix("Font_Type")) {
+            let index: u8 = index.parse()?;
+            writeln!(
+                c,
+                "    lv_plugin_{kind}_set_font_type({obj}, (LV_PLUGIN_LANGUAGE_FONT_TYPE){index}{part});"
+            )?;
+        }
+    }
+    Ok(())
+}
+
 impl ScreenCode<'_> {
     fn bind(&mut self, w: &Value, obj: &str, is_root: bool) -> Result<()> {
+        if self.images.native_page {
+            if let Some(cb) = firmware::event_callback(w) {
+                writeln!(self.bindings, "    lv_obj_set_event_cb({obj}, {cb});")?;
+            }
+            if !is_root {
+                let handle = firmware::handle(self.name, field(w, "name")?);
+                writeln!(self.bindings, "    {handle} = {obj};")?;
+                bind_v7(w, obj, &mut self.bindings)?;
+            }
+            return Ok(());
+        }
         if let Some(cb) = w
             .get("event callback")
             .and_then(Value::as_str)
@@ -642,7 +698,11 @@ impl ScreenCode<'_> {
         let path = format!("{}.{name}", self.name);
         self.has_canvas |= cls == "lv_canvas";
         self.count += 1;
-        let obj = format!("w{}", self.count);
+        let obj = if self.images.native_page {
+            format!("widget_{}_{}", self.count, name.to_ascii_lowercase())
+        } else {
+            format!("w{}", self.count)
+        };
         let known = matches!(
             cls,
             "lv_obj"
@@ -752,10 +812,10 @@ impl ScreenCode<'_> {
                 number(g, "height")?
             )?;
         }
-        if cls == "lv_label" {
+        if !self.images.native_page && cls == "lv_label" {
             bind_font_type(w, &obj, "font type", "0", c)?;
         }
-        if cls == "lv_msgbox" {
+        if !self.images.native_page && cls == "lv_msgbox" {
             for (key, part) in [
                 ("font type(bg)", "LV_MSGBOX_PART_BG"),
                 ("font type(btn)", "LV_MSGBOX_PART_BTN"),
@@ -856,10 +916,17 @@ pub(super) fn screen(
         text_areas: Default::default(),
         keyboards: Vec::new(),
     };
-    writeln!(
-        s.init,
-        "lv_obj_t *builder_screen_{i}(const char *language, const builder_hooks_t *hooks) {{\n    (void)language;\n    lv_obj_t *root = (hooks && hooks->screen) ? hooks->screen() : lv_obj_create(NULL, NULL);\n    if (!root) return NULL;\n    lv_obj_set_style_local_text_font(root, 0, LV_STATE_DEFAULT, builder_font(\"montserrat 16 4bpp\", hooks));"
-    )?;
+    if images.native_page {
+        writeln!(
+            s.init,
+            "lv_obj_t *{name}_create(void)\n{{\n    lv_obj_t *root = lv_plugin_scr_create();\n    if (!root) return NULL;\n    lv_obj_set_style_local_text_font(root, 0, LV_STATE_DEFAULT, &sportcam_builtin_font);"
+        )?;
+    } else {
+        writeln!(
+            s.init,
+            "lv_obj_t *builder_screen_{i}(const char *language, const builder_hooks_t *hooks) {{\n    (void)language;\n    lv_obj_t *root = (hooks && hooks->screen) ? hooks->screen() : lv_obj_create(NULL, NULL);\n    if (!root) return NULL;\n    lv_obj_set_style_local_text_font(root, 0, LV_STATE_DEFAULT, builder_font(\"montserrat 16 4bpp\", hooks));"
+        )?;
+    }
     if let Some(col) = data.get("screen color") {
         writeln!(
             s.init,
@@ -885,7 +952,11 @@ pub(super) fn screen(
             .push_str("failed:\n    lv_obj_del(root);\n    return NULL;\n");
     }
     s.init.push_str("}\n");
-    let mut source = String::from("#include \"builder_ui.h\"\n\n");
+    let mut source = if images.native_page {
+        String::new()
+    } else {
+        String::from("#include \"builder_ui.h\"\n\n")
+    };
     if s.has_canvas {
         source.push_str(include_str!("canvas_buffer.c"));
         source.push('\n');
@@ -920,10 +991,12 @@ mod tests {
         let loaded = crate::project::Project::open(&path)?;
         assert_eq!(loaded.screens[0].data, project.screens[0].data);
         let mut notes = BTreeSet::new();
+        let mut images = assets::Images::new();
+        images.insert("grid".into(), false);
         let (c, n) = screen(
             &loaded.screens[0].data,
             0,
-            &[("grid".into(), false)].into(),
+            &images,
             &mut notes,
             &assets::Palette::new(),
         )?;

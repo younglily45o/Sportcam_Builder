@@ -2,7 +2,69 @@ use super::*;
 use std::collections::BTreeMap;
 use std::io::{BufWriter, Write};
 
-pub(super) type Images = BTreeMap<String, bool>; // true for animated GIF resources
+#[derive(Default)]
+pub(super) struct Images {
+    registered: BTreeMap<String, bool>,
+    pub native_page: bool,
+    pub fonts: BTreeSet<String>,
+}
+
+impl Images {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn get(&self, name: &str) -> Option<&bool> {
+        self.registered.get(name)
+    }
+    pub fn contains_key(&self, name: &str) -> bool {
+        self.registered.contains_key(name)
+    }
+    pub fn len(&self) -> usize {
+        self.registered.len()
+    }
+    pub fn insert(&mut self, name: String, gif: bool) -> Option<bool> {
+        self.registered.insert(name, gif)
+    }
+
+    pub fn image_ref(&self, name: &str, frame: bool) -> Result<String> {
+        if self.native_page {
+            if self.get(name) == Some(&true) {
+                let resource = if frame {
+                    "builder_button_frame"
+                } else {
+                    "builder_image"
+                };
+                return Ok(format!("{resource}({})", literal(name)?));
+            }
+            return sdk_symbol(name);
+        }
+        let function = if frame {
+            "builder_button_frame"
+        } else {
+            "builder_image"
+        };
+        Ok(format!("{function}({})", literal(name)?))
+    }
+
+    pub fn font_ref(&self, name: &str, hooks: &str) -> Result<String> {
+        if self.native_page {
+            if name == crate::fonts::DEFAULT_FONT || !self.fonts.contains(name) {
+                return Ok("&sportcam_builtin_font".into());
+            }
+            return sdk_symbol(name);
+        }
+        Ok(format!("builder_font({}, {hooks})", literal(name)?))
+    }
+}
+
+fn sdk_symbol(name: &str) -> Result<String> {
+    let symbol = firmware::resource_symbol(name);
+    ensure!(
+        firmware::identifier(&symbol),
+        "invalid SDK resource symbol {name:?}"
+    );
+    Ok(format!("&{symbol}"))
+}
 
 /// Concatenated byte-string literals keep large C resources cheap for a
 /// compiler to parse. The descriptor excludes the trailing C string NUL.
@@ -88,7 +150,7 @@ pub(super) fn export(
     let mut file = BufWriter::new(fs::File::create(dir.join("images.c"))?);
     writeln!(
         file,
-        "#include \"builder_ui.h\"\n#include <string.h>\n#ifndef LV_IMG_USE_RAW_DATA\n#define LV_IMG_USE_RAW_DATA 0\n#endif\n#if LV_COLOR_DEPTH == 16 && LV_COLOR_16_SWAP\n#error Swapped_source_RGB565_images_require_conversion\n#endif"
+        "#include \"lvgl/lvgl.h\"\n#include <string.h>\n#ifndef LV_IMG_USE_RAW_DATA\n#define LV_IMG_USE_RAW_DATA 0\n#endif\n#if LV_COLOR_DEPTH == 16 && LV_COLOR_16_SWAP\n#error Swapped_source_RGB565_images_require_conversion\n#endif"
     )?;
     let mut images = Images::new();
     let mut table = String::new();
